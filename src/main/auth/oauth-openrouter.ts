@@ -54,7 +54,7 @@ export const loginOpenRouter: OAuthLogin = async (store, signal) => {
 
     const key = await exchangeCode(code, pkce.verifier);
 
-    store.update((d) => {
+    await store.update((d) => {
       d.apiKeys.openrouter = key;
       d.oauthKeys.openrouter = true;
     });
@@ -91,8 +91,8 @@ async function exchangeCode(code: string, verifier: string): Promise<string> {
 }
 
 /** Cierra la conexión con OpenRouter borrando la clave local. La clave sigue activa en openrouter.ai/settings/keys hasta que el usuario la revoque. */
-export function logoutOpenRouter(store: ISecretStore): void {
-  store.update((d) => {
+export async function logoutOpenRouter(store: ISecretStore): Promise<void> {
+  await store.update((d) => {
     delete d.apiKeys.openrouter;
     delete d.oauthKeys.openrouter;
   });

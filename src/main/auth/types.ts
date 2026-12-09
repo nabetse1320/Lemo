@@ -29,8 +29,11 @@ export interface SecretsData {
 export interface ISecretStore {
   /** Copia de los datos actuales. */
   get(): SecretsData;
-  /** Aplica cambios y guarda cifrado (safeStorage) de forma atómica. */
-  update(mutator: (data: SecretsData) => void): void;
+  /**
+   * Aplica cambios y guarda cifrado (safeStorage) de forma atómica. Las llamadas se encolan:
+   * cada mutator ve el resultado de la anterior. Rechaza si no se pudo guardar.
+   */
+  update(mutator: (data: SecretsData) => void): Promise<void>;
   authState(provider: ProviderId): ProviderAuthState;
 }
 

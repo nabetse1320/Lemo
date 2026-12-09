@@ -100,9 +100,9 @@ if (!gotLock) {
 
 async function start(): Promise<void> {
   secrets = new SecretStore();
-  secrets.load();
+  await secrets.load();
   store = new SettingsStore();
-  store.load(secrets);
+  await store.load(secrets);
 
   computer = new Computer({
     // Antes de tocar mouse/teclado: los clics y el texto llegan a la app de debajo, nunca a Lemo.
@@ -302,6 +302,9 @@ function createWindow(): void {
           .then(() => w.webContents.reload());
       });
     }
+    // LEMO_DEBUG_QUIT=<segundos>: sale de forma normal tras ese tiempo (guarda el estado de Chromium).
+    const quitAfter = Number(process.env.LEMO_DEBUG_QUIT);
+    if (quitAfter > 0) setTimeout(() => quitApp(), quitAfter * 1000);
     // LEMO_DEBUG_SEND=<texto>: envía ese mensaje al asistente al arrancar (pruebas sin teclado).
     const debugText = process.env.LEMO_DEBUG_SEND;
     if (debugText) {
@@ -513,14 +516,14 @@ function registerIpc(): void {
     return toPublic();
   });
 
-  handleIpc(IPC.setApiKey, (provider, key) => {
+  handleIpc(IPC.setApiKey, async (provider, key) => {
     const id = parseProviderId(provider);
     if (typeof key !== "string") throw new Error("La clave de API debe ser texto.");
     const value = key.trim();
     if (value !== "" && !getProvider(id).auth.includes("apikey")) {
       throw new Error(`${getProvider(id).label} no usa clave de API.`);
     }
-    secrets.update((data) => {
+    await secrets.update((data) => {
       if (value === "") {
         delete data.apiKeys[id];
         delete data.oauthKeys[id];
@@ -559,7 +562,7 @@ function registerIpc(): void {
   handleIpc(IPC.logout, async (provider) => {
     const id = parseProviderId(provider);
     if (id === "chatgpt") await logoutChatGPT(secrets);
-    else if (id === "openrouter") logoutOpenRouter(secrets);
+    else if (id === "openrouter") await logoutOpenRouter(secrets);
     return toPublic();
   });
 

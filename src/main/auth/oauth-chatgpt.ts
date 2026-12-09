@@ -122,10 +122,10 @@ function isAuthOrigin(url: string): boolean {
 }
 
 /** Crea el identificador estable de esta instalación (una sola vez). */
-function ensureHostId(store: ISecretStore): string {
+async function ensureHostId(store: ISecretStore): Promise<string> {
   if (!store.get().hostId) {
     const hostId = `urn:uuid:${randomUUID()}`;
-    store.update((d) => {
+    await store.update((d) => {
       d.hostId = d.hostId ?? hostId;
     });
   }
@@ -161,7 +161,7 @@ async function postToken(body: URLSearchParams): Promise<PostResult> {
 
 /** Inicia sesión con ChatGPT en el navegador y guarda la sesión cifrada. */
 export const loginChatGPT: OAuthLogin = async (store, signal) => {
-  const hostId = ensureHostId(store);
+  const hostId = await ensureHostId(store);
   const storedClientId = store.get().chatgptClientId;
   const dynamic = storedClientId === undefined;
   const requestedClientId = storedClientId ?? DYNAMIC_CLIENT_ID;
@@ -262,7 +262,7 @@ export const loginChatGPT: OAuthLogin = async (store, signal) => {
     };
     if (account) session.account = account;
 
-    store.update((d) => {
+    await store.update((d) => {
       d.chatgptClientId = clientId;
       d.chatgpt = session;
     });
@@ -304,7 +304,7 @@ async function refreshSession(store: ISecretStore, session: ChatGPTSession): Pro
   if (result.kind === "http") {
     if (result.code && DEAD_REFRESH_CODES.has(result.code)) {
       // Keep chatgptClientId and hostId so a new login reuses the same registration.
-      store.update((d) => {
+      await store.update((d) => {
         delete d.chatgpt;
       });
       throw new Error(SESSION_EXPIRED_MSG);
@@ -316,7 +316,7 @@ async function refreshSession(store: ISecretStore, session: ChatGPTSession): Pro
   if (!tokens) throw new Error("No pude renovar la sesión de ChatGPT (respuesta inesperada).");
   const expiresAt = Date.now() + (tokens.expiresIn ?? DEFAULT_EXPIRES_IN_S) * 1000;
 
-  store.update((d) => {
+  await store.update((d) => {
     const current = d.chatgpt;
     // If the user logged out meanwhile, do not resurrect the session.
     if (!current || current.refreshToken !== session.refreshToken) return;
@@ -332,7 +332,7 @@ async function refreshSession(store: ISecretStore, session: ChatGPTSession): Pro
 export async function logoutChatGPT(store: ISecretStore): Promise<void> {
   const session = store.get().chatgpt;
   if (session) await revokeRefreshToken(session.refreshToken, session.clientId);
-  store.update((d) => {
+  await store.update((d) => {
     delete d.chatgpt;
   });
 }

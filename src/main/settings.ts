@@ -169,11 +169,12 @@ function applyPatch(base: Settings, patch: unknown, strict: boolean): Settings {
 }
 
 /** Clave de API del formato v1 (apiKeyEnc cifrada con safeStorage, o apiKey en claro). Nunca se registra. */
-function readLegacyKey(raw: Raw): string {
+async function readLegacyKey(raw: Raw): Promise<string> {
   if (typeof raw.apiKeyEnc === "string" && raw.apiKeyEnc !== "") {
-    if (!safeStorage.isEncryptionAvailable()) return "";
     try {
-      return safeStorage.decryptString(Buffer.from(raw.apiKeyEnc, "base64")).trim();
+      if (!(await safeStorage.isAsyncEncryptionAvailable())) return "";
+      const { result } = await safeStorage.decryptStringAsync(Buffer.from(raw.apiKeyEnc, "base64"));
+      return result.trim();
     } catch {
       return "";
     }
@@ -189,7 +190,7 @@ export class SettingsStore {
    * Carga settings.json. Tolera archivo ausente o corrupto. Si el archivo es del formato v1,
    * migra: provider = anthropic, modelo a providers.anthropic y la clave a `secrets`.
    */
-  load(secrets: ISecretStore): void {
+  async load(secrets: ISecretStore): Promise<void> {
     const raw = this.readFile();
     const legacy = !isRecord(raw.providers);
 
@@ -209,7 +210,7 @@ export class SettingsStore {
     );
 
     if (!legacy || Object.keys(raw).length === 0) return;
-    this.migrateLegacyFile(raw, secrets);
+    await this.migrateLegacyFile(raw, secrets);
   }
 
   /** Ajustes completos del proceso main (sin secretos). */
@@ -225,12 +226,12 @@ export class SettingsStore {
     return this.get();
   }
 
-  private migrateLegacyFile(raw: Raw, secrets: ISecretStore): void {
-    const key = readLegacyKey(raw);
+  private async migrateLegacyFile(raw: Raw, secrets: ISecretStore): Promise<void> {
+    const key = await readLegacyKey(raw);
     const hadKey = raw.apiKeyEnc !== undefined || raw.apiKey !== undefined;
     if (key !== "") {
       try {
-        secrets.update((data) => {
+        await secrets.update((data) => {
           data.apiKeys.anthropic = key;
         });
       } catch (err) {

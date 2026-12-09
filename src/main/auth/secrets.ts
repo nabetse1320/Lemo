@@ -65,26 +65,38 @@ export class SecretStore implements ISecretStore {
   private data: SecretsData = emptyData();
   /** true si el archivo cifrado no se pudo descifrar: no se sobrescribe para no perder datos. */
   private locked = false;
+  /** Cola de escrituras: evita que dos update() concurrentes se pisen. */
+  private queue: Promise<void> = Promise.resolve();
 
   private file(): string {
     return path.join(app.getPath("userData"), "secrets.json");
   }
 
   /** Carga secrets.json. Tolera archivo ausente o corrupto (empieza vacío). */
-  load(): void {
+  async load(): Promise<void> {
     this.locked = false;
-    this.data = this.readFile();
+    const { data, reEncrypt } = await this.readFile();
+    this.data = data;
+    if (reEncrypt) {
+      // La clave del sistema rotó: se vuelve a cifrar con la actual (mejor esfuerzo).
+      await this.update(() => undefined).catch(() => undefined);
+    }
   }
 
   get(): SecretsData {
     return structuredClone(this.data);
   }
 
-  update(mutator: (data: SecretsData) => void): void {
-    const next = structuredClone(this.data);
-    mutator(next);
-    this.persist(next);
-    this.data = next;
+  update(mutator: (data: SecretsData) => void): Promise<void> {
+    const run = async (): Promise<void> => {
+      const next = structuredClone(this.data);
+      mutator(next);
+      await this.persist(next);
+      this.data = next;
+    };
+    const result = this.queue.then(run, run);
+    this.queue = result.catch(() => undefined);
+    return result;
   }
 
   authState(provider: ProviderId): ProviderAuthState {
@@ -103,37 +115,42 @@ export class SecretStore implements ISecretStore {
     return state;
   }
 
-  private readFile(): SecretsData {
+  private async readFile(): Promise<{ data: SecretsData; reEncrypt: boolean }> {
+    const empty = { data: emptyData(), reEncrypt: false };
     let raw: unknown;
     try {
       raw = JSON.parse(fs.readFileSync(this.file(), "utf8").replace(/^\uFEFF/, ""));
     } catch {
-      return emptyData(); // ausente o corrupto
+      return empty; // ausente o corrupto
     }
-    if (!isRecord(raw) || raw.v !== FILE_VERSION) return emptyData();
+    if (!isRecord(raw) || raw.v !== FILE_VERSION) return empty;
 
     if (typeof raw.enc === "string") {
-      if (!safeStorage.isEncryptionAvailable()) {
-        this.locked = true;
-        return emptyData();
-      }
       try {
-        const json: unknown = JSON.parse(safeStorage.decryptString(Buffer.from(raw.enc, "base64")));
-        return sanitize(json);
+        if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+          this.locked = true;
+          return empty;
+        }
+        // decryptStringAsync también lee lo cifrado con la antigua encryptString.
+        const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(Buffer.from(raw.enc, "base64"));
+        return { data: sanitize(JSON.parse(result)), reEncrypt: shouldReEncrypt };
       } catch {
         this.locked = true;
-        return emptyData();
+        return empty;
       }
     }
-    return sanitize(raw.plain);
+    // En claro (sin cifrado disponible al guardarse): se cifra en cuanto sea posible.
+    const data = sanitize(raw.plain);
+    const canEncrypt = await safeStorage.isAsyncEncryptionAvailable().catch(() => false);
+    return { data, reEncrypt: canEncrypt };
   }
 
-  private persist(data: SecretsData): void {
+  private async persist(data: SecretsData): Promise<void> {
     if (this.locked) {
       throw new Error("No puedo leer los secretos guardados, así que no los sobrescribo. Revisa secrets.json.");
     }
-    const body: Stored = safeStorage.isEncryptionAvailable()
-      ? { v: FILE_VERSION, enc: safeStorage.encryptString(JSON.stringify(data)).toString("base64") }
+    const body: Stored = (await safeStorage.isAsyncEncryptionAvailable())
+      ? { v: FILE_VERSION, enc: (await safeStorage.encryptStringAsync(JSON.stringify(data))).toString("base64") }
       : { v: FILE_VERSION, plain: data };
 
     const file = this.file();
