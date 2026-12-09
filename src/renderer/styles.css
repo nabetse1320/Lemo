@@ -64,6 +64,12 @@ body {
 #stage {
   position: fixed;
   inset: 0;
+  overflow: hidden;
+}
+
+/* Mientras main recoloca la ventana: oculto sin transición para no ver al personaje saltar. */
+#stage.relayouting {
+  opacity: 0;
 }
 
 .messages,
@@ -77,7 +83,7 @@ select {
 
 /* ---------- Personaje ---------- */
 
-/* left/top los fija renderer/character.ts (posición en pantalla menos el origen del área). */
+/* left/top los fija renderer/character.ts (applyLayout) con la posición dentro de la ventana. */
 .lemo-character {
   position: absolute;
   left: 0;
@@ -308,7 +314,7 @@ select {
 
 /* ---------- Panel de chat ---------- */
 
-/* left/top, max-height y --tail-x los calcula renderer/chat.ts (updatePlacement). */
+/* left/top, max-height y --tail-x los calcula renderer/chat.ts (updatePlacement) a partir de main. */
 .chat-panel {
   position: absolute;
   left: 0;

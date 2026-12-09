@@ -3,14 +3,11 @@ import { SettingsPanel } from "./settings";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
 import type { PublicSettings } from "../shared/types";
-import { computePanelPlacement, getStage } from "./layout";
-import type { Rect } from "./layout";
+import { computePanelPlacement, getLayout } from "./layout";
 
 /** Panel de chat de Lemo: mensajes, entrada, estado, aprobaciones y ajustes. */
 
 export interface ChatHooks {
-  /** Rectángulo del personaje en coordenadas locales a la ventana (para colocar el panel). */
-  getAnchor(): Rect;
   /** El campo de texto gana (true) o pierde (false) el foco. */
   onInputFocusChange(focused: boolean): void;
   /** El usuario envió un mensaje. */
@@ -212,23 +209,23 @@ export class ChatPanel {
   }
 
   /**
-   * Coloca el panel junto al personaje: arriba o abajo según el espacio disponible, alineado
-   * con el lado del personaje más cercano al centro del área, con la cola apuntando a Lemo.
-   * Llamar al abrir, al mover el personaje o al cambiar el área (usar scheduleUpdate en bucles).
+   * Coloca el panel junto al personaje según la última colocación de main (arriba o abajo, a la
+   * izquierda o a la derecha del personaje), con la cola apuntando a Lemo.
+   * Llamar al abrir, al recibir un evento "layout" o al cambiar el contenido (usar scheduleUpdate).
    */
   updatePlacement(): void {
+    const layout = getLayout();
+    // Sin colocación de main todavía: el evento "layout" volverá a pedir la colocación.
+    if (!layout) return;
     const el = this.el;
-    const anchor = this.hooks.getAnchor();
-    const area = getStage();
 
-    // Altura natural (sin el tope de max-height) para decidir el lado.
+    // Altura natural (sin el tope de max-height) para ajustar el tope al espacio disponible.
     const previousMaxHeight = el.style.maxHeight;
     el.style.maxHeight = "none";
     const contentHeight = el.offsetHeight;
-    const panelWidth = el.offsetWidth;
     el.style.maxHeight = previousMaxHeight;
 
-    const p = computePanelPlacement(anchor, area, panelWidth, contentHeight);
+    const p = computePanelPlacement(layout, contentHeight);
     const key = `${p.left}|${p.top}|${p.maxHeight}|${p.below}|${p.tailX}`;
     if (key === this.lastPlacement) return;
     this.lastPlacement = key;

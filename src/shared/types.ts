@@ -293,10 +293,56 @@ export type WindowEvent =
   /** Abrir el panel de ajustes (p. ej. desde la bandeja). */
   | { type: "open_settings" }
   /**
-   * La ventana cubre ahora este rectángulo (área de trabajo de una pantalla, en DIP de pantalla).
-   * Se envía al cargar, al cambiar de pantalla y al cambiar la resolución.
+   * Nueva colocación de la ventana y del personaje dentro de ella. main la envía al cargar,
+   * tras cada moveCharacterTo y cuando cambian las pantallas. Ver LAYOUT.
    */
-  | { type: "bounds"; x: number; y: number; width: number; height: number };
+  | ({ type: "layout" } & WindowLayout)
+  /**
+   * main va a mover la ventana y a cambiar la posición del personaje dentro de ella. El renderer
+   * oculta el contenido, espera a que se pinte oculto y llama a lemo.relayoutReady(); lo vuelve a
+   * mostrar tras aplicar el siguiente "layout". Así no se ve al personaje saltar un fotograma.
+   */
+  | { type: "relayout_prepare" };
+
+/**
+ * Medidas compartidas por main y renderer. La ventana mide solo lo necesario para el personaje
+ * y el chat (si la ventana cubriera la pantalla, los navegadores Chromium la tomarían por una
+ * ventana que los tapa y dejarían de dibujar).
+ */
+export const LAYOUT = {
+  /** Lado del cuadro del personaje (.lemo-character). */
+  character: 150,
+  /** Ancho del panel de chat. */
+  panelWidth: 360,
+  /** Alto máximo del panel de chat. */
+  panelMaxHeight: 410,
+  /** Separación entre el personaje y el panel. */
+  gap: 10,
+  /** Margen transparente alrededor (sombras, cola del bocadillo, destellos). */
+  margin: 16,
+  /** Posición inicial: distancia del personaje al borde derecho e inferior del área de trabajo. */
+  defaultRight: 28,
+  defaultBottom: 24,
+} as const;
+
+/** Tamaño fijo de la ventana. */
+export const WINDOW_SIZE = {
+  width: LAYOUT.panelWidth + 2 * LAYOUT.margin,
+  height: LAYOUT.panelMaxHeight + LAYOUT.gap + LAYOUT.character + 2 * LAYOUT.margin,
+} as const;
+
+export interface WindowLayout {
+  /** Esquina superior izquierda de la ventana en DIP de pantalla. */
+  windowX: number;
+  windowY: number;
+  /** Esquina superior izquierda del personaje, relativa a la ventana. */
+  charX: number;
+  charY: number;
+  /** true = el chat va debajo del personaje; false = encima. */
+  below: boolean;
+  /** true = el chat se extiende a la derecha (alineado con el borde izquierdo del personaje). */
+  alignLeft: boolean;
+}
 
 /** API expuesta en window.lemo por el preload. */
 export interface LemoAPI {
@@ -325,12 +371,15 @@ export interface LemoAPI {
   /** true = la ventana recibe clics; false = los clics atraviesan las zonas transparentes. */
   setInteractive(interactive: boolean): void;
   /**
-   * La ventana cubre el área de trabajo de una pantalla y el personaje se mueve dentro con CSS.
-   * Al arrastrarlo fuera de esa área, pide a main que lleve la ventana a la pantalla que
-   * contiene (o está más cerca de) ese punto en coordenadas de pantalla. Si cambia, main
-   * responde con un WindowEvent "bounds".
+   * Pide colocar la esquina superior izquierda del personaje en ese punto (DIP de pantalla).
+   * main lo ajusta al área de trabajo de la pantalla más cercana, mueve la ventana y responde
+   * con un WindowEvent "layout".
+   * live = true mientras se arrastra: la ventana se mueve en bloque con el personaje (el chat no
+   * cambia de lado). live = false al soltar o al restaurar: se recalcula la colocación completa.
    */
-  moveToDisplayAt(screenX: number, screenY: number): void;
+  moveCharacterTo(screenX: number, screenY: number, live: boolean): void;
+  /** Respuesta a "relayout_prepare": el contenido ya se pintó oculto. */
+  relayoutReady(): void;
   /** El renderer terminó la animación de esconderse: main oculta la ventana. */
   hideDone(): void;
   /** Pide a main que esconda a Lemo (con animación). */
@@ -356,7 +405,8 @@ export const IPC = {
   windowEvent: "lemo:window-event", // main -> renderer (WindowEvent)
   activity: "lemo:activity", // send()
   setInteractive: "lemo:set-interactive", // send(boolean)
-  moveToDisplayAt: "lemo:move-to-display-at", // send(screenX, screenY)
+  moveCharacterTo: "lemo:move-character-to", // send(screenX, screenY, live)
+  relayoutReady: "lemo:relayout-ready", // send()
   hideDone: "lemo:hide-done", // send()
   requestHide: "lemo:request-hide", // send()
   quit: "lemo:quit", // send()

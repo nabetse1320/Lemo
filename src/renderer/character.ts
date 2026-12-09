@@ -1,20 +1,13 @@
-import type { CharacterState } from "../shared/types";
-import {
-  CHARACTER_SIZE,
-  centerOf,
-  clampCharacter,
-  containsPoint,
-  defaultCharacterPosition,
-  getStage,
-  loadSavedPosition,
-  savePosition,
-} from "./layout";
-import type { Point, Rect } from "./layout";
+import { LAYOUT } from "../shared/types";
+import type { CharacterState, WindowLayout } from "../shared/types";
+import { characterScreenPos, getLayout, loadSavedPosition, savePosition } from "./layout";
+import type { Point } from "./layout";
 
 /**
  * Lemo: personaje animado en SVG. Los estados son clases CSS en la raíz (state-*);
  * las animaciones de aparición, desaparición, parpadeo y arrastre usan Web Animations.
- * La posición se guarda en coordenadas de pantalla (DIP); el CSS usa left/top relativos al área.
+ * La posición dentro de la ventana la fija main (evento "layout", ver applyLayout); al arrastrar
+ * se pide a main que mueva la ventana (moveCharacterTo) y la posición se guarda en pantalla.
  */
 
 const STATES: readonly CharacterState[] = ["idle", "listening", "thinking", "talking", "working", "error"];
@@ -122,22 +115,18 @@ const HOP_FRAMES: Keyframe[] = [
 
 const SPARKLE_COUNT = 6;
 const DRAG_THRESHOLD_PX = 4;
-/** Intervalo mínimo entre peticiones moveToDisplayAt mientras se arrastra fuera del área. */
-const DISPLAY_REQUEST_INTERVAL_MS = 150;
 
 interface Press {
   id: number;
   startX: number;
   startY: number;
-  /** Posición del personaje al pulsar (pantalla, DIP). */
-  startPos: Point;
+  /** Esquina superior izquierda del personaje al pulsar (pantalla, DIP). */
+  start: Point;
   dragging: boolean;
 }
 
 export interface CharacterHooks {
   onClick(): void;
-  /** La posición del personaje ha cambiado (arrastre o recolocación). */
-  onMove(): void;
 }
 
 function prefersReducedMotion(): boolean {
@@ -155,17 +144,13 @@ export class Character {
   private busy = false;
   private press: Press | null = null;
   private readonly hooks: CharacterHooks;
-  /** Esquina superior izquierda del cuadro, en pantalla (DIP), ya ajustada al área. */
-  private pos: Point;
-  /** Posición pedida sin ajustar al área; al recolocar tras un cambio de pantalla se parte de aquí. */
-  private target: Point;
-  /** Posición guardada pendiente de aplicar en cuanto llegue el siguiente "bounds". */
-  private pendingRestore: Point | null = null;
-  /** El usuario ha colocado al personaje: al recolocarlo se vuelve a guardar. */
-  private placedByUser = false;
-  private lastDisplayRequest = Number.NEGATIVE_INFINITY;
-  private displayTimer: number | null = null;
-  private pendingDisplay: Point | null = null;
+  /** Movimiento de la ventana pendiente de enviar a main (se envía una vez por frame). */
+  private pendingMove: Point | null = null;
+  private moveFrame = 0;
+  /** Último punto enviado durante el arrastre (para la recolocación final al soltar). */
+  private lastSent: Point | null = null;
+  /** Tras soltar, guarda la posición con cada respuesta de main (la última es la definitiva). */
+  private saveOnLayout = false;
 
   constructor(parent: HTMLElement, hooks: CharacterHooks) {
     this.hooks = hooks;
@@ -177,10 +162,6 @@ export class Character {
     this.el.innerHTML = SVG_MARKUP;
     parent.appendChild(this.el);
 
-    this.pos = defaultCharacterPosition(getStage());
-    this.target = this.pos;
-    this.applyPosition();
-
     this.bindPointer();
     this.bindPupils();
     this.scheduleBlink();
@@ -191,51 +172,20 @@ export class Character {
     return this.press?.dragging === true;
   }
 
-  /** Rectángulo del personaje en coordenadas locales a la ventana (el mismo sistema que #stage). */
-  localRect(): Rect {
-    const area = getStage();
-    return { x: this.pos.x - area.x, y: this.pos.y - area.y, width: CHARACTER_SIZE, height: CHARACTER_SIZE };
+  /** Coloca el personaje según la colocación de main (posición dentro de la ventana). */
+  applyLayout(layout: WindowLayout): void {
+    this.el.style.left = `${layout.charX}px`;
+    this.el.style.top = `${layout.charY}px`;
+    if (this.saveOnLayout && !this.isDragging()) savePosition(characterScreenPos(layout));
   }
 
   /**
-   * Aplica la posición guardada, o la predeterminada. Si la posición guardada está en otra pantalla,
-   * pide a main esa pantalla y la aplica en el siguiente evento "bounds".
+   * Si hay una posición guardada, pide a main que coloque al personaje allí (la respuesta llega
+   * como evento "layout"). Si no, no hace nada: main ya lo colocó en la posición predeterminada.
    */
   restorePosition(): void {
-    const area = getStage();
     const saved = loadSavedPosition();
-    if (!saved) {
-      this.target = defaultCharacterPosition(area);
-    } else {
-      this.placedByUser = true;
-      const center = centerOf(saved);
-      if (containsPoint(area, center)) {
-        this.target = saved;
-      } else {
-        this.pendingRestore = saved;
-        this.target = defaultCharacterPosition(area);
-        window.lemo.moveToDisplayAt(center.x, center.y);
-      }
-    }
-    this.pos = clampCharacter(this.target, area);
-    this.applyPosition();
-    this.hooks.onMove();
-  }
-
-  /** Recoloca al personaje en el área actual (cambio de pantalla o de resolución). */
-  reposition(): void {
-    const area = getStage();
-    if (this.pendingRestore) {
-      this.target = this.pendingRestore;
-      this.pendingRestore = null;
-    }
-    const before = this.pos;
-    this.pos = clampCharacter(this.target, area);
-    this.applyPosition();
-    if (this.placedByUser && (this.pos.x !== before.x || this.pos.y !== before.y)) {
-      savePosition(this.pos);
-    }
-    this.hooks.onMove();
+    if (saved) window.lemo.moveCharacterTo(saved.x, saved.y, false);
   }
 
   setState(next: CharacterState): void {
@@ -311,23 +261,17 @@ export class Character {
     }
   }
 
-  /** Coloca el cuadro según la posición en pantalla y el origen del área. */
-  private applyPosition(): void {
-    const area = getStage();
-    this.el.style.left = `${this.pos.x - area.x}px`;
-    this.el.style.top = `${this.pos.y - area.y}px`;
-  }
-
   private bindPointer(): void {
     const el = this.el;
 
     el.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || this.busy) return;
+      const layout = getLayout();
+      if (e.button !== 0 || this.busy || !layout) return;
       this.press = {
         id: e.pointerId,
         startX: e.screenX,
         startY: e.screenY,
-        startPos: { ...this.pos },
+        start: characterScreenPos(layout),
         dragging: false,
       };
       el.setPointerCapture(e.pointerId);
@@ -339,6 +283,7 @@ export class Character {
       if (!p.dragging) {
         if (Math.hypot(e.screenX - p.startX, e.screenY - p.startY) <= DRAG_THRESHOLD_PX) return;
         p.dragging = true;
+        this.saveOnLayout = false;
         el.classList.add("dragging");
       }
       this.dragTo(p, e.screenX, e.screenY);
@@ -359,47 +304,33 @@ export class Character {
     });
   }
 
-  /**
-   * Posición = posición al pulsar + desplazamiento del puntero, ajustada al área actual.
-   * Si el puntero está fuera del área, pide a main la pantalla que lo contiene.
-   */
-  private dragTo(p: Press, screenX: number, screenY: number): void {
-    const area = getStage();
-    const pointer: Point = { x: screenX, y: screenY };
-    this.target = {
-      x: p.startPos.x + (screenX - p.startX),
-      y: p.startPos.y + (screenY - p.startY),
-    };
-    if (containsPoint(area, pointer)) {
-      this.pendingDisplay = null;
-    } else {
-      this.requestDisplay(pointer);
-    }
-    this.pos = clampCharacter(this.target, area);
-    this.applyPosition();
-    this.hooks.onMove();
-  }
-
-  /** Pide a main la pantalla de un punto, como mucho una vez cada 150 ms (la última petición se envía al final). */
-  private requestDisplay(p: Point): void {
-    this.pendingDisplay = p;
-    const wait = DISPLAY_REQUEST_INTERVAL_MS - (performance.now() - this.lastDisplayRequest);
-    if (wait <= 0) {
-      this.flushDisplay();
-    } else if (this.displayTimer === null) {
-      this.displayTimer = window.setTimeout(() => {
-        this.displayTimer = null;
-        this.flushDisplay();
-      }, wait);
+  /** Pide mover la ventana para que el personaje quede en ese punto de pantalla (una vez por frame). */
+  private queueMove(x: number, y: number): void {
+    this.pendingMove = { x: Math.round(x), y: Math.round(y) };
+    if (this.moveFrame === 0) {
+      this.moveFrame = requestAnimationFrame(() => {
+        this.moveFrame = 0;
+        this.flushMove();
+      });
     }
   }
 
-  private flushDisplay(): void {
-    const p = this.pendingDisplay;
+  /** Envía a main el último movimiento pendiente, si lo hay. */
+  private flushMove(): void {
+    if (this.moveFrame !== 0) {
+      cancelAnimationFrame(this.moveFrame);
+      this.moveFrame = 0;
+    }
+    const p = this.pendingMove;
     if (!p) return;
-    this.pendingDisplay = null;
-    this.lastDisplayRequest = performance.now();
-    window.lemo.moveToDisplayAt(Math.round(p.x), Math.round(p.y));
+    this.pendingMove = null;
+    this.lastSent = p;
+    window.lemo.moveCharacterTo(p.x, p.y, true);
+  }
+
+  /** Posición = posición al pulsar + desplazamiento del puntero. main ajusta el resultado a la pantalla. */
+  private dragTo(p: Press, screenX: number, screenY: number): void {
+    this.queueMove(p.start.x + (screenX - p.startX), p.start.y + (screenY - p.startY));
   }
 
   private finishPress(e: PointerEvent, allowClick: boolean): void {
@@ -412,11 +343,14 @@ export class Character {
       if (allowClick) this.hooks.onClick();
       return;
     }
-    // Si se soltó dentro del área, la posición pedida es la real; si no, se conserva para
-    // reaplicarla cuando main confirme la nueva pantalla.
-    if (containsPoint(getStage(), { x: e.screenX, y: e.screenY })) this.target = { ...this.pos };
-    this.placedByUser = true;
-    savePosition(this.pos);
+    // Envía ya el último movimiento y pide la colocación definitiva (puede cambiar el lado del chat).
+    // La posición se guarda al llegar cada respuesta de main.
+    this.flushMove();
+    if (this.lastSent) window.lemo.moveCharacterTo(this.lastSent.x, this.lastSent.y, false);
+    this.lastSent = null;
+    this.saveOnLayout = true;
+    const layout = getLayout();
+    if (layout) savePosition(characterScreenPos(layout));
   }
 
   /** Las pupilas siguen al puntero dentro de la ventana (máximo ~3-4 px). */
@@ -424,9 +358,10 @@ export class Character {
     window.addEventListener(
       "mousemove",
       (e) => {
-        const local = this.localRect();
-        const cx = local.x + local.width / 2;
-        const cy = local.y + local.height * 0.45;
+        const layout = getLayout();
+        if (!layout) return;
+        const cx = layout.charX + LAYOUT.character / 2;
+        const cy = layout.charY + LAYOUT.character * 0.45;
         const nx = clamp((e.clientX - cx) / 160, -1, 1);
         const ny = clamp((e.clientY - cy) / 160, -1, 1);
         this.el.style.setProperty("--mx", `${(nx * 3.2).toFixed(2)}px`);

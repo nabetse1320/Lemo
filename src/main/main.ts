@@ -17,7 +17,9 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   IPC,
+  LAYOUT,
   PROVIDERS,
+  WINDOW_SIZE,
   getProvider,
   type AssistantEvent,
   type ProviderAuthState,
@@ -26,6 +28,7 @@ import {
   type Settings,
   type SettingsPatch,
   type WindowEvent,
+  type WindowLayout,
 } from "../shared/types";
 import { Computer } from "./computer/computer";
 import { AssistantRouter } from "./providers/router";
@@ -61,8 +64,10 @@ let secrets: SecretStore;
 let computer: Computer;
 let assistant: IAssistant;
 let win: BrowserWindow | null = null;
-/** Pantalla en la que está la ventana (su área de trabajo). */
-let currentDisplayId: number | null = null;
+/** Esquina superior izquierda del personaje, en DIP de pantalla. */
+let charPos: { x: number; y: number } | null = null;
+/** Último diseño enviado al renderer. */
+let lastLayout: WindowLayout | null = null;
 let tray: Tray | null = null;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -137,9 +142,10 @@ async function start(): Promise<void> {
   createTray();
   registerHotkeys(store.get());
 
-  screen.on("display-metrics-changed", () => relocateWindow());
-  screen.on("display-removed", () => relocateWindow());
-  screen.on("display-added", () => relocateWindow());
+  // Al cambiar las pantallas se vuelve a ajustar al personaje a las áreas de trabajo actuales.
+  screen.on("display-metrics-changed", () => applyLayout(charPos ?? defaultCharPos()));
+  screen.on("display-removed", () => applyLayout(charPos ?? defaultCharPos()));
+  screen.on("display-added", () => applyLayout(charPos ?? defaultCharPos()));
   idleTimer = setInterval(checkIdle, IDLE_CHECK_MS);
 }
 
@@ -177,15 +183,18 @@ function toPublic(): PublicSettings {
 
 // ---------- Utilidades de envío al renderer ----------
 
+/** true cuando la página del renderer terminó de cargar y puede recibir mensajes. */
+let rendererReady = false;
+/** Mensajes enviados antes de que el renderer estuviera listo; se entregan al terminar la carga. */
+const pendingToRenderer: Array<[string, unknown]> = [];
+
 function sendToRenderer(channel: string, payload: unknown): void {
   if (!win || win.isDestroyed()) return;
   const wc = win.webContents;
   if (wc.isDestroyed()) return;
-  if (wc.isLoading()) {
-    // Si la página aún carga, el mensaje se entrega al terminar la carga.
-    wc.once("did-finish-load", () => {
-      if (!wc.isDestroyed()) wc.send(channel, payload);
-    });
+  // No se usa wc.isLoading(): dentro de did-finish-load aún puede ser true y el mensaje se perdería.
+  if (!rendererReady) {
+    pendingToRenderer.push([channel, payload]);
     return;
   }
   wc.send(channel, payload);
@@ -214,39 +223,143 @@ function bumpActivity(): void {
 
 // ---------- Ventana y visibilidad ----------
 
-/**
- * Coloca la ventana sobre el área de trabajo de una pantalla (sin barra de tareas) y avisa al renderer.
- * Siempre envía el evento "bounds", porque el área de trabajo pudo cambiar aunque la ventana no se mueva.
- */
-function placeOnDisplay(display: Electron.Display): void {
-  const w = win;
-  if (!w || w.isDestroyed()) return;
-  const area = display.workArea;
-  const b = w.getBounds();
-  if (b.x !== area.x || b.y !== area.y || b.width !== area.width || b.height !== area.height) {
-    w.setBounds(area);
-  }
-  currentDisplayId = display.id;
-  sendWindowEvent({ type: "bounds", x: area.x, y: area.y, width: area.width, height: area.height });
+/** Posición inicial del personaje: esquina inferior derecha del área de trabajo principal. */
+function defaultCharPos(): { x: number; y: number } {
+  const area = screen.getPrimaryDisplay().workArea;
+  return {
+    x: area.x + area.width - LAYOUT.defaultRight - LAYOUT.character,
+    y: area.y + area.height - LAYOUT.defaultBottom - LAYOUT.character,
+  };
 }
 
-/** Vuelve a colocar la ventana en su pantalla; si ya no existe, usa la principal. */
-function relocateWindow(): void {
-  if (!win || win.isDestroyed()) return;
-  const display =
-    screen.getAllDisplays().find((d) => d.id === currentDisplayId) ?? screen.getPrimaryDisplay();
-  placeOnDisplay(display);
+/** Limita un valor al rango [min, max]; si el rango está invertido, usa min. */
+function clampRange(value: number, min: number, max: number): number {
+  return max < min ? min : Math.min(Math.max(value, min), max);
+}
+
+/**
+ * Calcula dónde van la ventana, el personaje y el panel de chat para una posición deseada del personaje.
+ * Solo lee las pantallas; no toca la ventana.
+ */
+function computeLayout(
+  desired: { x: number; y: number },
+  keep?: WindowLayout,
+): {
+  bounds: Electron.Rectangle;
+  layout: WindowLayout;
+  char: { x: number; y: number };
+} {
+  const C = LAYOUT.character;
+  const M = LAYOUT.margin;
+  const W = WINDOW_SIZE.width;
+  const H = WINDOW_SIZE.height;
+
+  const display = screen.getDisplayNearestPoint({
+    x: Math.round(desired.x + C / 2),
+    y: Math.round(desired.y + C / 2),
+  });
+  const area = display.workArea;
+
+  // El cuadro del personaje entero debe caber dentro del área de trabajo.
+  const cx = Math.round(clampRange(desired.x, area.x, area.x + area.width - C));
+  const cy = Math.round(clampRange(desired.y, area.y, area.y + area.height - C));
+
+  if (keep) {
+    // Arrastre: la ventana se mueve en bloque (mismo lado del chat, misma posición interna).
+    // Puede salirse un poco del área; al soltar se recoloca.
+    const kx = cx - keep.charX;
+    const ky = cy - keep.charY;
+    return {
+      bounds: { x: kx, y: ky, width: W, height: H },
+      layout: { ...keep, windowX: kx, windowY: ky },
+      char: { x: cx, y: cy },
+    };
+  }
+
+  // El chat va debajo si no cabe encima y debajo hay más sitio.
+  const need = LAYOUT.panelMaxHeight + LAYOUT.gap + M;
+  const roomAbove = cy - area.y;
+  const roomBelow = area.y + area.height - (cy + C);
+  const below = roomAbove < need && roomBelow > roomAbove;
+  const alignLeft = cx + C / 2 < area.x + area.width / 2;
+
+  // La ventana también queda dentro del área de trabajo.
+  const wantX = alignLeft ? cx - M : cx + C + M - W;
+  const wantY = below ? cy - M : cy + C + M - H;
+  const x = Math.round(clampRange(wantX, area.x, area.x + area.width - W));
+  const y = Math.round(clampRange(wantY, area.y, area.y + area.height - H));
+
+  return {
+    bounds: { x, y, width: W, height: H },
+    layout: { windowX: x, windowY: y, charX: cx - x, charY: cy - y, below, alignLeft },
+    char: { x: cx, y: cy },
+  };
+}
+
+type ComputedLayout = ReturnType<typeof computeLayout>;
+
+/** Recolocación esperando a que el renderer se oculte (ver WindowEvent "relayout_prepare"). */
+let pendingRelayout: { next: ComputedLayout; timer: NodeJS.Timeout } | null = null;
+/** Si el renderer no responde a tiempo, se recoloca igualmente. */
+const RELAYOUT_TIMEOUT_MS = 200;
+
+function sameLocal(a: WindowLayout, b: WindowLayout): boolean {
+  return a.charX === b.charX && a.charY === b.charY && a.below === b.below && a.alignLeft === b.alignLeft;
+}
+
+/**
+ * Coloca al personaje en esa posición (DIP de pantalla), mueve la ventana si hace falta y avisa al renderer.
+ * live = arrastre en curso: la ventana se mueve en bloque. Si la posición interna del personaje
+ * cambia, primero se oculta el contenido para que no se vea saltar.
+ */
+function applyLayout(desired: { x: number; y: number }, live = false): void {
+  const w = win;
+  if (!w || w.isDestroyed()) return;
+  const base = pendingRelayout?.next.layout ?? lastLayout;
+  const next = computeLayout(desired, live && base ? base : undefined);
+  charPos = next.char;
+
+  if (pendingRelayout) {
+    pendingRelayout.next = next;
+    return;
+  }
+  if (!lastLayout || sameLocal(lastLayout, next.layout) || !rendererReady || !w.isVisible()) {
+    commitLayout(next);
+    return;
+  }
+  pendingRelayout = { next, timer: setTimeout(finishRelayout, RELAYOUT_TIMEOUT_MS) };
+  sendWindowEvent({ type: "relayout_prepare" });
+}
+
+function finishRelayout(): void {
+  const pending = pendingRelayout;
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pendingRelayout = null;
+  commitLayout(pending.next);
+}
+
+/** Mueve la ventana y envía siempre el evento "layout" (el renderer lo necesita aunque no se mueva). */
+function commitLayout({ bounds, layout }: ComputedLayout): void {
+  const w = win;
+  if (!w || w.isDestroyed()) return;
+  const b = w.getBounds();
+  if (b.x !== bounds.x || b.y !== bounds.y || b.width !== bounds.width || b.height !== bounds.height) {
+    w.setBounds(bounds);
+  }
+  lastLayout = layout;
+  sendWindowEvent({ type: "layout", ...layout });
 }
 
 function createWindow(): void {
-  const primary = screen.getPrimaryDisplay();
-  const area = primary.workArea;
-  currentDisplayId = primary.id;
+  const init = computeLayout(defaultCharPos());
+  charPos = init.char;
+  lastLayout = init.layout;
   const w = new BrowserWindow({
-    x: area.x,
-    y: area.y,
-    width: area.width,
-    height: area.height,
+    x: init.bounds.x,
+    y: init.bounds.y,
+    width: init.bounds.width,
+    height: init.bounds.height,
     frame: false,
     transparent: true,
     backgroundColor: "#00000000",
@@ -258,7 +371,7 @@ function createWindow(): void {
     hasShadow: false,
     alwaysOnTop: true,
     show: false,
-    // La ventana cubre el área de trabajo; no debe superar la pantalla.
+    // La ventana es pequeña (solo personaje y chat); no debe superar la pantalla.
     enableLargerThanScreen: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -268,6 +381,15 @@ function createWindow(): void {
     },
   });
   win = w;
+
+  // Debe registrarse antes que cualquier otro did-finish-load: marca el renderer como listo.
+  w.webContents.on("did-start-loading", () => {
+    rendererReady = false;
+  });
+  w.webContents.on("did-finish-load", () => {
+    rendererReady = true;
+    for (const [channel, payload] of pendingToRenderer.splice(0)) w.webContents.send(channel, payload);
+  });
 
   w.setAlwaysOnTop(true, "screen-saver");
   w.setVisibleOnAllWorkspaces(true);
@@ -293,14 +415,11 @@ function createWindow(): void {
       });
     }
     // LEMO_DEBUG_POS=<x>,<y>: coloca al personaje en ese punto de pantalla (DIP) al arrancar.
+    // Se registra antes que el did-finish-load general, así el layout ya usa esta posición.
     const debugPos = process.env.LEMO_DEBUG_POS?.split(",").map(Number);
     if (debugPos?.length === 2 && debugPos.every(Number.isFinite)) {
       const [px, py] = debugPos;
-      w.webContents.once("did-finish-load", () => {
-        void w.webContents
-          .executeJavaScript(`localStorage.setItem("lemo.position", JSON.stringify({ x: ${px}, y: ${py} }))`)
-          .then(() => w.webContents.reload());
-      });
+      w.webContents.once("did-finish-load", () => applyLayout({ x: px, y: py }));
     }
     // LEMO_DEBUG_QUIT=<segundos>: sale de forma normal tras ese tiempo (guarda el estado de Chromium).
     const quitAfter = Number(process.env.LEMO_DEBUG_QUIT);
@@ -316,8 +435,8 @@ function createWindow(): void {
   // Las zonas transparentes dejan pasar los clics por defecto.
   w.setIgnoreMouseEvents(true, { forward: true });
 
-  // Al cargar (también tras recargar) el renderer necesita el rectángulo que cubre la ventana.
-  w.webContents.on("did-finish-load", () => relocateWindow());
+  // Al cargar (también tras recargar) el renderer necesita su diseño: ventana y posición del personaje.
+  w.webContents.on("did-finish-load", () => applyLayout(charPos ?? defaultCharPos()));
 
   // Ocultar en vez de cerrar, salvo al salir de la app.
   w.on("close", (e) => {
@@ -584,12 +703,14 @@ function registerIpc(): void {
     if (typeof value === "boolean") setInteractive(value);
   });
 
-  onIpc(IPC.moveToDisplayAt, (x, y) => {
+  // Se recibe en cada pointermove al arrastrar: sin registros ni trabajo extra.
+  onIpc(IPC.moveCharacterTo, (x, y, live) => {
     if (typeof x !== "number" || typeof y !== "number") return;
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    const d = screen.getDisplayNearestPoint({ x: Math.round(x), y: Math.round(y) });
-    if (d.id !== currentDisplayId) placeOnDisplay(d);
+    applyLayout({ x, y }, live === true);
   });
+
+  onIpc(IPC.relayoutReady, () => finishRelayout());
 
   onIpc(IPC.hideDone, () => {
     if (hiding) finishHide();

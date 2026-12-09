@@ -2,7 +2,7 @@ import type { AssistantEvent, CharacterState, PublicSettings, WindowEvent } from
 import { Character } from "./character";
 import { ChatPanel } from "./chat";
 import { stripMarkdown } from "./markdown";
-import { setStage } from "./layout";
+import { setLayout } from "./layout";
 
 /** Entrada del renderer: conecta el personaje, el chat, la voz y los eventos de main. */
 
@@ -57,7 +57,6 @@ function speak(text: string): void {
 // ---------- Componentes ----------
 
 const chat = new ChatPanel(stage, {
-  getAnchor: () => character.localRect(),
   onInputFocusChange: (focused) => {
     if (focused && charState === "idle") setCharState("listening");
     else if (!focused && charState === "listening") setCharState("idle");
@@ -78,11 +77,7 @@ const chat = new ChatPanel(stage, {
 
 const character = new Character(stage, {
   onClick: () => chat.toggle(),
-  onMove: () => chat.scheduleUpdate(),
 });
-
-// El panel de chat se recoloca al cambiar el tamaño de la ventana (el área llega con "bounds").
-window.addEventListener("resize", () => chat.scheduleUpdate());
 
 // ---------- Actividad y click-through ----------
 
@@ -183,11 +178,20 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
     case "open_settings":
       chat.showSettings();
       break;
-    case "bounds":
-      // La ventana cubre otra área (pantalla o resolución): el personaje se recoloca dentro.
-      setStage({ x: e.x, y: e.y, width: e.width, height: e.height });
-      character.reposition();
+    case "layout":
+      // main ha movido la ventana o al personaje: se coloca el personaje y el panel de chat.
+      setLayout(e);
+      character.applyLayout(e);
       chat.scheduleUpdate();
+      if (stage.classList.contains("relayouting")) {
+        // Se muestra en el mismo fotograma en que el chat se recoloca (rAF en el mismo orden).
+        requestAnimationFrame(() => stage.classList.remove("relayouting"));
+      }
+      break;
+    case "relayout_prepare":
+      // Oculta el contenido y avisa cuando ya se pintó oculto; main moverá entonces la ventana.
+      stage.classList.add("relayouting");
+      requestAnimationFrame(() => requestAnimationFrame(() => window.lemo.relayoutReady()));
       break;
     default:
       break;
