@@ -1,0 +1,27 @@
+{
+  "name": "lemo",
+  "version": "0.1.0",
+  "description": "Lemo: asistente de IA flotante con computer use",
+  "main": "dist/main.js",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "start": "node build.mjs && electron .",
+    "dev": "node build.mjs && electron . --dev"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "electron": "^45.7.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "electron@45.7.0": true,
+    "esbuild@0.28.2": true
+  }
+}

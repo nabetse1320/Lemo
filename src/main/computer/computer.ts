@@ -1,0 +1,700 @@
+// Computer use: screen capture and mouse/keyboard input. Input is delegated to
+// resources/input-host.ps1 (PowerShell + SendInput), which speaks a line-based JSON protocol.
+
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import path from "node:path";
+import { app, desktopCapturer, screen, type NativeImage } from "electron";
+import { parseCombo, type KeyCode } from "./keys";
+import {
+  READ_ONLY_ACTIONS,
+  type ComputerHooks,
+  type IComputer,
+  type ToolOutput,
+  type ToolOutputBlock,
+} from "./types";
+
+/** Long side of the screenshots returned to the model, in pixels. */
+const MAX_SHOT_SIDE = 1366;
+const JPEG_QUALITY = 80;
+const HOST_TIMEOUT_MS = 15_000;
+/** Pause after each input action so the UI can settle. */
+const SETTLE_MS = 120;
+const CLICK_GAP_MS = 60;
+const KEY_REPEAT_GAP_MS = 30;
+const DRAG_STEPS = 12;
+const DRAG_STEP_MS = 15;
+const WHEEL_DELTA = 120;
+const DEFAULT_SCROLL_AMOUNT = 3;
+const MAX_SCROLL_AMOUNT = 100;
+const MAX_REPEAT = 100;
+const MAX_HOLD_OR_WAIT_S = 300;
+const TYPE_CHUNK_CHARS = 50;
+const LABEL_MAX_CHARS = 30;
+
+const ACTIONS: ReadonlySet<string> = new Set([
+  "screenshot",
+  "zoom",
+  "left_click",
+  "right_click",
+  "middle_click",
+  "double_click",
+  "triple_click",
+  "left_click_drag",
+  "mouse_move",
+  "left_mouse_down",
+  "left_mouse_up",
+  "cursor_position",
+  "scroll",
+  "type",
+  "key",
+  "hold_key",
+  "wait",
+]);
+
+const SHIFT_VKS = [0x10, 0xa0, 0xa1];
+const CTRL_VKS = [0x11, 0xa2, 0xa3];
+const ALT_VKS = [0x12, 0xa4, 0xa5];
+
+const SCROLL_LABELS = new Map<string, string>([
+  ["up", "arriba"],
+  ["down", "abajo"],
+  ["left", "la izquierda"],
+  ["right", "la derecha"],
+]);
+
+type Button = "left" | "right" | "middle";
+
+/** Screen geometry: physical pixels of the primary display and the screenshot size derived from them. */
+interface Geometry {
+  physW: number;
+  physH: number;
+  shotW: number;
+  shotH: number;
+}
+
+interface HostReply {
+  id: number;
+  ok: boolean;
+  error?: string;
+  [field: string]: unknown;
+}
+
+interface PendingRequest {
+  resolve: (reply: HostReply) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function clamp(v: number, max: number): number {
+  return Math.min(Math.max(Math.round(v), 0), max);
+}
+
+function currentGeometry(): Geometry {
+  const display = screen.getPrimaryDisplay();
+  const physW = Math.round(display.bounds.width * display.scaleFactor);
+  const physH = Math.round(display.bounds.height * display.scaleFactor);
+  const scale = Math.min(1, MAX_SHOT_SIDE / Math.max(physW, physH));
+  return {
+    physW,
+    physH,
+    shotW: Math.round(physW * scale),
+    shotH: Math.round(physH * scale),
+  };
+}
+
+function imageBlock(data: string): ToolOutputBlock {
+  return { type: "image", source: { type: "base64", media_type: "image/jpeg", data } };
+}
+
+function coordField(input: Record<string, unknown>, key: string): [number, number] | undefined {
+  const v = input[key];
+  if (Array.isArray(v) && v.length === 2 && isNum(v[0]) && isNum(v[1])) {
+    return [v[0], v[1]];
+  }
+  return undefined;
+}
+
+function requireCoord(input: Record<string, unknown>, key: string): [number, number] {
+  const c = coordField(input, key);
+  if (!c) {
+    throw new Error(`Coordenadas inválidas en "${key}": se esperan [x, y]`);
+  }
+  return c;
+}
+
+function numField(input: Record<string, unknown>, key: string): number | undefined {
+  const v = input[key];
+  return isNum(v) ? v : undefined;
+}
+
+function textField(input: Record<string, unknown>, key: string): string | undefined {
+  const v = input[key];
+  return typeof v === "string" ? v : undefined;
+}
+
+/** Optional modifier/combo text; blank means "no keys". */
+function comboField(input: Record<string, unknown>): string | undefined {
+  const t = textField(input, "text");
+  return t && t.trim() ? t : undefined;
+}
+
+function requireText(input: Record<string, unknown>, key: string): string {
+  const t = textField(input, key);
+  if (t === undefined) {
+    throw new Error(`Falta el parámetro "${key}"`);
+  }
+  return t;
+}
+
+function seconds(input: Record<string, unknown>, key: string): number {
+  const v = numField(input, key);
+  if (v === undefined || v < 0) {
+    throw new Error(`Duración inválida en "${key}": se esperan segundos >= 0`);
+  }
+  return Math.min(v, MAX_HOLD_OR_WAIT_S);
+}
+
+function intField(
+  input: Record<string, unknown>,
+  key: string,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const v = numField(input, key);
+  if (v === undefined) {
+    return fallback;
+  }
+  return Math.min(Math.max(Math.round(v), min), max);
+}
+
+/** Human-readable combo for the UI: "ctrl+s" -> "Ctrl+S". */
+function prettyCombo(text: string): string {
+  const label = text
+    .split("+")
+    .map((part) => (part.length === 1 ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1)))
+    .join("+");
+  return label || "tecla";
+}
+
+function truncateLabel(text: string): string {
+  return text.length > LABEL_MAX_CHARS ? `${text.slice(0, LABEL_MAX_CHARS)}…` : text;
+}
+
+function resolveScriptPath(): string {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, "input-host.ps1")
+    : path.join(app.getAppPath(), "resources", "input-host.ps1");
+}
+
+/** Owns the PowerShell helper process: lazy start, JSON line protocol, per-request timeout. */
+class InputHost {
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private nextId = 1;
+  private buffer = "";
+  private readonly pending = new Map<number, PendingRequest>();
+
+  constructor(private readonly scriptPath: string) {}
+
+  request(cmd: Record<string, unknown>): Promise<HostReply> {
+    const proc = this.ensureStarted();
+    const id = this.nextId++;
+    return new Promise<HostReply>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.settle(id)?.reject(new Error("El asistente de entrada no respondió a tiempo"));
+        // A hung helper may still process queued input later; restart it on the next command.
+        proc.kill();
+      }, HOST_TIMEOUT_MS);
+      this.pending.set(id, { resolve, reject, timer });
+      proc.stdin.write(`${JSON.stringify({ id, ...cmd })}\n`, (err) => {
+        if (err) {
+          this.settle(id)?.reject(err);
+        }
+      });
+    });
+  }
+
+  dispose(): void {
+    const proc = this.proc;
+    if (!proc) {
+      return;
+    }
+    this.onExit(proc, new Error("El asistente de entrada se cerró"));
+    proc.kill();
+  }
+
+  private ensureStarted(): ChildProcessWithoutNullStreams {
+    if (this.proc) {
+      return this.proc;
+    }
+    const proc = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", this.scriptPath],
+      { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
+    );
+    this.proc = proc;
+    this.buffer = "";
+
+    proc.stdout.setEncoding("utf8");
+    proc.stdout.on("data", (chunk: string) => this.onData(proc, chunk));
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk: string) => console.error("[input-host]", chunk.trimEnd()));
+    proc.stdin.on("error", (err: Error) => console.error("[input-host] stdin:", err.message));
+    proc.on("error", (err: Error) => this.onExit(proc, err));
+    proc.on("exit", (code: number | null) =>
+      this.onExit(proc, new Error(`El asistente de entrada se cerró (código ${code ?? "desconocido"})`)),
+    );
+    return proc;
+  }
+
+  private onExit(proc: ChildProcessWithoutNullStreams, error: Error): void {
+    if (this.proc !== proc) {
+      return;
+    }
+    this.proc = null;
+    this.buffer = "";
+    const waiting = [...this.pending.keys()];
+    for (const id of waiting) {
+      this.settle(id)?.reject(error);
+    }
+  }
+
+  private onData(proc: ChildProcessWithoutNullStreams, chunk: string): void {
+    if (this.proc !== proc) {
+      return;
+    }
+    this.buffer += chunk;
+    let newline = this.buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = this.buffer.slice(0, newline).trim();
+      this.buffer = this.buffer.slice(newline + 1);
+      if (line) {
+        this.handleLine(line);
+      }
+      newline = this.buffer.indexOf("\n");
+    }
+  }
+
+  private handleLine(line: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      console.error("[input-host] salida no válida:", line);
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      return;
+    }
+    const reply = parsed as HostReply;
+    const pending = this.settle(reply.id);
+    if (!pending) {
+      return;
+    }
+    if (reply.ok === true) {
+      pending.resolve(reply);
+    } else {
+      pending.reject(new Error(typeof reply.error === "string" ? reply.error : "Error del asistente de entrada"));
+    }
+  }
+
+  /** Removes a pending request and clears its timer; returns it, or undefined if already settled. */
+  private settle(id: number): PendingRequest | undefined {
+    const pending = this.pending.get(id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pending.delete(id);
+    }
+    return pending;
+  }
+}
+
+export class Computer implements IComputer {
+  private readonly hooks: ComputerHooks;
+  private readonly host: InputHost;
+  /** Geometry of the last screenshot; used to map screenshot coordinates to physical pixels. */
+  private geom: Geometry | null = null;
+
+  constructor(hooks: ComputerHooks = {}) {
+    this.hooks = hooks;
+    this.host = new InputHost(resolveScriptPath());
+  }
+
+  async screenshot(): Promise<{ data: string; mediaType: "image/jpeg" | "image/png"; width: number; height: number }> {
+    const g = currentGeometry();
+    const image = await this.capture(g.shotW, g.shotH);
+    this.geom = g;
+    return {
+      data: image.toJPEG(JPEG_QUALITY).toString("base64"),
+      mediaType: "image/jpeg",
+      width: g.shotW,
+      height: g.shotH,
+    };
+  }
+
+  async execute(name: string, input: Record<string, unknown>): Promise<ToolOutput> {
+    if (!ACTIONS.has(name)) {
+      throw new Error(`Acción no soportada: ${name}`);
+    }
+    if (READ_ONLY_ACTIONS.has(name)) {
+      return this.dispatch(name, input);
+    }
+    await this.hooks.beforeAction?.();
+    try {
+      const output = await this.dispatch(name, input);
+      await sleep(SETTLE_MS);
+      return output;
+    } finally {
+      await this.hooks.afterAction?.();
+    }
+  }
+
+  describe(name: string, input: Record<string, unknown>): string {
+    const at = (c: [number, number] | undefined, fallback: string): string =>
+      c ? `(${Math.round(c[0])}, ${Math.round(c[1])})` : fallback;
+    const text = textField(input, "text") ?? "";
+    const repeat = numField(input, "repeat") ?? 1;
+    const repeatSuffix = repeat > 1 ? ` ${Math.round(repeat)} veces` : "";
+    const duration = Math.min(numField(input, "duration") ?? 0, MAX_HOLD_OR_WAIT_S);
+
+    switch (name) {
+      case "screenshot":
+        return "Mirando la pantalla";
+      case "zoom":
+        return "Haciendo zoom";
+      case "left_click":
+        return `Clic en ${at(coordField(input, "coordinate"), "la posición actual")}`;
+      case "right_click":
+        return `Clic derecho en ${at(coordField(input, "coordinate"), "la posición actual")}`;
+      case "middle_click":
+        return `Clic central en ${at(coordField(input, "coordinate"), "la posición actual")}`;
+      case "double_click":
+        return `Doble clic en ${at(coordField(input, "coordinate"), "la posición actual")}`;
+      case "triple_click":
+        return `Triple clic en ${at(coordField(input, "coordinate"), "la posición actual")}`;
+      case "left_click_drag": {
+        const start = coordField(input, "start_coordinate");
+        const end = coordField(input, "coordinate");
+        return start && end ? `Arrastrando de ${at(start, "?")} a ${at(end, "?")}` : "Arrastrando el mouse";
+      }
+      case "mouse_move":
+        return `Moviendo el mouse a ${at(coordField(input, "coordinate"), "la posición actual")}`;
+      case "left_mouse_down":
+        return "Manteniendo presionado el botón izquierdo";
+      case "left_mouse_up":
+        return "Soltando el botón izquierdo";
+      case "cursor_position":
+        return "Consultando la posición del cursor";
+      case "scroll": {
+        const direction = textField(input, "scroll_direction") ?? "";
+        return `Desplazando hacia ${SCROLL_LABELS.get(direction) ?? direction}`;
+      }
+      case "type":
+        return `Escribiendo: “${truncateLabel(text.replace(/\s+/g, " "))}”`;
+      case "key":
+        return `Pulsando ${prettyCombo(text)}${repeatSuffix}`;
+      case "hold_key":
+        return `Manteniendo ${prettyCombo(text)} durante ${duration} s`;
+      case "wait":
+        return `Esperando ${duration} s`;
+      default:
+        return `Acción: ${name}`;
+    }
+  }
+
+  dispose(): void {
+    this.host.dispose();
+  }
+
+  private async dispatch(name: string, input: Record<string, unknown>): Promise<ToolOutput> {
+    switch (name) {
+      case "screenshot": {
+        const shot = await this.screenshot();
+        return [imageBlock(shot.data)];
+      }
+      case "zoom":
+        return [await this.zoom(input)];
+      case "cursor_position":
+        return this.cursorPosition();
+      case "wait":
+        await sleep(seconds(input, "duration") * 1000);
+        return "OK";
+      case "left_click":
+      case "right_click":
+      case "middle_click":
+      case "double_click":
+      case "triple_click":
+        await this.click(name, input);
+        return "OK";
+      case "left_click_drag":
+        await this.drag(input);
+        return "OK";
+      case "mouse_move": {
+        const [x, y] = requireCoord(input, "coordinate");
+        await this.moveTo(x, y);
+        return "OK";
+      }
+      case "left_mouse_down":
+        await this.button("left", "down");
+        return "OK";
+      case "left_mouse_up":
+        await this.button("left", "up");
+        return "OK";
+      case "scroll":
+        await this.scroll(input);
+        return "OK";
+      case "type":
+        await this.typeText(requireText(input, "text"));
+        return "OK";
+      case "key":
+        await this.key(input);
+        return "OK";
+      case "hold_key": {
+        const keys = await this.resolveCombo(requireText(input, "text"));
+        const duration = seconds(input, "duration");
+        await this.holdKeys(keys, () => sleep(duration * 1000));
+        return "OK";
+      }
+      default:
+        throw new Error(`Acción no soportada: ${name}`);
+    }
+  }
+
+  /** Last screenshot geometry, or the current display geometry if no screenshot was taken yet. */
+  private geometry(): Geometry {
+    return this.geom ?? currentGeometry();
+  }
+
+  /** Captures the primary display at the given size, returning the image resized to exactly that size. */
+  private async capture(width: number, height: number): Promise<NativeImage> {
+    const display = screen.getPrimaryDisplay();
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width, height },
+    });
+    if (sources.length === 0) {
+      throw new Error("No se pudo capturar la pantalla");
+    }
+    const source = sources.find((s) => s.display_id === String(display.id)) ?? sources[0];
+    let image = source.thumbnail;
+    const size = image.getSize();
+    if (size.width !== width || size.height !== height) {
+      image = image.resize({ width, height });
+    }
+    return image;
+  }
+
+  private async zoom(input: Record<string, unknown>): Promise<ToolOutputBlock> {
+    const region = input.region;
+    if (!Array.isArray(region) || region.length !== 4 || !region.every(isNum)) {
+      throw new Error("Región de zoom inválida: se esperan 4 números [x0, y0, x1, y1]");
+    }
+    const [x0, y0, x1, y1] = region as number[];
+    const g = this.geometry();
+
+    const sx0 = clamp(x0, g.shotW);
+    const sy0 = clamp(y0, g.shotH);
+    const sx1 = clamp(x1, g.shotW);
+    const sy1 = clamp(y1, g.shotH);
+    if (sx1 <= sx0 || sy1 <= sy0) {
+      throw new Error("La región de zoom está fuera de la pantalla o está vacía");
+    }
+
+    const px0 = Math.round((sx0 * g.physW) / g.shotW);
+    const py0 = Math.round((sy0 * g.physH) / g.shotH);
+    const px1 = Math.round((sx1 * g.physW) / g.shotW);
+    const py1 = Math.round((sy1 * g.physH) / g.shotH);
+
+    const full = await this.capture(g.physW, g.physH);
+    const cropped = full.crop({
+      x: px0,
+      y: py0,
+      width: Math.max(1, Math.min(px1 - px0, g.physW - px0)),
+      height: Math.max(1, Math.min(py1 - py0, g.physH - py0)),
+    });
+
+    // Fit within the current screenshot size, keeping the aspect ratio.
+    const size = cropped.getSize();
+    const scale = Math.min(g.shotW / size.width, g.shotH / size.height);
+    const out = cropped.resize({
+      width: Math.max(1, Math.round(size.width * scale)),
+      height: Math.max(1, Math.round(size.height * scale)),
+    });
+    return imageBlock(out.toJPEG(JPEG_QUALITY).toString("base64"));
+  }
+
+  private async cursorPosition(): Promise<string> {
+    const reply = await this.host.request({ cmd: "cursor" });
+    const g = this.geometry();
+    const x = Math.round((Number(reply.x) * g.shotW) / g.physW);
+    const y = Math.round((Number(reply.y) * g.shotH) / g.physH);
+    return `X=${x}, Y=${y}`;
+  }
+
+  private async click(name: string, input: Record<string, unknown>): Promise<void> {
+    const button: Button = name === "right_click" ? "right" : name === "middle_click" ? "middle" : "left";
+    const count = name === "double_click" ? 2 : name === "triple_click" ? 3 : 1;
+    const coord = coordField(input, "coordinate");
+    if (coord) {
+      await this.moveTo(coord[0], coord[1]);
+    }
+    await this.withKeys(comboField(input), async () => {
+      for (let i = 0; i < count; i++) {
+        if (i > 0) {
+          await sleep(CLICK_GAP_MS);
+        }
+        await this.button(button, "down");
+        await this.button(button, "up");
+      }
+    });
+  }
+
+  private async drag(input: Record<string, unknown>): Promise<void> {
+    const [sx, sy] = requireCoord(input, "start_coordinate");
+    const [ex, ey] = requireCoord(input, "coordinate");
+    await this.withKeys(comboField(input), async () => {
+      await this.moveTo(sx, sy);
+      await this.button("left", "down");
+      try {
+        for (let i = 1; i <= DRAG_STEPS; i++) {
+          const t = i / DRAG_STEPS;
+          await this.moveTo(sx + (ex - sx) * t, sy + (ey - sy) * t);
+          await sleep(DRAG_STEP_MS);
+        }
+      } finally {
+        await this.button("left", "up");
+      }
+    });
+  }
+
+  private async scroll(input: Record<string, unknown>): Promise<void> {
+    const direction = requireText(input, "scroll_direction");
+    const amount = intField(input, "scroll_amount", 1, MAX_SCROLL_AMOUNT, DEFAULT_SCROLL_AMOUNT);
+    const delta = amount * WHEEL_DELTA;
+    let dx = 0;
+    let dy = 0;
+    switch (direction) {
+      case "up":
+        dy = delta;
+        break;
+      case "down":
+        dy = -delta;
+        break;
+      case "right":
+        dx = delta;
+        break;
+      case "left":
+        dx = -delta;
+        break;
+      default:
+        throw new Error(`Dirección de desplazamiento inválida: ${direction}`);
+    }
+    const coord = coordField(input, "coordinate");
+    if (coord) {
+      await this.moveTo(coord[0], coord[1]);
+    }
+    await this.withKeys(comboField(input), async () => {
+      await this.host.request({ cmd: "wheel", dx, dy });
+    });
+  }
+
+  private async key(input: Record<string, unknown>): Promise<void> {
+    const keys = await this.resolveCombo(requireText(input, "text"));
+    const repeat = intField(input, "repeat", 1, MAX_REPEAT, 1);
+    for (let i = 0; i < repeat; i++) {
+      if (i > 0) {
+        await sleep(KEY_REPEAT_GAP_MS);
+      }
+      await this.holdKeys(keys, async () => undefined);
+    }
+  }
+
+  private async typeText(text: string): Promise<void> {
+    // Chunk by code point so surrogate pairs are never split across requests.
+    const chars = Array.from(text);
+    for (let i = 0; i < chars.length; i += TYPE_CHUNK_CHARS) {
+      await this.host.request({ cmd: "type", text: chars.slice(i, i + TYPE_CHUNK_CHARS).join("") });
+    }
+  }
+
+  private async moveTo(x: number, y: number): Promise<void> {
+    const p = this.toPhysical(x, y);
+    await this.host.request({ cmd: "move", x: p.x, y: p.y });
+  }
+
+  /** Clamps a screenshot-space point and maps it to physical pixels. */
+  private toPhysical(x: number, y: number): { x: number; y: number } {
+    const g = this.geometry();
+    const sx = clamp(x, g.shotW - 1);
+    const sy = clamp(y, g.shotH - 1);
+    return {
+      x: Math.round((sx * g.physW) / g.shotW),
+      y: Math.round((sy * g.physH) / g.shotH),
+    };
+  }
+
+  private async button(button: Button, action: "down" | "up"): Promise<void> {
+    await this.host.request({ cmd: "button", button, action });
+  }
+
+  /** Resolves a combo to virtual keys; characters that need Shift/Ctrl/Alt get those modifiers added. */
+  private async resolveCombo(text: string): Promise<KeyCode[]> {
+    const keys: KeyCode[] = [];
+    const held = (group: number[]): boolean => keys.some((k) => group.includes(k.vk));
+    for (const spec of parseCombo(text)) {
+      if (!("char" in spec)) {
+        keys.push({ vk: spec.vk, ext: spec.ext });
+        continue;
+      }
+      const reply = await this.host.request({ cmd: "vkscan", char: spec.char });
+      if (reply.shift === true && !held(SHIFT_VKS)) {
+        keys.push({ vk: 0x10, ext: false });
+      }
+      if (reply.ctrl === true && !held(CTRL_VKS)) {
+        keys.push({ vk: 0x11, ext: false });
+      }
+      if (reply.alt === true && !held(ALT_VKS)) {
+        keys.push({ vk: 0x12, ext: false });
+      }
+      keys.push({ vk: Number(reply.vk), ext: false });
+    }
+    return keys;
+  }
+
+  /** Holds the modifiers of `text` (if any) while running `action`. */
+  private async withKeys(text: string | undefined, action: () => Promise<void>): Promise<void> {
+    if (text === undefined) {
+      await action();
+      return;
+    }
+    await this.holdKeys(await this.resolveCombo(text), action);
+  }
+
+  /** Presses keys in order, runs `action`, then releases them in reverse order. */
+  private async holdKeys(keys: KeyCode[], action: () => Promise<void>): Promise<void> {
+    const pressed: KeyCode[] = [];
+    try {
+      for (const key of keys) {
+        await this.sendKey(key, "down");
+        pressed.push(key);
+      }
+      await action();
+    } finally {
+      for (const key of pressed.reverse()) {
+        await this.sendKey(key, "up").catch((err: unknown) => {
+          console.error("[computer] no se pudo soltar la tecla:", err);
+        });
+      }
+    }
+  }
+
+  private async sendKey(key: KeyCode, action: "down" | "up"): Promise<void> {
+    await this.host.request({ cmd: "key", vk: key.vk, ext: key.ext, action });
+  }
+}

@@ -1,0 +1,815 @@
+/* Lemo - renderer. Ventana transparente: todo lo que no sea interactivo deja pasar los clics. */
+
+/* El atributo hidden debe ganar a cualquier display definido abajo. */
+[hidden] {
+  display: none !important;
+}
+
+:root {
+  --card: rgba(255, 255, 255, 0.92);
+  --card-border: rgba(60, 90, 20, 0.14);
+  --ink: #1d2a10;
+  --muted: #5d6b4a;
+  --lime: #9bd43a;
+  --lime-deep: #6fa82a;
+  --user-bubble: #d4f46b;
+  --lemo-bubble: rgba(240, 244, 230, 0.9);
+  --input-bg: rgba(255, 255, 255, 0.7);
+  --danger: #b3261e;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --card: #1f2420ee;
+    --card-border: rgba(200, 255, 140, 0.12);
+    --ink: #eef5e4;
+    --muted: #a6b396;
+    --user-bubble: rgba(155, 212, 58, 0.28);
+    --lemo-bubble: rgba(255, 255, 255, 0.07);
+    --input-bg: rgba(0, 0, 0, 0.22);
+    --danger: #ff8a80;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+}
+
+.messages,
+.msg-body,
+textarea,
+input,
+select {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* ---------- Personaje ---------- */
+
+.lemo-character {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  width: 150px;
+  height: 150px;
+  cursor: grab;
+  transform-origin: 50% 100%;
+  outline: none;
+  touch-action: none;
+}
+
+.lemo-character.dragging {
+  cursor: grabbing;
+}
+
+.lemo-character:focus-visible {
+  border-radius: 40%;
+  box-shadow: 0 0 0 3px rgba(155, 212, 58, 0.55);
+}
+
+.lemo-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.lemo-lean {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  transition: transform 0.4s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.lemo-float {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: lemo-bob 3s ease-in-out infinite;
+}
+
+.lemo-sprout {
+  transform-box: view-box;
+  transform-origin: 80px 52px;
+  animation: lemo-sway 4.2s ease-in-out infinite;
+}
+
+.eye {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  transition: transform 0.3s ease-out;
+}
+
+.pupil {
+  transform: translate(
+    calc(var(--mx, 0px) + var(--lx, 0px)),
+    calc(var(--my, 0px) + var(--ly, 0px))
+  );
+  transition: transform 0.25s ease-out;
+}
+
+.mouth-smile,
+.mouth-open {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+}
+
+.mouth-open {
+  opacity: 0;
+}
+
+.lemo-brow {
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.lemo-think {
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.lemo-think .dot {
+  opacity: 0.3;
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: lemo-dot 1.2s ease-in-out infinite;
+  animation-play-state: paused;
+}
+
+.lemo-think .dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.lemo-think .dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+.lemo-gear {
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.lemo-gear-spin {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+}
+
+/* Estados: clase en la raíz del personaje */
+
+.state-listening .lemo-lean {
+  transform: rotate(-3deg) scale(1.03);
+}
+
+.state-listening .eye {
+  transform: scale(1.09);
+}
+
+.state-thinking {
+  --lx: 3px;
+  --ly: -3px;
+}
+
+.state-thinking .lemo-float {
+  animation-duration: 2.2s;
+}
+
+.state-thinking .lemo-think {
+  opacity: 1;
+}
+
+.state-thinking .lemo-think .dot {
+  animation-play-state: running;
+}
+
+.state-talking .mouth-smile {
+  opacity: 0;
+}
+
+.state-talking .mouth-open {
+  opacity: 1;
+  animation: lemo-talk 0.26s ease-in-out infinite alternate;
+}
+
+.state-working .lemo-float {
+  animation-duration: 0.9s;
+}
+
+.state-working .eye {
+  transform: scaleY(0.72);
+}
+
+.state-working .lemo-gear {
+  opacity: 1;
+}
+
+.state-working .lemo-gear-spin {
+  animation: lemo-spin 1.4s linear infinite;
+}
+
+.state-error .lemo-float {
+  animation-duration: 4s;
+}
+
+.state-error .lemo-brow {
+  opacity: 1;
+}
+
+.state-error .mouth-smile {
+  transform: translateY(4px) scaleY(-1);
+}
+
+/* Partículas de aparición */
+.lemo-sparkle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+  background: #fff7b0;
+  clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%);
+  filter: drop-shadow(0 0 3px rgba(212, 244, 107, 0.9));
+}
+
+@keyframes lemo-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes lemo-sway {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+}
+
+@keyframes lemo-talk {
+  from {
+    transform: scaleY(0.3);
+  }
+  to {
+    transform: scaleY(1.15);
+  }
+}
+
+@keyframes lemo-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes lemo-dot {
+  0%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+/* ---------- Panel de chat ---------- */
+
+.chat-panel {
+  position: absolute;
+  right: 16px;
+  bottom: 172px;
+  width: 360px;
+  max-height: 410px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  background: var(--card);
+  -webkit-backdrop-filter: blur(16px) saturate(1.2);
+  backdrop-filter: blur(16px) saturate(1.2);
+  border: 1px solid var(--card-border);
+  box-shadow: 0 12px 36px rgba(30, 50, 10, 0.22), 0 2px 6px rgba(30, 50, 10, 0.08);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: scale(0.92) translateY(8px);
+  transform-origin: 90% 100%;
+  transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1),
+    visibility 0s linear 0.26s;
+}
+
+.chat-panel.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1),
+    visibility 0s;
+}
+
+/* Cola que apunta hacia Lemo */
+.chat-panel::after {
+  content: "";
+  position: absolute;
+  right: 84px;
+  bottom: -7px;
+  width: 14px;
+  height: 14px;
+  background: var(--card);
+  border-right: 1px solid var(--card-border);
+  border-bottom: 1px solid var(--card-border);
+  border-bottom-right-radius: 3px;
+  transform: rotate(45deg);
+}
+
+.chat-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 10px 6px 16px;
+}
+
+.chat-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--lime);
+  box-shadow: 0 0 0 3px rgba(155, 212, 58, 0.25);
+}
+
+.chat-panel.busy .status-dot {
+  animation: pulse 1.1s ease-in-out infinite;
+}
+
+.chat-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.icon-btn:hover {
+  background: rgba(120, 160, 40, 0.14);
+  color: var(--ink);
+}
+
+.chat-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.messages {
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+  padding: 4px 14px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.msg {
+  display: flex;
+  max-width: 100%;
+}
+
+.msg-user {
+  justify-content: flex-end;
+}
+
+.msg-body {
+  max-width: 84%;
+  padding: 9px 12px;
+  border-radius: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.msg-body.streaming {
+  white-space: pre-wrap;
+}
+
+.msg-user .msg-body {
+  background: var(--user-bubble);
+  color: var(--ink);
+  border-bottom-right-radius: 5px;
+  white-space: pre-wrap;
+}
+
+.msg-lemo .msg-body {
+  background: var(--lemo-bubble);
+  border-bottom-left-radius: 5px;
+}
+
+.msg-error .msg-body {
+  background: rgba(214, 48, 39, 0.12);
+  border: 1px solid rgba(214, 48, 39, 0.3);
+  color: var(--danger);
+  border-bottom-left-radius: 5px;
+}
+
+.msg-note {
+  align-self: center;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-style: italic;
+  color: var(--muted);
+  text-align: center;
+}
+
+.msg-body p {
+  margin: 0 0 6px;
+}
+
+.msg-body p:last-child {
+  margin-bottom: 0;
+}
+
+.msg-body ul,
+.msg-body ol {
+  margin: 4px 0 6px;
+  padding-left: 20px;
+}
+
+.msg-body li + li {
+  margin-top: 2px;
+}
+
+.msg-body code {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12.5px;
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: rgba(120, 140, 80, 0.18);
+}
+
+.msg-body strong {
+  font-weight: 600;
+}
+
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px 6px;
+  font-size: 12.5px;
+  font-style: italic;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgba(111, 168, 42, 0.25);
+  border-top-color: var(--lime-deep);
+  animation: spin 0.8s linear infinite;
+}
+
+.status-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.approval {
+  margin: 0 12px 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(155, 212, 58, 0.16);
+  border: 1px solid rgba(111, 168, 42, 0.35);
+}
+
+.approval-text {
+  margin: 0 0 8px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 10px 12px;
+  border-top: 1px solid var(--card-border);
+}
+
+.input {
+  flex: 1;
+  min-height: 36px;
+  margin: 0;
+  padding: 8px 11px;
+  resize: none;
+  overflow-y: hidden;
+  font: inherit;
+  line-height: 1.4;
+  color: var(--ink);
+  background: var(--input-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+}
+
+.input::placeholder {
+  color: var(--muted);
+}
+
+.send-btn,
+.stop-btn {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.send-btn {
+  background: var(--lime);
+  color: #1d2a10;
+}
+
+.send-btn:hover {
+  background: #a9de4a;
+}
+
+.stop-btn {
+  background: rgba(214, 48, 39, 0.16);
+  color: var(--danger);
+}
+
+.stop-btn:hover {
+  background: rgba(214, 48, 39, 0.26);
+}
+
+.send-btn svg,
+.stop-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Botones */
+
+.btn {
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.btn-primary {
+  background: var(--lime-deep);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 600;
+}
+
+.btn-primary:hover {
+  background: #5f9a22;
+}
+
+.btn-ghost:hover {
+  background: rgba(120, 160, 40, 0.14);
+}
+
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #4f8a1c;
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.link-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  text-decoration: none;
+}
+
+.icon-btn:focus-visible,
+.btn:focus-visible,
+.link-btn:focus-visible,
+.send-btn:focus-visible,
+.stop-btn:focus-visible,
+.input:focus-visible,
+.settings-form input:focus-visible,
+.settings-form select:focus-visible {
+  outline: 2px solid rgba(111, 168, 42, 0.75);
+  outline-offset: 1px;
+}
+
+/* ---------- Ajustes ---------- */
+
+.settings-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 16px 8px;
+}
+
+.settings-title {
+  font-weight: 600;
+}
+
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 16px 14px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.field-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.settings-form input[type="text"],
+.settings-form input[type="password"],
+.settings-form input[type="number"],
+.settings-form select {
+  font: inherit;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: var(--input-bg);
+  color: var(--ink);
+}
+
+.hint-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.check input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--lime-deep);
+}
+
+.settings-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.save-status {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.save-status.error {
+  color: var(--danger);
+}
+
+/* ---------- Animaciones y accesibilidad ---------- */
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.35);
+    opacity: 0.6;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lemo-float,
+  .lemo-sprout,
+  .lemo-think .dot,
+  .lemo-gear-spin,
+  .mouth-open,
+  .spinner,
+  .chat-panel.busy .status-dot {
+    animation: none !important;
+  }
+
+  .lemo-lean,
+  .eye,
+  .pupil,
+  .lemo-brow,
+  .lemo-think,
+  .lemo-gear {
+    transition: none !important;
+  }
+
+  .chat-panel,
+  .chat-panel.open {
+    transform: none;
+    transition: opacity 0.15s ease, visibility 0s linear 0.15s;
+  }
+
+  .chat-panel.open {
+    transition: opacity 0.15s ease, visibility 0s;
+  }
+}
