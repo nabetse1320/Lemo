@@ -77,10 +77,11 @@ select {
 
 /* ---------- Personaje ---------- */
 
+/* left/top los fija renderer/character.ts (posición en pantalla menos el origen del área). */
 .lemo-character {
   position: absolute;
-  right: 16px;
-  bottom: 12px;
+  left: 0;
+  top: 0;
   width: 150px;
   height: 150px;
   cursor: grab;
@@ -307,10 +308,11 @@ select {
 
 /* ---------- Panel de chat ---------- */
 
+/* left/top, max-height y --tail-x los calcula renderer/chat.ts (updatePlacement). */
 .chat-panel {
   position: absolute;
-  right: 16px;
-  bottom: 172px;
+  left: 0;
+  top: 0;
   width: 360px;
   max-height: 410px;
   display: flex;
@@ -325,7 +327,8 @@ select {
   visibility: hidden;
   pointer-events: none;
   transform: scale(0.92) translateY(8px);
-  transform-origin: 90% 100%;
+  /* Se escala desde la punta de la cola (la cola está abajo o arriba según .below). */
+  transform-origin: var(--tail-x, 50%) 100%;
   transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1),
     visibility 0s linear 0.26s;
 }
@@ -339,11 +342,20 @@ select {
     visibility 0s;
 }
 
-/* Cola que apunta hacia Lemo */
+/* Panel debajo del personaje: entra desde arriba y escala desde su borde superior. */
+.chat-panel.below {
+  transform-origin: var(--tail-x, 50%) 0;
+}
+
+.chat-panel.below:not(.open) {
+  transform: scale(0.92) translateY(-8px);
+}
+
+/* Cola que apunta hacia Lemo (panel arriba: abajo; panel debajo: arriba) */
 .chat-panel::after {
   content: "";
   position: absolute;
-  right: 84px;
+  left: calc(var(--tail-x, 50%) - 7px);
   bottom: -7px;
   width: 14px;
   height: 14px;
@@ -352,6 +364,17 @@ select {
   border-bottom: 1px solid var(--card-border);
   border-bottom-right-radius: 3px;
   transform: rotate(45deg);
+}
+
+.chat-panel.below::after {
+  top: -7px;
+  bottom: auto;
+  border-right: 0;
+  border-bottom: 0;
+  border-top: 1px solid var(--card-border);
+  border-left: 1px solid var(--card-border);
+  border-bottom-right-radius: 0;
+  border-top-left-radius: 3px;
 }
 
 .chat-header {

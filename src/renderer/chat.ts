@@ -3,10 +3,14 @@ import { SettingsPanel } from "./settings";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
 import type { PublicSettings } from "../shared/types";
+import { computePanelPlacement, getStage } from "./layout";
+import type { Rect } from "./layout";
 
 /** Panel de chat de Lemo: mensajes, entrada, estado, aprobaciones y ajustes. */
 
 export interface ChatHooks {
+  /** Rectángulo del personaje en coordenadas locales a la ventana (para colocar el panel). */
+  getAnchor(): Rect;
   /** El campo de texto gana (true) o pierde (false) el foco. */
   onInputFocusChange(focused: boolean): void;
   /** El usuario envió un mensaje. */
@@ -92,6 +96,9 @@ export class ChatPanel {
   /** Burbuja de Lemo que se está escribiendo en streaming. */
   private streamBody: HTMLElement | null = null;
   private streamText = "";
+  /** Último valor de colocación aplicado, para no tocar el estilo sin cambios. */
+  private lastPlacement = "";
+  private frame = 0;
 
   constructor(parent: HTMLElement, hooks: ChatHooks) {
     this.hooks = hooks;
@@ -123,6 +130,9 @@ export class ChatPanel {
     this.spinner.setAttribute("aria-hidden", "true");
     this.statusText = make("span", "status-text");
     this.statusEl.append(this.spinner, this.statusText);
+    // Oculta desde el inicio: solo se muestra mientras Lemo trabaja o hay un mensaje de estado.
+    this.statusEl.hidden = true;
+    this.spinner.hidden = true;
 
     this.approvalEl = make("div", "approval");
     this.approvalEl.hidden = true;
@@ -166,6 +176,9 @@ export class ChatPanel {
     this.el.append(header, this.mainView, this.settings.el);
     parent.appendChild(this.el);
 
+    // Si el contenido cambia de tamaño (mensajes nuevos, ajustes), recoloca el panel.
+    new ResizeObserver(() => this.scheduleUpdate()).observe(this.el);
+
     // Eventos
     resetBtn.addEventListener("click", () => window.lemo.newConversation());
     settingsBtn.addEventListener("click", () => this.showSettings());
@@ -194,7 +207,46 @@ export class ChatPanel {
 
   open(focus = true): void {
     this.el.classList.add("open");
+    this.updatePlacement();
     if (focus) this.focusInput();
+  }
+
+  /**
+   * Coloca el panel junto al personaje: arriba o abajo según el espacio disponible, alineado
+   * con el lado del personaje más cercano al centro del área, con la cola apuntando a Lemo.
+   * Llamar al abrir, al mover el personaje o al cambiar el área (usar scheduleUpdate en bucles).
+   */
+  updatePlacement(): void {
+    const el = this.el;
+    const anchor = this.hooks.getAnchor();
+    const area = getStage();
+
+    // Altura natural (sin el tope de max-height) para decidir el lado.
+    const previousMaxHeight = el.style.maxHeight;
+    el.style.maxHeight = "none";
+    const contentHeight = el.offsetHeight;
+    const panelWidth = el.offsetWidth;
+    el.style.maxHeight = previousMaxHeight;
+
+    const p = computePanelPlacement(anchor, area, panelWidth, contentHeight);
+    const key = `${p.left}|${p.top}|${p.maxHeight}|${p.below}|${p.tailX}`;
+    if (key === this.lastPlacement) return;
+    this.lastPlacement = key;
+
+    el.style.left = `${p.left}px`;
+    el.style.top = `${p.top}px`;
+    el.style.maxHeight = `${p.maxHeight}px`;
+    el.style.setProperty("--tail-x", `${p.tailX}px`);
+    el.classList.toggle("below", p.below);
+  }
+
+  /** Programa una colocación en el siguiente frame (una como mucho por frame). */
+  scheduleUpdate(): void {
+    if (this.frame !== 0) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.updatePlacement();
+    });
   }
 
   close(): void {

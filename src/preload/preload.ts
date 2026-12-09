@@ -26,7 +26,7 @@ const api: LemoAPI = {
   },
   notifyActivity: () => ipcRenderer.send(IPC.activity),
   setInteractive: (interactive) => ipcRenderer.send(IPC.setInteractive, interactive),
-  moveWindowBy: (dx, dy) => ipcRenderer.send(IPC.moveWindowBy, dx, dy),
+  moveToDisplayAt: (x, y) => ipcRenderer.send(IPC.moveToDisplayAt, x, y),
   hideDone: () => ipcRenderer.send(IPC.hideDone),
   requestHide: () => ipcRenderer.send(IPC.requestHide),
   quit: () => ipcRenderer.send(IPC.quit),

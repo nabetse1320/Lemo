@@ -2,6 +2,7 @@ import type { AssistantEvent, CharacterState, PublicSettings, WindowEvent } from
 import { Character } from "./character";
 import { ChatPanel } from "./chat";
 import { stripMarkdown } from "./markdown";
+import { setStage } from "./layout";
 
 /** Entrada del renderer: conecta el personaje, el chat, la voz y los eventos de main. */
 
@@ -56,6 +57,7 @@ function speak(text: string): void {
 // ---------- Componentes ----------
 
 const chat = new ChatPanel(stage, {
+  getAnchor: () => character.localRect(),
   onInputFocusChange: (focused) => {
     if (focused && charState === "idle") setCharState("listening");
     else if (!focused && charState === "listening") setCharState("idle");
@@ -74,7 +76,13 @@ const chat = new ChatPanel(stage, {
   },
 });
 
-const character = new Character(stage, () => chat.toggle());
+const character = new Character(stage, {
+  onClick: () => chat.toggle(),
+  onMove: () => chat.scheduleUpdate(),
+});
+
+// El panel de chat se recoloca al cambiar el tamaño de la ventana (el área llega con "bounds").
+window.addEventListener("resize", () => chat.scheduleUpdate());
 
 // ---------- Actividad y click-through ----------
 
@@ -175,6 +183,12 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
     case "open_settings":
       chat.showSettings();
       break;
+    case "bounds":
+      // La ventana cubre otra área (pantalla o resolución): el personaje se recoloca dentro.
+      setStage({ x: e.x, y: e.y, width: e.width, height: e.height });
+      character.reposition();
+      chat.scheduleUpdate();
+      break;
     default:
       break;
   }
@@ -183,6 +197,7 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
 // ---------- Arranque ----------
 
 async function init(): Promise<void> {
+  character.restorePosition();
   try {
     settings = await window.lemo.getSettings();
     chat.showWelcome(settings);

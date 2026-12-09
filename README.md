@@ -46,6 +46,7 @@ Las suscripciones Claude Pro/Max no se pueden usar: los tÃ©rminos de Anthropic
 | `LEMO_USER_DATA=<carpeta>` | Ajustes y secretos en otra carpeta (permite una segunda instancia) |
 | `LEMO_DEBUG=<carpeta>` | Guarda `lemo-window.png` cada segundo y reenvÃ­a la consola del renderer |
 | `LEMO_DEBUG_SETTINGS=1` | Abre los ajustes al arrancar (requiere `LEMO_DEBUG`) |
+| `LEMO_DEBUG_POS=<x>,<y>` | Coloca al personaje en ese punto de pantalla al arrancar (requiere `LEMO_DEBUG`) |
 | `LEMO_DEBUG_SEND=<texto>` | EnvÃ­a ese mensaje al arrancar (requiere `LEMO_DEBUG`) |
 | `LEMO_SHOW_IN_CAPTURES=1` | Desactiva la exclusiÃ³n de la ventana en las capturas |
 

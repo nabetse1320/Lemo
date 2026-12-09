@@ -50,9 +50,6 @@ const OPENABLE_DOMAINS: readonly string[] = [
   "ollama.com",
 ];
 
-const WINDOW_WIDTH = 420;
-const WINDOW_HEIGHT = 600;
-const MARGIN = 12;
 const HIDE_FALLBACK_MS = 2500;
 const IDLE_CHECK_MS = 10_000;
 const APPROVAL_TIMEOUT_MS = 5 * 60_000;
@@ -64,6 +61,8 @@ let secrets: SecretStore;
 let computer: Computer;
 let assistant: IAssistant;
 let win: BrowserWindow | null = null;
+/** Pantalla en la que está la ventana (su área de trabajo). */
+let currentDisplayId: number | null = null;
 let tray: Tray | null = null;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -138,8 +137,9 @@ async function start(): Promise<void> {
   createTray();
   registerHotkeys(store.get());
 
-  screen.on("display-metrics-changed", () => keepOnScreen());
-  screen.on("display-removed", () => keepOnScreen());
+  screen.on("display-metrics-changed", () => relocateWindow());
+  screen.on("display-removed", () => relocateWindow());
+  screen.on("display-added", () => relocateWindow());
   idleTimer = setInterval(checkIdle, IDLE_CHECK_MS);
 }
 
@@ -214,29 +214,39 @@ function bumpActivity(): void {
 
 // ---------- Ventana y visibilidad ----------
 
-/** Devuelve la posición (x, y) ajustada para que la ventana quede dentro de su área de trabajo. */
-function clampToWorkArea(x: number, y: number, w: number, h: number): { x: number; y: number } {
-  const area = screen.getDisplayMatching({ x, y, width: w, height: h }).workArea;
-  return {
-    x: Math.min(Math.max(x, area.x), area.x + area.width - w),
-    y: Math.min(Math.max(y, area.y), area.y + area.height - h),
-  };
+/**
+ * Coloca la ventana sobre el área de trabajo de una pantalla (sin barra de tareas) y avisa al renderer.
+ * Siempre envía el evento "bounds", porque el área de trabajo pudo cambiar aunque la ventana no se mueva.
+ */
+function placeOnDisplay(display: Electron.Display): void {
+  const w = win;
+  if (!w || w.isDestroyed()) return;
+  const area = display.workArea;
+  const b = w.getBounds();
+  if (b.x !== area.x || b.y !== area.y || b.width !== area.width || b.height !== area.height) {
+    w.setBounds(area);
+  }
+  currentDisplayId = display.id;
+  sendWindowEvent({ type: "bounds", x: area.x, y: area.y, width: area.width, height: area.height });
 }
 
-function keepOnScreen(): void {
+/** Vuelve a colocar la ventana en su pantalla; si ya no existe, usa la principal. */
+function relocateWindow(): void {
   if (!win || win.isDestroyed()) return;
-  const b = win.getBounds();
-  const p = clampToWorkArea(b.x, b.y, b.width, b.height);
-  if (p.x !== b.x || p.y !== b.y) win.setPosition(p.x, p.y);
+  const display =
+    screen.getAllDisplays().find((d) => d.id === currentDisplayId) ?? screen.getPrimaryDisplay();
+  placeOnDisplay(display);
 }
 
 function createWindow(): void {
-  const area = screen.getPrimaryDisplay().workArea;
+  const primary = screen.getPrimaryDisplay();
+  const area = primary.workArea;
+  currentDisplayId = primary.id;
   const w = new BrowserWindow({
-    width: WINDOW_WIDTH,
-    height: WINDOW_HEIGHT,
-    x: area.x + area.width - WINDOW_WIDTH - MARGIN,
-    y: area.y + area.height - WINDOW_HEIGHT - MARGIN,
+    x: area.x,
+    y: area.y,
+    width: area.width,
+    height: area.height,
     frame: false,
     transparent: true,
     backgroundColor: "#00000000",
@@ -248,6 +258,8 @@ function createWindow(): void {
     hasShadow: false,
     alwaysOnTop: true,
     show: false,
+    // La ventana cubre el área de trabajo; no debe superar la pantalla.
+    enableLargerThanScreen: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -280,6 +292,16 @@ function createWindow(): void {
         setTimeout(() => sendWindowEvent({ type: "open_settings" }), 1500);
       });
     }
+    // LEMO_DEBUG_POS=<x>,<y>: coloca al personaje en ese punto de pantalla (DIP) al arrancar.
+    const debugPos = process.env.LEMO_DEBUG_POS?.split(",").map(Number);
+    if (debugPos?.length === 2 && debugPos.every(Number.isFinite)) {
+      const [px, py] = debugPos;
+      w.webContents.once("did-finish-load", () => {
+        void w.webContents
+          .executeJavaScript(`localStorage.setItem("lemo.position", JSON.stringify({ x: ${px}, y: ${py} }))`)
+          .then(() => w.webContents.reload());
+      });
+    }
     // LEMO_DEBUG_SEND=<texto>: envía ese mensaje al asistente al arrancar (pruebas sin teclado).
     const debugText = process.env.LEMO_DEBUG_SEND;
     if (debugText) {
@@ -290,6 +312,9 @@ function createWindow(): void {
   }
   // Las zonas transparentes dejan pasar los clics por defecto.
   w.setIgnoreMouseEvents(true, { forward: true });
+
+  // Al cargar (también tras recargar) el renderer necesita el rectángulo que cubre la ventana.
+  w.webContents.on("did-finish-load", () => relocateWindow());
 
   // Ocultar en vez de cerrar, salvo al salir de la app.
   w.on("close", (e) => {
@@ -556,13 +581,11 @@ function registerIpc(): void {
     if (typeof value === "boolean") setInteractive(value);
   });
 
-  onIpc(IPC.moveWindowBy, (dx, dy) => {
-    const w = win;
-    if (!w || w.isDestroyed() || typeof dx !== "number" || typeof dy !== "number") return;
-    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
-    const b = w.getBounds();
-    const p = clampToWorkArea(b.x + Math.round(dx), b.y + Math.round(dy), b.width, b.height);
-    w.setPosition(p.x, p.y);
+  onIpc(IPC.moveToDisplayAt, (x, y) => {
+    if (typeof x !== "number" || typeof y !== "number") return;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const d = screen.getDisplayNearestPoint({ x: Math.round(x), y: Math.round(y) });
+    if (d.id !== currentDisplayId) placeOnDisplay(d);
   });
 
   onIpc(IPC.hideDone, () => {

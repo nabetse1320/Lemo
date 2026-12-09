@@ -291,7 +291,12 @@ export type WindowEvent =
   /** Reproducir animación de esconderse y luego llamar a lemo.hideDone(). */
   | { type: "disappear" }
   /** Abrir el panel de ajustes (p. ej. desde la bandeja). */
-  | { type: "open_settings" };
+  | { type: "open_settings" }
+  /**
+   * La ventana cubre ahora este rectángulo (área de trabajo de una pantalla, en DIP de pantalla).
+   * Se envía al cargar, al cambiar de pantalla y al cambiar la resolución.
+   */
+  | { type: "bounds"; x: number; y: number; width: number; height: number };
 
 /** API expuesta en window.lemo por el preload. */
 export interface LemoAPI {
@@ -319,8 +324,13 @@ export interface LemoAPI {
   notifyActivity(): void;
   /** true = la ventana recibe clics; false = los clics atraviesan las zonas transparentes. */
   setInteractive(interactive: boolean): void;
-  /** Mueve la ventana dx,dy píxeles (arrastrar al personaje). */
-  moveWindowBy(dx: number, dy: number): void;
+  /**
+   * La ventana cubre el área de trabajo de una pantalla y el personaje se mueve dentro con CSS.
+   * Al arrastrarlo fuera de esa área, pide a main que lleve la ventana a la pantalla que
+   * contiene (o está más cerca de) ese punto en coordenadas de pantalla. Si cambia, main
+   * responde con un WindowEvent "bounds".
+   */
+  moveToDisplayAt(screenX: number, screenY: number): void;
   /** El renderer terminó la animación de esconderse: main oculta la ventana. */
   hideDone(): void;
   /** Pide a main que esconda a Lemo (con animación). */
@@ -346,7 +356,7 @@ export const IPC = {
   windowEvent: "lemo:window-event", // main -> renderer (WindowEvent)
   activity: "lemo:activity", // send()
   setInteractive: "lemo:set-interactive", // send(boolean)
-  moveWindowBy: "lemo:move-window-by", // send(dx, dy)
+  moveToDisplayAt: "lemo:move-to-display-at", // send(screenX, screenY)
   hideDone: "lemo:hide-done", // send()
   requestHide: "lemo:request-hide", // send()
   quit: "lemo:quit", // send()
