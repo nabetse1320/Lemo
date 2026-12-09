@@ -12,7 +12,8 @@
   },
   "license": "UNLICENSED",
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.19.0"
+    "@anthropic-ai/sdk": "^1.19.0",
+    "openai": "^7.71.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

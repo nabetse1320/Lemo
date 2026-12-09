@@ -1,0 +1,351 @@
+// Motor para APIs compatibles con Chat Completions (OpenRouter, DeepSeek, Gemini, xAI, Ollama, otras).
+import OpenAI from "openai";
+import type { CharacterState, ProviderId, Settings } from "../../shared/types";
+import { getProvider } from "../../shared/types";
+import type { EngineDeps, Credentials, IAssistant } from "./types";
+import {
+  COMPUTER_TOOL_DESCRIPTION,
+  COMPUTER_TOOL_PARAMETERS,
+  ComputerTurn,
+  NOT_EXECUTED,
+  STOPPED_BY_USER,
+  describeEngineError,
+  effortParams,
+  genericSystemPrompt,
+  keepRecentChatImages,
+  resolveBaseUrl,
+  runComputerCalls,
+  type ComputerCall,
+  type ComputerImage,
+} from "./shared";
+
+type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam;
+type AssistantParam = OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam & {
+  /** DeepSeek (modo pensamiento): debe devolverse en las peticiones siguientes si hubo herramientas. */
+  reasoning_content?: string;
+};
+type ToolCallParam = OpenAI.Chat.Completions.ChatCompletionMessageToolCall;
+type ChatTool = OpenAI.Chat.Completions.ChatCompletionTool;
+type ChatCreateParams = OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
+/** Delta del chunk con el campo extra de DeepSeek (el SDK no lo tipa). */
+type ChunkDelta = OpenAI.Chat.Completions.ChatCompletionChunk.Choice.Delta & {
+  reasoning_content?: string | null;
+};
+
+const MAX_ITERATIONS = 60;
+const MAX_HISTORY_ENTRIES = 300;
+const LONG_CONVERSATION = "La conversación era muy larga; empecé una nueva.";
+const CUT_OFF = "(respuesta cortada)";
+
+interface StreamedTurn {
+  text: string;
+  reasoning: string;
+  toolCalls: ComputerCall[];
+  finishReason: string | null;
+}
+
+export class ChatAssistant implements IAssistant {
+  private messages: ChatMessage[] = [];
+  private client: OpenAI | null = null;
+  private clientSig = "";
+  private abort: AbortController | null = null;
+  private _busy = false;
+
+  /** Tras un rechazo por parámetros de razonamiento, no se vuelven a enviar. */
+  private omitEffort = false;
+
+  // Estado por petición (send).
+  private visibleTurns: string[] = [];
+  private talking = false;
+
+  constructor(
+    private readonly deps: EngineDeps,
+    private readonly provider: ProviderId,
+  ) {}
+
+  get busy(): boolean {
+    return this._busy;
+  }
+
+  /** Nunca lanza: los problemas se notifican con emit({type:"error"}). */
+  async send(text: string): Promise<void> {
+    if (this._busy) {
+      this.deps.emit({
+        type: "error",
+        message: "Estoy terminando otra tarea; pulsa detener o espera un momento.",
+      });
+      return;
+    }
+
+    // Antes de marcar la petición como activa: reset() llama a stop().
+    if (this.messages.length > MAX_HISTORY_ENTRIES) {
+      this.reset(LONG_CONVERSATION);
+    }
+
+    this._busy = true;
+    const abort = new AbortController();
+    this.abort = abort;
+    this.visibleTurns = [];
+    this.talking = false;
+
+    const label = getProvider(this.provider).label;
+    let history: ChatMessage[] | null = null;
+    let ctx: ComputerTurn | null = null;
+    try {
+      const settings = this.deps.getSettings();
+      if (!settings.providers[this.provider].model.trim()) {
+        this.deps.emit({ type: "error", message: `Elige un modelo de ${label} en Ajustes (⚙).` });
+        this.setState("error");
+        return;
+      }
+
+      const creds = await this.deps.getCredentials(this.provider);
+      const client = this.getClient(creds, resolveBaseUrl(this.provider, settings));
+
+      // Se captura la referencia: si reset() se llama durante la petición,
+      // esta lista queda desconectada y no contamina la nueva conversación.
+      history = this.messages;
+      history.push({ role: "user", content: text });
+      ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
+      this.setState("thinking");
+
+      await this.runLoop(client, settings, history, ctx);
+    } catch (err) {
+      if (!abort.signal.aborted) {
+        this.deps.emit({ type: "error", message: describeEngineError(err, label) });
+        this.setState("error");
+      }
+    } finally {
+      const stopped = abort.signal.aborted;
+      if (history) {
+        // Mantiene el historial válido: cada tool_call debe tener su mensaje tool.
+        closeDanglingToolCalls(history, stopped ? STOPPED_BY_USER : NOT_EXECUTED);
+      }
+      const joined = this.visibleTurns
+        .filter((t) => t.length > 0)
+        .join("\n\n")
+        .trim();
+      this.deps.emit({
+        type: "message_done",
+        text: stopped ? `${joined} (detenido)`.trim() : joined,
+      });
+      this.setState("idle");
+      ctx?.finish();
+      if (this.abort === abort) this.abort = null;
+      this._busy = false;
+    }
+  }
+
+  /** Aborta la petición en curso. El cierre del historial ocurre en el finally de send(). */
+  stop(): void {
+    const abort = this.abort;
+    if (abort && !abort.signal.aborted) abort.abort();
+  }
+
+  reset(reason = "Conversación reiniciada."): void {
+    this.stop();
+    // Se reemplaza el array (no se vacía) para que una petición en curso no escriba en la nueva conversación.
+    this.messages = [];
+    this.deps.emit({ type: "conversation_reset", reason });
+  }
+
+  // ---------------------------------------------------------------------------
+
+  private getClient(creds: Credentials, baseURL: string): OpenAI {
+    const apiKey = creds.apiKey ?? creds.accessToken ?? "no-key";
+    const sig = `${baseURL}\n${apiKey}`;
+    if (!this.client || this.clientSig !== sig) {
+      this.client = new OpenAI({
+        apiKey,
+        baseURL,
+        defaultHeaders: this.provider === "openrouter" ? { "X-OpenRouter-Title": "Lemo" } : undefined,
+        maxRetries: 2,
+      });
+      this.clientSig = sig;
+    }
+    return this.client;
+  }
+
+  private async runLoop(
+    client: OpenAI,
+    settings: Settings,
+    history: ChatMessage[],
+    ctx: ComputerTurn,
+  ): Promise<void> {
+    const signal = ctx.signal;
+    for (let i = 0; i < MAX_ITERATIONS; i++) {
+      if (signal.aborted) return;
+
+      keepRecentChatImages(history);
+      const turn = await this.streamTurn(client, settings, history, signal);
+
+      // Se añade tal cual llega (con reasoning_content si lo hubo): el historial es append-only.
+      const assistant: AssistantParam = { role: "assistant", content: turn.text || null };
+      if (turn.toolCalls.length > 0) {
+        assistant.tool_calls = turn.toolCalls.map(
+          (call): ToolCallParam => ({
+            id: call.id,
+            type: "function",
+            function: { name: call.name, arguments: call.argumentsJson },
+          }),
+        );
+      }
+      if (turn.reasoning) assistant.reasoning_content = turn.reasoning;
+      history.push(assistant);
+      if (signal.aborted) return;
+
+      if (turn.text.trim()) this.visibleTurns.push(turn.text.trim());
+
+      if (turn.finishReason === "length") {
+        this.visibleTurns.push(CUT_OFF);
+        return;
+      }
+      if (turn.toolCalls.length === 0) return;
+
+      const run = await runComputerCalls(turn.toolCalls, ctx);
+      // Se envían todos los resultados juntos, también si se detuvo a mitad del lote.
+      for (const result of run.results) {
+        history.push({ role: "tool", tool_call_id: result.id, content: result.text });
+      }
+      if (run.images.length > 0) {
+        history.push({
+          role: "user",
+          content: [{ type: "text", text: "Resultado en pantalla:" }, ...run.images.map(imagePart)],
+        });
+      }
+      if (signal.aborted) return;
+      this.setState("thinking");
+    }
+
+    this.deps.emit({ type: "error", message: "Llegué al límite de pasos para esta tarea." });
+    this.setState("error");
+  }
+
+  /** Un turno con reintento sin parámetros de razonamiento si el proveedor los rechaza. */
+  private async streamTurn(
+    client: OpenAI,
+    settings: Settings,
+    history: ChatMessage[],
+    signal: AbortSignal,
+  ): Promise<StreamedTurn> {
+    const effort = this.omitEffort
+      ? {}
+      : effortParams(getProvider(this.provider).effortStyle, settings.effort, "chat");
+    const sentEffort = Object.keys(effort).length > 0;
+    try {
+      return await this.streamOnce(client, settings, history, effort, signal);
+    } catch (err) {
+      if (sentEffort && !signal.aborted && isReasoningRejection(err)) {
+        this.omitEffort = true;
+        return this.streamOnce(client, settings, history, {}, signal);
+      }
+      throw err;
+    }
+  }
+
+  private async streamOnce(
+    client: OpenAI,
+    settings: Settings,
+    history: ChatMessage[],
+    extra: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<StreamedTurn> {
+    const cfg = settings.providers[this.provider];
+    const vision = cfg.vision;
+    const messages: ChatMessage[] = [{ role: "system", content: genericSystemPrompt(vision) }, ...history];
+    const tools: ChatTool[] | undefined = vision
+      ? [
+          {
+            type: "function",
+            function: {
+              name: "computer",
+              description: COMPUTER_TOOL_DESCRIPTION,
+              parameters: COMPUTER_TOOL_PARAMETERS,
+            },
+          },
+        ]
+      : undefined;
+
+    // effortParams solo produce campos válidos para este estilo; el cast evita tipar cada proveedor.
+    const body: ChatCreateParams = {
+      model: cfg.model.trim(),
+      messages,
+      tools,
+      stream: true,
+      ...(extra as Partial<ChatCreateParams>),
+    };
+
+    const stream = await client.chat.completions.create(body, { signal });
+
+    this.talking = false;
+    let text = "";
+    let reasoning = "";
+    let finishReason: string | null = null;
+    const calls = new Map<number, { id: string; name: string; args: string }>();
+
+    for await (const chunk of stream) {
+      const choice = chunk.choices[0];
+      if (!choice) continue;
+
+      // El tipo del SDK no incluye reasoning_content (DeepSeek); ChunkDelta lo añade como opcional.
+      const delta = choice.delta as ChunkDelta;
+
+      if (delta.content) {
+        text += delta.content;
+        if (!this.talking) {
+          this.talking = true;
+          this.setState("talking");
+        }
+        this.deps.emit({ type: "text_delta", text: delta.content });
+      }
+      if (delta.reasoning_content) reasoning += delta.reasoning_content;
+
+      for (const part of delta.tool_calls ?? []) {
+        const slot = calls.get(part.index) ?? { id: "", name: "", args: "" };
+        if (part.id) slot.id = part.id;
+        // El nombre llega completo en un fragmento; si un proveedor lo repite, no se duplica.
+        if (!slot.name && part.function?.name) slot.name = part.function.name;
+        if (part.function?.arguments) slot.args += part.function.arguments;
+        calls.set(part.index, slot);
+      }
+
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+    }
+
+    const toolCalls: ComputerCall[] = [...calls.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([index, call]) => ({
+        id: call.id || `call_${history.length}_${index}`,
+        name: call.name,
+        argumentsJson: call.args || "{}",
+      }));
+
+    return { text, reasoning, toolCalls, finishReason };
+  }
+
+  private setState(state: CharacterState): void {
+    this.deps.emit({ type: "state", state });
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+function imagePart(image: ComputerImage): OpenAI.Chat.Completions.ChatCompletionContentPartImage {
+  return {
+    type: "image_url",
+    image_url: { url: `data:${image.mediaType};base64,${image.data}`, detail: "high" },
+  };
+}
+
+/** Si el último mensaje es un assistant con tool_calls sin respuesta, añade un mensaje tool por cada una. */
+function closeDanglingToolCalls(history: ChatMessage[], reason: string): void {
+  const last = history[history.length - 1];
+  if (!last || last.role !== "assistant" || !last.tool_calls || last.tool_calls.length === 0) return;
+  for (const call of last.tool_calls) {
+    history.push({ role: "tool", tool_call_id: call.id, content: reason });
+  }
+}
+
+function isReasoningRejection(err: unknown): boolean {
+  return err instanceof OpenAI.BadRequestError && /reasoning/i.test(err.message);
+}

@@ -8,6 +8,12 @@ const api: LemoAPI = {
   respondApproval: (id, approved) => ipcRenderer.send(IPC.respondApproval, id, approved),
   getSettings: () => ipcRenderer.invoke(IPC.getSettings),
   saveSettings: (patch) => ipcRenderer.invoke(IPC.saveSettings, patch),
+  setApiKey: (provider, key) => ipcRenderer.invoke(IPC.setApiKey, provider, key),
+  startOAuth: (provider) => ipcRenderer.invoke(IPC.startOAuth, provider),
+  cancelOAuth: () => ipcRenderer.send(IPC.cancelOAuth),
+  logout: (provider) => ipcRenderer.invoke(IPC.logout, provider),
+  listModels: (provider) => ipcRenderer.invoke(IPC.listModels, provider),
+  openExternal: (url) => ipcRenderer.send(IPC.openExternal, url),
   onAssistantEvent: (cb) => {
     const h = (_e: IpcRendererEvent, ev: AssistantEvent) => cb(ev);
     ipcRenderer.on(IPC.assistantEvent, h);

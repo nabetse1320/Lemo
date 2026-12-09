@@ -8,16 +8,47 @@ import {
   Menu,
   nativeImage,
   screen,
+  shell,
   Tray,
   type WebContents,
 } from "electron";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { IPC, type AssistantEvent, type Settings, type WindowEvent } from "../shared/types";
+import {
+  IPC,
+  PROVIDERS,
+  getProvider,
+  type AssistantEvent,
+  type ProviderAuthState,
+  type ProviderId,
+  type PublicSettings,
+  type Settings,
+  type SettingsPatch,
+  type WindowEvent,
+} from "../shared/types";
 import { Computer } from "./computer/computer";
-import { Assistant } from "./agent/assistant";
+import { AssistantRouter } from "./providers/router";
+import type { Credentials, IAssistant } from "./providers/types";
+import { SecretStore } from "./auth/secrets";
+import { getChatGPTAccessToken, loginChatGPT, logoutChatGPT } from "./auth/oauth-chatgpt";
+import { loginOpenRouter, logoutOpenRouter } from "./auth/oauth-openrouter";
+import { listModels } from "./auth/models";
 import { SettingsStore } from "./settings";
+
+/** Dominios (y sus subdominios) a los que Lemo puede abrir enlaces. */
+const OPENABLE_DOMAINS: readonly string[] = [
+  "anthropic.com",
+  "claude.com",
+  "openai.com",
+  "chatgpt.com",
+  "openrouter.ai",
+  "deepseek.com",
+  "opencode.ai",
+  "google.com",
+  "x.ai",
+  "ollama.com",
+];
 
 const WINDOW_WIDTH = 420;
 const WINDOW_HEIGHT = 600;
@@ -29,8 +60,9 @@ const APPROVAL_TIMEOUT_MS = 5 * 60_000;
 app.setAppUserModelId("co.lemo.app");
 
 let store: SettingsStore;
+let secrets: SecretStore;
 let computer: Computer;
-let assistant: Assistant;
+let assistant: IAssistant;
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
@@ -42,8 +74,14 @@ let lastActivity = Date.now();
 let computerActive = false;
 let quitting = false;
 
+/** Inicio de sesión OAuth en curso (solo uno a la vez). */
+let oauthController: AbortController | null = null;
+
 /** Aprobaciones pendientes: id -> resuelve la promesa (true = aprobado). */
 const pendingApprovals = new Map<string, (approved: boolean) => void>();
+
+// LEMO_USER_DATA=<carpeta>: datos (ajustes, secretos) en otra carpeta; permite probar junto a otra instancia.
+if (process.env.LEMO_USER_DATA) app.setPath("userData", process.env.LEMO_USER_DATA);
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -62,8 +100,10 @@ if (!gotLock) {
 }
 
 async function start(): Promise<void> {
+  secrets = new SecretStore();
+  secrets.load();
   store = new SettingsStore();
-  store.load();
+  store.load(secrets);
 
   computer = new Computer({
     // Antes de tocar mouse/teclado: los clics y el texto llegan a la app de debajo, nunca a Lemo.
@@ -77,11 +117,12 @@ async function start(): Promise<void> {
     afterAction: () => undefined,
   });
 
-  assistant = new Assistant({
+  assistant = new AssistantRouter({
     getSettings: () => store.get(),
     computer,
     emit,
     requestApproval,
+    getCredentials,
     onWorkingChange: (working: boolean) => {
       if (working) return;
       computerActive = false;
@@ -100,6 +141,38 @@ async function start(): Promise<void> {
   screen.on("display-metrics-changed", () => keepOnScreen());
   screen.on("display-removed", () => keepOnScreen());
   idleTimer = setInterval(checkIdle, IDLE_CHECK_MS);
+}
+
+// ---------- Proveedores y credenciales ----------
+
+function parseProviderId(value: unknown): ProviderId {
+  const found = PROVIDERS.find((p) => p.id === value);
+  if (!found) throw new Error("Proveedor no válido.");
+  return found.id;
+}
+
+/** Credenciales para un motor. Lanza Error en español si el proveedor no tiene acceso configurado. */
+async function getCredentials(provider: ProviderId): Promise<Credentials> {
+  if (provider === "chatgpt") {
+    return { accessToken: await getChatGPTAccessToken(secrets) };
+  }
+  const apiKey = secrets.get().apiKeys[provider]?.trim() ?? "";
+  if (provider === "anthropic") {
+    // Sin clave, el SDK usa ANTHROPIC_API_KEY o el perfil de `ant auth login`.
+    return { apiKey: apiKey || undefined };
+  }
+  const info = getProvider(provider);
+  if (info.auth.includes("none")) return { apiKey: apiKey || undefined };
+  if (apiKey !== "") return { apiKey };
+  const hint = provider === "openrouter" ? " o conéctate con tu cuenta" : "";
+  throw new Error(`Falta la clave de API de ${info.label}. Ábrela en Ajustes (⚙)${hint}.`);
+}
+
+/** Ajustes e información de acceso para la UI. Nunca incluye claves ni tokens. */
+function toPublic(): PublicSettings {
+  const auth = {} as Record<ProviderId, ProviderAuthState>;
+  for (const p of PROVIDERS) auth[p.id] = secrets.authState(p.id);
+  return { ...store.get(), auth };
 }
 
 // ---------- Utilidades de envío al renderer ----------
@@ -201,6 +274,19 @@ function createWindow(): void {
         .then((img) => fs.writeFileSync(path.join(debugDir, "lemo-window.png"), img.toPNG()))
         .catch(() => undefined);
     }, 1000);
+    // LEMO_DEBUG_SETTINGS=1: abre los ajustes al arrancar para revisarlos sin hacer clic.
+    if (process.env.LEMO_DEBUG_SETTINGS === "1") {
+      w.webContents.once("did-finish-load", () => {
+        setTimeout(() => sendWindowEvent({ type: "open_settings" }), 1500);
+      });
+    }
+    // LEMO_DEBUG_SEND=<texto>: envía ese mensaje al asistente al arrancar (pruebas sin teclado).
+    const debugText = process.env.LEMO_DEBUG_SEND;
+    if (debugText) {
+      w.webContents.once("did-finish-load", () => {
+        setTimeout(() => void assistant.send(debugText), 2000);
+      });
+    }
   }
   // Las zonas transparentes dejan pasar los clics por defecto.
   w.setIgnoreMouseEvents(true, { forward: true });
@@ -387,18 +473,81 @@ function registerIpc(): void {
     pendingApprovals.get(id)?.(approved === true);
   });
 
-  handleIpc(IPC.getSettings, () => store.toPublic());
+  handleIpc(IPC.getSettings, () => toPublic());
 
   handleIpc(IPC.saveSettings, (patch) => {
     if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
       throw new Error("Ajustes no válidos.");
     }
+    // SettingsStore.update valida cada campo y lanza Error en español si alguno no sirve.
     const before = store.get();
-    const after = store.update(patch as Partial<Settings>);
+    const after = store.update(patch as SettingsPatch);
     if (before.hotkey !== after.hotkey || before.stopHotkey !== after.stopHotkey) {
       registerHotkeys(after);
     }
-    return store.toPublic();
+    return toPublic();
+  });
+
+  handleIpc(IPC.setApiKey, (provider, key) => {
+    const id = parseProviderId(provider);
+    if (typeof key !== "string") throw new Error("La clave de API debe ser texto.");
+    const value = key.trim();
+    if (value !== "" && !getProvider(id).auth.includes("apikey")) {
+      throw new Error(`${getProvider(id).label} no usa clave de API.`);
+    }
+    secrets.update((data) => {
+      if (value === "") {
+        delete data.apiKeys[id];
+        delete data.oauthKeys[id];
+      } else {
+        data.apiKeys[id] = value;
+        data.oauthKeys[id] = false;
+      }
+    });
+    return toPublic();
+  });
+
+  handleIpc(IPC.startOAuth, async (provider) => {
+    const id = parseProviderId(provider);
+    if (id !== "chatgpt" && id !== "openrouter") {
+      throw new Error("Este proveedor no usa inicio de sesión.");
+    }
+    // Un inicio nuevo cancela el anterior.
+    oauthController?.abort();
+    const controller = new AbortController();
+    oauthController = controller;
+    try {
+      if (id === "chatgpt") await loginChatGPT(secrets, controller.signal);
+      else await loginOpenRouter(secrets, controller.signal);
+    } finally {
+      if (oauthController === controller) oauthController = null;
+    }
+    // El login ocurre en el navegador: al volver, Lemo se muestra para continuar.
+    if (!visible) showLemo();
+    return toPublic();
+  });
+
+  onIpc(IPC.cancelOAuth, () => {
+    oauthController?.abort();
+  });
+
+  handleIpc(IPC.logout, async (provider) => {
+    const id = parseProviderId(provider);
+    if (id === "chatgpt") await logoutChatGPT(secrets);
+    else if (id === "openrouter") logoutOpenRouter(secrets);
+    return toPublic();
+  });
+
+  handleIpc(IPC.listModels, (provider) => listModels(parseProviderId(provider), secrets, store.get()));
+
+  onIpc(IPC.openExternal, (url) => {
+    if (typeof url !== "string") return;
+    const parsed = parseOpenableUrl(url);
+    if (!parsed) {
+      emitError("No abro ese enlace: solo se permiten páginas https de proveedores conocidos.");
+      return;
+    }
+    shell.openExternal(parsed).catch(() => undefined);
   });
 
   onIpc(IPC.activity, () => bumpActivity());
@@ -421,6 +570,20 @@ function registerIpc(): void {
   });
   onIpc(IPC.requestHide, () => hideLemo());
   onIpc(IPC.quit, () => quitApp());
+}
+
+/** Devuelve la URL normalizada si es https y su dominio está permitido; si no, null. */
+function parseOpenableUrl(raw: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  const allowed = OPENABLE_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+  return allowed ? parsed.toString() : null;
 }
 
 // ---------- Salida ----------

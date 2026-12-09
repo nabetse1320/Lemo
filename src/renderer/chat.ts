@@ -1,5 +1,7 @@
 import { renderMarkdown } from "./markdown";
 import { SettingsPanel } from "./settings";
+import { isProviderReady, shortProviderLabel } from "./providers";
+import { getProvider } from "../shared/types";
 import type { PublicSettings } from "../shared/types";
 
 /** Panel de chat de Lemo: mensajes, entrada, estado, aprobaciones y ajustes. */
@@ -81,6 +83,7 @@ export class ChatPanel {
   private readonly input: HTMLTextAreaElement;
   private readonly sendBtn: HTMLButtonElement;
   private readonly stopBtn: HTMLButtonElement;
+  private readonly subtitle: HTMLElement;
   private readonly settings: SettingsPanel;
   private busy = false;
   private settingsVisible = false;
@@ -98,7 +101,10 @@ export class ChatPanel {
     // Cabecera
     const header = make("header", "chat-header");
     const title = make("div", "chat-title");
-    title.append(make("span", "status-dot"), make("span", "", "Lemo"));
+    this.subtitle = make("span", "chat-sub");
+    const heading = make("div", "chat-heading");
+    heading.append(make("span", "chat-name", "Lemo"), this.subtitle);
+    title.append(make("span", "status-dot"), heading);
     const actions = make("div", "chat-actions");
     const resetBtn = iconButton("⟲", "Nueva conversación");
     const settingsBtn = iconButton("⚙", "Ajustes");
@@ -151,7 +157,10 @@ export class ChatPanel {
 
     this.settings = new SettingsPanel({
       onClose: () => this.hideSettings(),
-      onSaved: (s) => this.hooks.onSettingsSaved(s),
+      onSaved: (s) => {
+        this.updateActive(s);
+        this.hooks.onSettingsSaved(s);
+      },
     });
 
     this.el.append(header, this.mainView, this.settings.el);
@@ -276,13 +285,32 @@ export class ChatPanel {
     this.setStatus(null);
   }
 
+  /** Muestra el proveedor y modelo activos bajo el nombre de Lemo. */
+  updateActive(s: PublicSettings): void {
+    const info = getProvider(s.provider);
+    const model = s.providers[s.provider].model.trim();
+    const name = shortProviderLabel(info);
+    const text = model ? `${name} · ${model}` : name;
+    this.subtitle.textContent = text;
+    this.subtitle.title = text;
+  }
+
   showWelcome(s: PublicSettings): void {
+    const info = getProvider(s.provider);
+    const cfg = s.providers[s.provider];
     let text = `¡Hola! Soy Lemo 🍋 Pídeme lo que necesites: puedo ver tu pantalla y ayudarte a hacer cosas en el computador. Escóndeme o llámame con ${formatAccelerator(s.hotkey)}.`;
-    if (!s.hasApiKey) {
-      text += "\n\nPara empezar, abre Ajustes (⚙) y pega tu clave de API de Anthropic (o usa `ant auth login`).";
+    if (!isProviderReady(info, s.auth[s.provider], cfg)) {
+      text +=
+        info.id === "anthropic"
+          ? "\n\nPara empezar, abre Ajustes (⚙) y pega tu clave de API de Anthropic (o usa `ant auth login`)."
+          : "\n\nPara empezar, abre Ajustes (⚙), elige tu proveedor de IA y conéctate o pega tu clave.";
+    }
+    if (!cfg.vision) {
+      text += "\n\nCon este modelo no puedo ver tu pantalla.";
     }
     this.appendMessage("lemo").replaceChildren(renderMarkdown(text));
     this.scrollToEnd();
+    this.updateActive(s);
   }
 
   /** Muestra la tarjeta de aprobación para controlar mouse y teclado. */

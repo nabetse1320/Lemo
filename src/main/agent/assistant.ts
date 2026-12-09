@@ -2,6 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import type { AssistantEvent, CharacterState, Settings } from "../../shared/types";
 import type { IComputer, ToolOutput } from "../computer/types";
 import { READ_ONLY_ACTIONS } from "../computer/types";
+import type { Credentials, EngineDeps, IAssistant } from "../providers/types";
 import { SYSTEM_PROMPT } from "./prompt";
 
 type BetaMessageParam = Anthropic.Beta.BetaMessageParam;
@@ -10,16 +11,7 @@ type BetaToolUseBlock = Anthropic.Beta.BetaToolUseBlock;
 type BetaToolUseBlockParam = Anthropic.Beta.BetaToolUseBlockParam;
 type BetaToolResultBlockParam = Anthropic.Beta.BetaToolResultBlockParam;
 
-export interface AssistantDeps {
-  getSettings: () => Settings;
-  computer: IComputer;
-  emit: (e: AssistantEvent) => void;
-  /** Asks the user for permission to use mouse/keyboard. Resolves true/false. */
-  requestApproval: (summary: string) => Promise<boolean>;
-  /** Called with true when the first input (non read-only) action of a user request starts, false when the request finishes. */
-  onWorkingChange?: (working: boolean) => void;
-}
-
+const DEFAULT_MODEL = "claude-opus-5-5";
 const MAX_ITERATIONS = 80;
 const MAX_TOOL_IMAGES_IN_HISTORY = 30;
 const APPROVAL_GOAL_MAX = 140;
@@ -35,7 +27,7 @@ const DENIED =
 const NO_CREDENTIALS =
   "No encontré credenciales. Abre Ajustes (⚙) y pega tu clave de API de Anthropic, o ejecuta `ant auth login`.";
 
-export class Assistant {
+export class Assistant implements IAssistant {
   private messages: BetaMessageParam[] = [];
   private client: Anthropic | null = null;
   private clientKey: string | undefined = undefined;
@@ -50,7 +42,7 @@ export class Assistant {
   private visibleTurns: string[] = [];
   private talking = false;
 
-  constructor(private readonly deps: AssistantDeps) {}
+  constructor(private readonly deps: EngineDeps) {}
 
   get busy(): boolean {
     return this._busy;
@@ -84,7 +76,8 @@ export class Assistant {
     let history: BetaMessageParam[] | null = null;
     try {
       const settings = this.deps.getSettings();
-      const client = this.getClient(settings);
+      const model = settings.providers.anthropic.model || DEFAULT_MODEL;
+      const client = await this.getClient();
       if (!client) return;
 
       // Se captura la referencia: si reset() se llama durante la petición,
@@ -93,7 +86,7 @@ export class Assistant {
       history.push({ role: "user", content: text });
       this.setState("thinking");
 
-      await this.runLoop(client, settings, history, abort.signal);
+      await this.runLoop(client, settings, model, history, abort.signal);
     } catch (err) {
       if (!abort.signal.aborted) {
         this.deps.emit({ type: "error", message: describeError(err) });
@@ -138,11 +131,21 @@ export class Assistant {
 
   // ---------------------------------------------------------------------------
 
-  private getClient(settings: Settings): Anthropic | null {
+  private async getClient(): Promise<Anthropic | null> {
+    let creds: Credentials;
     try {
-      if (!this.client || this.clientKey !== settings.apiKey) {
-        this.client = new Anthropic(settings.apiKey ? { apiKey: settings.apiKey } : {});
-        this.clientKey = settings.apiKey;
+      creds = await this.deps.getCredentials("anthropic");
+    } catch (err) {
+      // Mensaje en español del proveedor de credenciales (p. ej. falta la clave).
+      this.deps.emit({ type: "error", message: errorMessage(err) });
+      this.setState("error");
+      return null;
+    }
+
+    try {
+      if (!this.client || this.clientKey !== creds.apiKey) {
+        this.client = new Anthropic(creds.apiKey ? { apiKey: creds.apiKey } : {});
+        this.clientKey = creds.apiKey;
       }
       return this.client;
     } catch {
@@ -156,13 +159,14 @@ export class Assistant {
   private async runLoop(
     client: Anthropic,
     settings: Settings,
+    model: string,
     history: BetaMessageParam[],
     signal: AbortSignal,
   ): Promise<void> {
     for (let i = 0; i < MAX_ITERATIONS; i++) {
       if (signal.aborted) return;
 
-      const msg = await this.streamTurn(client, settings, history, signal);
+      const msg = await this.streamTurn(client, settings, model, history, signal);
       // Se añade tal cual llega (incluidos bloques de thinking): el historial es append-only.
       history.push({ role: "assistant", content: msg.content });
       if (signal.aborted) return;
@@ -212,14 +216,15 @@ export class Assistant {
   private async streamTurn(
     client: Anthropic,
     settings: Settings,
+    model: string,
     history: BetaMessageParam[],
     signal: AbortSignal,
   ): Promise<BetaMessage> {
-    const isHaiku = settings.model.startsWith("claude-haiku");
+    const isHaiku = model.startsWith("claude-haiku");
 
     const stream = client.beta.messages.stream(
       {
-        model: settings.model,
+        model,
         max_tokens: 32000,
         ...(isHaiku
           ? {}
