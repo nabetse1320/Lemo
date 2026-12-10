@@ -7,13 +7,14 @@
 
 :root {
   --card: rgba(255, 255, 255, 0.92);
-  --card-border: rgba(60, 90, 20, 0.14);
-  --ink: #1d2a10;
-  --muted: #5d6b4a;
-  --lime: #9bd43a;
-  --lime-deep: #6fa82a;
-  --user-bubble: #d4f46b;
-  --lemo-bubble: rgba(240, 244, 230, 0.9);
+  --card-border: rgba(20, 60, 110, 0.14);
+  --ink: #0f1b2a;
+  --muted: #55657a;
+  --accent: #46c2ff;
+  --accent-deep: #1f8fd6;
+  --link: #1a7fc4;
+  --user-bubble: #cdeeff;
+  --lemo-bubble: rgba(234, 241, 250, 0.9);
   --input-bg: rgba(255, 255, 255, 0.7);
   --danger: #b3261e;
   --warn: #8a5a00;
@@ -24,11 +25,12 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --card: #1f2420ee;
-    --card-border: rgba(200, 255, 140, 0.12);
-    --ink: #eef5e4;
-    --muted: #a6b396;
-    --user-bubble: rgba(155, 212, 58, 0.28);
+    --card: #1d222bee;
+    --card-border: rgba(140, 200, 255, 0.12);
+    --ink: #e8f0fa;
+    --muted: #9fb0c4;
+    --link: #6dc8ff;
+    --user-bubble: rgba(70, 194, 255, 0.26);
     --lemo-bubble: rgba(255, 255, 255, 0.07);
     --input-bg: rgba(0, 0, 0, 0.22);
     --danger: #ff8a80;
@@ -101,8 +103,8 @@ select {
 }
 
 .lemo-character:focus-visible {
-  border-radius: 40%;
-  box-shadow: 0 0 0 3px rgba(155, 212, 58, 0.55);
+  border-radius: 22%;
+  box-shadow: 0 0 0 3px rgba(70, 194, 255, 0.55);
 }
 
 .lemo-svg {
@@ -124,10 +126,30 @@ select {
   animation: lemo-bob 3s ease-in-out infinite;
 }
 
+/* Antena: se balancea desde su base y la bombilla late (más rápido al pensar o trabajar). */
 .lemo-sprout {
   transform-box: view-box;
-  transform-origin: 80px 52px;
+  transform-origin: 80px 30px;
   animation: lemo-sway 4.2s ease-in-out infinite;
+}
+
+.lemo-antenna-glow {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: lemo-pulse 2.4s ease-in-out infinite;
+}
+
+.state-thinking .lemo-antenna-glow,
+.state-working .lemo-antenna-glow {
+  animation-duration: 0.8s;
+}
+
+.lemo-led {
+  opacity: 0.85;
+}
+
+.state-working .lemo-led {
+  animation: lemo-blink-led 0.5s steps(2, jump-none) infinite;
 }
 
 .eye {
@@ -226,6 +248,12 @@ select {
   animation: lemo-talk 0.26s ease-in-out infinite alternate;
 }
 
+/* Con sincronía labial, la boca la mueve cada palabra (Character.sayWord); entre palabras queda casi cerrada. */
+.state-talking.lipsync .mouth-open {
+  animation: none;
+  transform: scale(1, 0.2);
+}
+
 .state-working .lemo-float {
   animation-duration: 0.9s;
 }
@@ -260,9 +288,9 @@ select {
   width: 12px;
   height: 12px;
   pointer-events: none;
-  background: #fff7b0;
+  background: #d6f3ff;
   clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%);
-  filter: drop-shadow(0 0 3px rgba(212, 244, 107, 0.9));
+  filter: drop-shadow(0 0 3px rgba(70, 194, 255, 0.9));
 }
 
 @keyframes lemo-bob {
@@ -291,6 +319,27 @@ select {
   }
   to {
     transform: scaleY(1.15);
+  }
+}
+
+@keyframes lemo-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 0.6;
+    transform: scale(1.15);
+  }
+}
+
+@keyframes lemo-blink-led {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.2;
   }
 }
 
@@ -328,7 +377,7 @@ select {
   -webkit-backdrop-filter: blur(16px) saturate(1.2);
   backdrop-filter: blur(16px) saturate(1.2);
   border: 1px solid var(--card-border);
-  box-shadow: 0 12px 36px rgba(30, 50, 10, 0.22), 0 2px 6px rgba(30, 50, 10, 0.08);
+  box-shadow: 0 12px 36px rgba(10, 30, 60, 0.22), 0 2px 6px rgba(10, 30, 60, 0.08);
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -346,6 +395,12 @@ select {
   transform: none;
   transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1),
     visibility 0s;
+}
+
+/* Ajustes y conversaciones ocupan siempre el alto máximo: el panel no cambia de tamaño al
+   cambiar de pestaña (updatePlacement lo recorta al espacio disponible con max-height). */
+.chat-panel.expanded {
+  height: 410px;
 }
 
 /* Panel debajo del personaje: entra desde arriba y escala desde su borde superior. */
@@ -402,8 +457,8 @@ select {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--lime);
-  box-shadow: 0 0 0 3px rgba(155, 212, 58, 0.25);
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(70, 194, 255, 0.25);
 }
 
 .chat-panel.busy .status-dot {
@@ -548,8 +603,8 @@ select {
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  border: 2px solid rgba(111, 168, 42, 0.25);
-  border-top-color: var(--lime-deep);
+  border: 2px solid rgba(31, 143, 214, 0.25);
+  border-top-color: var(--accent-deep);
   animation: spin 0.8s linear infinite;
 }
 
@@ -563,8 +618,8 @@ select {
   margin: 0 12px 8px;
   padding: 10px 12px;
   border-radius: 12px;
-  background: rgba(155, 212, 58, 0.16);
-  border: 1px solid rgba(111, 168, 42, 0.35);
+  background: rgba(70, 194, 255, 0.16);
+  border: 1px solid rgba(31, 143, 214, 0.35);
 }
 
 .approval-text {
@@ -620,12 +675,12 @@ select {
 }
 
 .send-btn {
-  background: var(--lime);
-  color: #1d2a10;
+  background: var(--accent);
+  color: #0f1b2a;
 }
 
 .send-btn:hover {
-  background: #a9de4a;
+  background: #6dd0ff;
 }
 
 .stop-btn {
@@ -656,14 +711,14 @@ select {
 }
 
 .btn-primary {
-  background: var(--lime-deep);
+  background: var(--accent-deep);
   border-color: transparent;
   color: #fff;
   font-weight: 600;
 }
 
 .btn-primary:hover {
-  background: #5f9a22;
+  background: #1879b8;
 }
 
 .btn-ghost:hover {
@@ -674,7 +729,7 @@ select {
   padding: 0;
   border: 0;
   background: none;
-  color: #4f8a1c;
+  color: var(--link);
   font: inherit;
   font-size: 12px;
   text-decoration: underline;
@@ -697,7 +752,7 @@ select {
 .input:focus-visible,
 .settings-form input:focus-visible,
 .settings-form select:focus-visible {
-  outline: 2px solid rgba(111, 168, 42, 0.75);
+  outline: 2px solid rgba(31, 143, 214, 0.75);
   outline-offset: 1px;
 }
 
@@ -715,19 +770,82 @@ select {
   align-items: center;
   gap: 12px;
   padding: 4px 16px 8px;
+  flex-shrink: 0;
+}
+
+/* Pestañas: control segmentado compacto (4 pestañas en ~328px). */
+.settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 2px;
+  margin: 0 16px 10px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: var(--input-bg);
+  flex-shrink: 0;
+}
+
+.settings-tab {
+  min-width: 0;
+  padding: 5px 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.settings-tab:hover {
+  color: var(--ink);
+}
+
+.settings-tab.active {
+  background: var(--card);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(10, 30, 60, 0.18);
+}
+
+.settings-tab:focus-visible {
+  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline-offset: 1px;
 }
 
 .settings-title {
   font-weight: 600;
 }
 
+/* Formulario: ocupa el resto de la vista; dentro, solo el cuerpo se desplaza. */
 .settings-form {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 4px 16px 14px;
-  overflow-y: auto;
+  flex: 1;
   min-height: 0;
+}
+
+.settings-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 16px 14px;
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-panel:focus-visible {
+  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline-offset: 2px;
 }
 
 .field {
@@ -779,15 +897,89 @@ select {
   width: 16px;
   height: 16px;
   margin: 0;
-  accent-color: var(--lime-deep);
+  accent-color: var(--accent-deep);
 }
 
+/* ---------- Voz ---------- */
+
+/* Con la lectura desactivada los controles se atenúan, pero siguen usables para probarlos. */
+.voice-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: opacity 0.15s ease;
+}
+
+.voice-controls.is-off {
+  opacity: 0.5;
+}
+
+/* Etiqueta a la izquierda, valor a la derecha. */
+.range-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.range-value {
+  font-size: 12.5px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-form input[type="range"] {
+  width: 100%;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.voice-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Pie fijo con Guardar siempre visible, separado del cuerpo por un borde sutil. */
 .settings-footer {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: 10px;
-  margin-top: 2px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--card-border);
+  flex-shrink: 0;
+}
+
+.settings-footer-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dirty-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.dirty-note::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-deep);
+}
+
+/* Cambios sin guardar: el botón Guardar se resalta. */
+.btn-primary.is-dirty {
+  box-shadow: 0 0 0 3px rgba(70, 194, 255, 0.45);
 }
 
 .save-status {
@@ -832,10 +1024,108 @@ select {
   margin: 0;
 }
 
+/* Memoria */
+
+.memory-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.memory-count {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.memory-clear {
+  white-space: normal;
+  text-align: right;
+}
+
+.link-btn.danger {
+  color: var(--danger);
+}
+
+.link-btn.danger.armed {
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.memory-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 180px;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: var(--input-bg);
+}
+
+.memory-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 8px 7px 10px;
+  border-bottom: 1px solid var(--card-border);
+}
+
+.memory-row:last-child {
+  border-bottom: 0;
+}
+
+.memory-text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
+
+.memory-forget {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.memory-forget:hover {
+  color: var(--danger);
+  background: rgba(179, 38, 30, 0.1);
+}
+
+.memory-forget:focus-visible,
+.memory-clear:focus-visible {
+  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline-offset: 1px;
+}
+
+.memory-empty {
+  padding: 8px 10px;
+}
+
 .auth-block {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* El display de .auth-block anularía el atributo hidden: se fuerza aquí. */
+.auth-block[hidden] {
+  display: none;
 }
 
 .auth-line {
@@ -857,8 +1147,8 @@ select {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink);
-  background: rgba(155, 212, 58, 0.22);
-  border: 1px solid rgba(111, 168, 42, 0.4);
+  background: rgba(70, 194, 255, 0.22);
+  border: 1px solid rgba(31, 143, 214, 0.4);
 }
 
 .warn {
@@ -898,15 +1188,145 @@ select {
   gap: 8px;
 }
 
-.model-row input {
-  flex: 1;
-  min-width: 0;
-}
-
 .model-row .btn {
   flex: none;
   font-size: 12.5px;
   padding: 6px 10px;
+}
+
+/* Campo de modelo con el botón ▾ pegado a su borde derecho */
+.model-combo {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.model-combo input {
+  display: block;
+  width: 100%;
+}
+
+.settings-form .model-combo input[type="text"] {
+  padding-right: 34px;
+}
+
+.model-toggle {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.model-toggle:hover {
+  background: rgba(120, 160, 40, 0.14);
+  color: var(--ink);
+}
+
+.model-toggle[aria-expanded="true"] {
+  color: var(--accent-deep);
+}
+
+.model-toggle:focus-visible {
+  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline-offset: 1px;
+}
+
+/* Lista de modelos: va en el flujo, debajo de la fila, para que el ajuste con scroll no la recorte */
+.model-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: var(--input-bg);
+}
+
+.model-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  color: var(--ink);
+}
+
+.model-option.active {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.model-option[aria-selected="true"] {
+  border-left-color: var(--accent-deep);
+}
+
+.model-option-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.model-option-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.model-option[aria-selected="true"] .model-option-label {
+  font-weight: 600;
+}
+
+.model-option-id {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.model-option-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px solid var(--card-border);
+  background: var(--card);
+}
+
+.model-option-check {
+  flex: none;
+  font-weight: 700;
+  color: var(--accent-deep);
+}
+
+.model-menu-msg {
+  padding: 8px 10px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.model-menu-msg.error {
+  color: var(--danger);
 }
 
 .btn:disabled {
@@ -925,7 +1345,7 @@ select {
   display: grid;
   place-items: center;
   padding: 16px;
-  background: rgba(20, 30, 10, 0.35);
+  background: rgba(10, 20, 40, 0.35);
 }
 
 .notice-card {
@@ -937,7 +1357,7 @@ select {
   border-radius: 14px;
   background: var(--card);
   border: 1px solid var(--card-border);
-  box-shadow: 0 12px 36px rgba(30, 50, 10, 0.25);
+  box-shadow: 0 12px 36px rgba(10, 30, 60, 0.25);
 }
 
 .notice-text {
@@ -996,6 +1416,8 @@ select {
 @media (prefers-reduced-motion: reduce) {
   .lemo-float,
   .lemo-sprout,
+  .lemo-antenna-glow,
+  .lemo-led,
   .lemo-think .dot,
   .lemo-gear-spin,
   .mouth-open,
@@ -1021,5 +1443,373 @@ select {
 
   .chat-panel.open {
     transition: opacity 0.15s ease, visibility 0s;
+  }
+}
+
+/* ---------- Conversaciones guardadas ---------- */
+
+.sessions-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.sessions-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+  padding: 4px 16px 14px;
+}
+
+.sessions-new {
+  width: 100%;
+}
+
+.sessions-search {
+  font: inherit;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: var(--input-bg);
+  color: var(--ink);
+}
+
+.sessions-search:focus-visible {
+  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline-offset: 1px;
+}
+
+.sessions-list {
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: var(--input-bg);
+}
+
+.sessions-empty {
+  padding: 8px 10px;
+}
+
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 8px;
+  border-left: 3px solid transparent;
+}
+
+.session-row:hover {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.session-row.current {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.session-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-open:focus-visible {
+  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline-offset: -2px;
+}
+
+.session-title {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.session-meta {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.session-row .session-delete {
+  margin-right: 4px;
+}
+
+.sessions-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ---------- Voz: dictado y llamadas ---------- */
+
+/* Micrófono junto al campo de mensaje. */
+.mic-btn {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  color: var(--ink);
+  background: var(--lemo-bubble);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.mic-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.mic-btn:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.mic-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Dictando: anillo que pulsa y crece con el nivel del micrófono (--level, de 0 a 1). */
+.mic-btn.is-recording {
+  background: var(--accent);
+  color: #0f1b2a;
+  transform: scale(calc(1 + var(--level, 0) * 0.18));
+  transition: transform 0.08s linear, background 0.15s ease;
+  animation: mic-ring 1.4s ease-out infinite;
+}
+
+@keyframes mic-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(70, 194, 255, 0.55);
+  }
+  70%,
+  100% {
+    box-shadow: 0 0 0 10px rgba(70, 194, 255, 0);
+  }
+}
+
+/* Botón de llamada en la cabecera: activo mientras hay una llamada. */
+.icon-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.icon-btn.is-on {
+  color: var(--accent-deep);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Barra de la llamada, bajo la cabecera. */
+.call-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px 6px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid rgba(31, 143, 214, 0.35);
+}
+
+.call-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-deep);
+  animation: pulse 1.1s ease-in-out infinite;
+}
+
+.call-status {
+  flex: none;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.call-bar .level-meter {
+  flex: 1;
+  min-width: 24px;
+}
+
+.call-interrupt,
+.call-hangup {
+  flex: none;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+/* "Colgar" es el único botón en rojo. */
+.call-hangup {
+  color: var(--danger);
+  border-color: rgba(214, 48, 39, 0.45);
+  background: rgba(214, 48, 39, 0.12);
+}
+
+.call-hangup:hover {
+  background: rgba(214, 48, 39, 0.22);
+}
+
+/* Medidor de nivel del micrófono (barra horizontal). */
+.level-meter {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--card-border);
+  overflow: hidden;
+}
+
+.level-fill {
+  display: block;
+  height: 100%;
+  width: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 0.08s linear;
+}
+
+/* Notas del chat con un botón de acción. */
+.msg-note-action {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.notice-btn {
+  font-size: 12px;
+  font-style: normal;
+}
+
+/* Ajustes: motor de reconocimiento como tarjetas con radio. */
+.stt-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stt-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--card-border);
+  cursor: pointer;
+}
+
+.stt-card:has(input:checked) {
+  border-color: var(--accent-deep);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.stt-card:focus-within {
+  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline-offset: 1px;
+}
+
+.stt-card input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  accent-color: var(--accent-deep);
+}
+
+.stt-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.stt-card-title {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.stt-card-hint {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.stt-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.stt-model-status {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.stt-test-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.stt-test-row .level-meter {
+  flex: 1;
+}
+
+/* Barra de progreso de la descarga de Whisper. */
+.progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--card-border);
+  overflow: hidden;
+}
+
+.progress-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent-deep);
+  transition: width 0.2s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mic-btn.is-recording,
+  .call-dot {
+    animation: none !important;
   }
 }

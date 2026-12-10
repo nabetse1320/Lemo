@@ -35,6 +35,11 @@ function sanitize(value: unknown): SecretsData {
       if (flag === true) out.oauthKeys[id as ProviderId] = true;
     }
   }
+  if (isRecord(value.searchKeys)) {
+    // Solo cadenas no vacías: cualquier otro valor se descarta.
+    const tavily = value.searchKeys.tavily;
+    if (typeof tavily === "string" && tavily !== "") out.searchKeys = { tavily };
+  }
   if (typeof value.hostId === "string" && value.hostId !== "") out.hostId = value.hostId;
   if (typeof value.chatgptClientId === "string" && value.chatgptClientId !== "") {
     out.chatgptClientId = value.chatgptClientId;

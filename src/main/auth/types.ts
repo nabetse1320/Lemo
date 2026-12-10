@@ -24,6 +24,8 @@ export interface SecretsData {
   /** client_id de ChatGPT emitido en el primer registro; se reutiliza al volver a iniciar sesión. */
   chatgptClientId?: string;
   chatgpt?: ChatGPTSession;
+  /** Claves de buscadores web (Tavily) para los proveedores sin búsqueda propia. */
+  searchKeys?: { tavily?: string };
 }
 
 export interface ISecretStore {

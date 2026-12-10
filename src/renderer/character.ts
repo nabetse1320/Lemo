@@ -4,7 +4,8 @@ import { characterScreenPos, getLayout, loadSavedPosition, savePosition } from "
 import type { Point } from "./layout";
 
 /**
- * Lemo: personaje animado en SVG. Los estados son clases CSS en la raíz (state-*);
+ * Lemo: robotito dentro de un monitor, animado en SVG (la cara azul vive en la pantalla y la
+ * antena usa la clase lemo-sprout). Los estados son clases CSS en la raíz (state-*);
  * las animaciones de aparición, desaparición, parpadeo y arrastre usan Web Animations.
  * La posición dentro de la ventana la fija main (evento "layout", ver applyLayout); al arrastrar
  * se pide a main que mueva la ventana (moveCharacterTo) y la posición se guarda en pantalla.
@@ -15,58 +16,81 @@ const STATES: readonly CharacterState[] = ["idle", "listening", "thinking", "tal
 const SVG_MARKUP = `
 <svg class="lemo-svg" viewBox="0 0 160 160" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
   <defs>
-    <radialGradient id="lemo-body-grad" cx="0.42" cy="0.36" r="0.72">
-      <stop offset="0" stop-color="#D4F46B"/>
-      <stop offset="0.55" stop-color="#9BD43A"/>
-      <stop offset="1" stop-color="#6FA82A"/>
-    </radialGradient>
-    <linearGradient id="lemo-leaf-grad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#3F8A2B"/>
-      <stop offset="1" stop-color="#1D4F16"/>
+    <linearGradient id="lemo-case-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F5F8FC"/>
+      <stop offset="1" stop-color="#C3CDDA"/>
     </linearGradient>
+    <linearGradient id="lemo-screen-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17243D"/>
+      <stop offset="1" stop-color="#0A111F"/>
+    </linearGradient>
+    <linearGradient id="lemo-stand-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#97A3B4"/>
+      <stop offset="0.5" stop-color="#CCD4DF"/>
+      <stop offset="1" stop-color="#97A3B4"/>
+    </linearGradient>
+    <pattern id="lemo-scanlines" width="4" height="3" patternUnits="userSpaceOnUse">
+      <rect width="4" height="1" fill="#7FD6FF" opacity="0.08"/>
+    </pattern>
+    <filter id="lemo-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="1.8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
   </defs>
-  <ellipse class="lemo-shadow" cx="80" cy="150" rx="46" ry="7" fill="#1d2a10" opacity="0.2"/>
+  <ellipse class="lemo-shadow" cx="80" cy="151" rx="38" ry="5.5" fill="#0D1A2B" opacity="0.22"/>
   <g class="lemo-lean">
     <g class="lemo-float">
       <g class="lemo-sprout">
-        <path d="M80 52 C80 40 84 30 92 18" fill="none" stroke="#3F7A1C" stroke-width="3.6" stroke-linecap="round"/>
-        <path d="M90 22 C92 4 118 0 127 8 C122 27 105 33 90 22 Z" fill="url(#lemo-leaf-grad)"/>
-        <path d="M95 20 C102 13 110 10 119 9" fill="none" stroke="#86C556" stroke-width="1.6" stroke-linecap="round" opacity="0.8"/>
+        <path d="M80 30 L80 15" fill="none" stroke="#8C98AA" stroke-width="3.2" stroke-linecap="round"/>
+        <circle class="lemo-antenna-glow" cx="80" cy="11" r="7" fill="#46C2FF" opacity="0.35"/>
+        <circle cx="80" cy="11" r="4.4" fill="#7FD8FF"/>
+        <circle cx="78.5" cy="9.5" r="1.4" fill="#FFFFFF" opacity="0.9"/>
       </g>
-      <ellipse class="lemo-body" cx="80" cy="98" rx="58" ry="50" fill="url(#lemo-body-grad)"/>
-      <ellipse cx="55" cy="68" rx="15" ry="8.5" fill="#ffffff" opacity="0.5" transform="rotate(-24 55 68)"/>
-      <ellipse class="lemo-blush" cx="44" cy="117" rx="9" ry="5.5" fill="#FF8FA3" opacity="0.5"/>
-      <ellipse class="lemo-blush" cx="116" cy="117" rx="9" ry="5.5" fill="#FF8FA3" opacity="0.5"/>
-      <g class="eye eye-l">
-        <ellipse cx="60" cy="92" rx="12.5" ry="14" fill="#ffffff"/>
-        <g class="pupil">
-          <circle cx="61" cy="94" r="7" fill="#1E2B0E"/>
-          <circle cx="64" cy="90" r="2.4" fill="#ffffff"/>
+      <rect x="71" y="119" width="18" height="17" rx="3" fill="url(#lemo-stand-grad)"/>
+      <rect x="52" y="134" width="56" height="9" rx="4.5" fill="url(#lemo-case-grad)" stroke="#A7B2C1" stroke-width="1"/>
+      <rect x="10" y="60" width="10" height="26" rx="4" fill="#B3BECD"/>
+      <rect x="140" y="60" width="10" height="26" rx="4" fill="#B3BECD"/>
+      <rect class="lemo-body" x="16" y="28" width="128" height="94" rx="20" fill="url(#lemo-case-grad)" stroke="#A7B2C1" stroke-width="1.2"/>
+      <rect x="26" y="31.5" width="64" height="4" rx="2" fill="#FFFFFF" opacity="0.75"/>
+      <rect x="28" y="40" width="104" height="70" rx="11" fill="url(#lemo-screen-grad)"/>
+      <rect x="28" y="40" width="104" height="70" rx="11" fill="url(#lemo-scanlines)"/>
+      <circle class="lemo-led" cx="128" cy="116" r="2" fill="#46C2FF"/>
+      <g class="lemo-face" filter="url(#lemo-glow)">
+        <rect class="lemo-blush" x="35" y="89" width="13" height="4" rx="2" fill="#46C2FF" opacity="0.35"/>
+        <rect class="lemo-blush" x="112" y="89" width="13" height="4" rx="2" fill="#46C2FF" opacity="0.35"/>
+        <g class="eye eye-l">
+          <g class="pupil">
+            <rect x="47" y="59" width="16" height="22" rx="8" fill="#46C2FF"/>
+            <rect x="51.5" y="62.5" width="5" height="6.5" rx="2.5" fill="#E8F8FF" opacity="0.9"/>
+          </g>
         </g>
-      </g>
-      <g class="eye eye-r">
-        <ellipse cx="100" cy="92" rx="12.5" ry="14" fill="#ffffff"/>
-        <g class="pupil">
-          <circle cx="101" cy="94" r="7" fill="#1E2B0E"/>
-          <circle cx="104" cy="90" r="2.4" fill="#ffffff"/>
+        <g class="eye eye-r">
+          <g class="pupil">
+            <rect x="97" y="59" width="16" height="22" rx="8" fill="#46C2FF"/>
+            <rect x="101.5" y="62.5" width="5" height="6.5" rx="2.5" fill="#E8F8FF" opacity="0.9"/>
+          </g>
         </g>
+        <path class="lemo-brow" d="M44 54 L63 49" fill="none" stroke="#46C2FF" stroke-width="3" stroke-linecap="round"/>
+        <path class="lemo-brow" d="M116 54 L97 49" fill="none" stroke="#46C2FF" stroke-width="3" stroke-linecap="round"/>
+        <path class="mouth-smile" d="M71 92 Q80 100 89 92" fill="none" stroke="#46C2FF" stroke-width="3.4" stroke-linecap="round"/>
+        <rect class="mouth-open" x="73" y="89" width="14" height="10" rx="5" fill="#46C2FF"/>
       </g>
-      <path class="lemo-brow" d="M46 76 L66 69" fill="none" stroke="#2F4A14" stroke-width="3" stroke-linecap="round"/>
-      <path class="lemo-brow" d="M114 76 L94 69" fill="none" stroke="#2F4A14" stroke-width="3" stroke-linecap="round"/>
-      <path class="mouth-smile" d="M72 117 Q80 125 88 117" fill="none" stroke="#2F4A14" stroke-width="3.2" stroke-linecap="round"/>
-      <ellipse class="mouth-open" cx="80" cy="120" rx="6" ry="5.2" fill="#5B2A12"/>
-      <g class="lemo-think" fill="#3F6A1F">
-        <circle class="dot" cx="26" cy="42" r="3"/>
-        <circle class="dot" cx="36" cy="32" r="3.6"/>
-        <circle class="dot" cx="48" cy="22" r="4.2"/>
+      <path d="M32 104 L32 48 Q32 44 36 44 L64 44 Z" fill="#FFFFFF" opacity="0.05"/>
+      <g class="lemo-think" fill="#46C2FF">
+        <circle class="dot" cx="30" cy="20" r="3"/>
+        <circle class="dot" cx="41" cy="13" r="3.6"/>
+        <circle class="dot" cx="54" cy="7" r="4.2"/>
       </g>
     </g>
   </g>
-  <g transform="translate(136 132)">
+  <g transform="translate(138 134)">
     <g class="lemo-gear">
       <g class="lemo-gear-spin">
-        <circle r="9" fill="#F4F7EE" stroke="#4C5A52" stroke-width="2.6" stroke-dasharray="3.4 2.4"/>
-        <circle r="3.6" fill="#4C5A52"/>
+        <circle r="9" fill="#F4F7FB" stroke="#4C5A6E" stroke-width="2.6" stroke-dasharray="3.4 2.4"/>
+        <circle r="3.6" fill="#4C5A6E"/>
       </g>
     </g>
   </g>
@@ -89,7 +113,7 @@ const DISAPPEAR_FRAMES: Keyframe[] = [
   { transform: "translateY(190px) rotate(0deg) scale(0.55)", opacity: 0, offset: 1 },
 ];
 
-const LEAF_WIGGLE: Keyframe[] = [
+const ANTENNA_WIGGLE: Keyframe[] = [
   { transform: "rotate(0deg)" },
   { transform: "rotate(-18deg)" },
   { transform: "rotate(16deg)" },
@@ -129,6 +153,57 @@ export interface CharacterHooks {
   onClick(): void;
 }
 
+// ---------- Sincronía labial ----------
+
+/** Forma de la boca: escala horizontal y vertical del óvalo .mouth-open (14×10). */
+type MouthShape = readonly [number, number];
+
+/** Boca en reposo mientras habla (entre palabras y en las pausas): casi cerrada. */
+const MOUTH_REST: MouthShape = [1, 0.2];
+
+/** Forma de la boca para cada letra en español. La "h" no suena y no mueve la boca. */
+function mouthFor(letter: string): MouthShape | null {
+  switch (letter) {
+    case "a":
+      return [1.15, 1.2];
+    case "e":
+      return [1.3, 0.65];
+    case "i":
+    case "y":
+      return [1.35, 0.45];
+    case "o":
+      return [0.85, 1.05];
+    case "u":
+    case "w":
+      return [0.65, 0.8];
+    case "m":
+    case "b":
+    case "p":
+      return [1, 0.12];
+    case "f":
+    case "v":
+      return [1.1, 0.25];
+    case "h":
+      return null;
+    default:
+      return /[a-zñ]/.test(letter) ? [1, 0.45] : /\d/.test(letter) ? [1.1, 0.8] : null;
+  }
+}
+
+/** Formas de la boca de una palabra, sin repetir seguidas (máximo 14). */
+function mouthShapes(word: string): MouthShape[] {
+  const letters = word.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+  const shapes: MouthShape[] = [];
+  for (const letter of letters) {
+    const shape = mouthFor(letter);
+    if (shape && shape !== shapes[shapes.length - 1]) shapes.push(shape);
+  }
+  return shapes.slice(0, 14);
+}
+
+/** Duración aproximada de cada letra a velocidad 1 (medida con las voces de Windows). */
+const MS_PER_LETTER = 75;
+
 function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
@@ -151,6 +226,8 @@ export class Character {
   private lastSent: Point | null = null;
   /** Tras soltar, guarda la posición con cada respuesta de main (la última es la definitiva). */
   private saveOnLayout = false;
+  /** Animación de la boca de la palabra que suena. */
+  private mouthAnim: Animation | null = null;
 
   constructor(parent: HTMLElement, hooks: CharacterHooks) {
     this.hooks = hooks;
@@ -193,7 +270,31 @@ export class Character {
     for (const s of STATES) this.el.classList.remove(`state-${s}`);
     this.el.classList.add(`state-${next}`);
     this.state = next;
+    if (next !== "talking") this.stopLipSync();
     if (next === "error") this.shake();
+  }
+
+  /**
+   * Mueve la boca siguiendo las letras de la palabra que empieza a sonar. Si la voz no avisa de las
+   * palabras, la boca sigue con el movimiento genérico de "hablar".
+   */
+  sayWord(word: string, rate: number): void {
+    if (this.state !== "talking" || prefersReducedMotion()) return;
+    const mouth = this.el.querySelector<SVGRectElement>(".mouth-open");
+    const shapes = mouthShapes(word);
+    if (!mouth || shapes.length === 0) return;
+    this.el.classList.add("lipsync");
+    const letters = word.replace(/[^\p{L}\p{N}]/gu, "").length || 1;
+    const duration = Math.min(900, Math.max(140, (letters * MS_PER_LETTER) / (rate || 1)));
+    const frames = [MOUTH_REST, ...shapes, MOUTH_REST].map(([x, y]) => ({ transform: `scale(${x}, ${y})` }));
+    this.mouthAnim?.cancel();
+    this.mouthAnim = mouth.animate(frames, { duration, easing: "ease-in-out" });
+  }
+
+  private stopLipSync(): void {
+    this.el.classList.remove("lipsync");
+    this.mouthAnim?.cancel();
+    this.mouthAnim = null;
   }
 
   /** Lemo sube desde debajo del borde de la ventana con un rebote squash-and-stretch. */
@@ -217,7 +318,7 @@ export class Character {
       await this.settle(this.el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, fill: "forwards" }));
       return;
     }
-    this.el.querySelector<SVGGElement>(".lemo-sprout")?.animate(LEAF_WIGGLE, { duration: 520, easing: "ease-in-out" });
+    this.el.querySelector<SVGGElement>(".lemo-sprout")?.animate(ANTENNA_WIGGLE, { duration: 520, easing: "ease-in-out" });
     await this.settle(this.el.animate(DISAPPEAR_FRAMES, { duration: 900, fill: "forwards" }));
   }
 

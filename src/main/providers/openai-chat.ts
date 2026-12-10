@@ -1,8 +1,21 @@
 // Motor para APIs compatibles con Chat Completions (OpenRouter, DeepSeek, Gemini, xAI, Ollama, otras).
 import OpenAI from "openai";
-import type { CharacterState, ProviderId, Settings } from "../../shared/types";
-import { getProvider } from "../../shared/types";
+import type { CharacterState, ProviderId, SessionTurn, Settings } from "../../shared/types";
+import { getProvider, webSearchMode } from "../../shared/types";
+import { normalizeTurns } from "../sessions/turns";
 import type { EngineDeps, Credentials, IAssistant } from "./types";
+import {
+  MEMORY_TOOL_DESCRIPTION,
+  MEMORY_TOOL_NAME,
+  MEMORY_TOOL_PARAMETERS,
+  memoryPromptSection,
+} from "../memory/tool";
+import {
+  WEB_SEARCH_PROMPT,
+  WEB_SEARCH_TOOL_DESCRIPTION,
+  WEB_SEARCH_TOOL_NAME,
+  WEB_SEARCH_TOOL_PARAMETERS,
+} from "../search/tavily";
 import {
   COMPUTER_TOOL_DESCRIPTION,
   COMPUTER_TOOL_PARAMETERS,
@@ -27,6 +40,13 @@ type AssistantParam = OpenAI.Chat.Completions.ChatCompletionAssistantMessagePara
 type ToolCallParam = OpenAI.Chat.Completions.ChatCompletionMessageToolCall;
 type ChatTool = OpenAI.Chat.Completions.ChatCompletionTool;
 type ChatCreateParams = OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
+/**
+ * Extensión de OpenRouter: complemento "web" (búsqueda nativa). El SDK no tipa `plugins`,
+ * así que se añade como campo extra al cuerpo de la petición.
+ */
+interface OpenRouterWebExtra {
+  plugins: Array<{ id: "web"; max_results: number }>;
+}
 /** Delta del chunk con el campo extra de DeepSeek (el SDK no lo tipa). */
 type ChunkDelta = OpenAI.Chat.Completions.ChatCompletionChunk.Choice.Delta & {
   reasoning_content?: string | null;
@@ -46,6 +66,10 @@ interface StreamedTurn {
 
 export class ChatAssistant implements IAssistant {
   private messages: ChatMessage[] = [];
+  /** Memoria de la conversación (vacía si estaba desactivada al empezarla); no se recalcula por petición. */
+  private memorySection = "";
+  /** Búsqueda web de la conversación (fijada al empezar, como la memoria). */
+  private webSearchActive = false;
   private client: OpenAI | null = null;
   private clientSig = "";
   private abort: AbortController | null = null;
@@ -105,6 +129,11 @@ export class ChatAssistant implements IAssistant {
       // Se captura la referencia: si reset() se llama durante la petición,
       // esta lista queda desconectada y no contamina la nueva conversación.
       history = this.messages;
+      // Al empezar la conversación se fija la memoria; durante toda ella se usa esa misma copia.
+      if (history.length === 0) {
+        this.memorySection = settings.memory ? memoryPromptSection(this.deps.memory.list()) : "";
+        this.webSearchActive = this.webSearchFor(settings);
+      }
       history.push({ role: "user", content: text });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
       this.setState("thinking");
@@ -146,10 +175,28 @@ export class ChatAssistant implements IAssistant {
     this.stop();
     // Se reemplaza el array (no se vacía) para que una petición en curso no escriba en la nueva conversación.
     this.messages = [];
+    this.memorySection = "";
+    this.webSearchActive = false;
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
+  /** Igual que reset(), pero en silencio y rellenando el historial con la conversación guardada. */
+  loadHistory(turns: readonly SessionTurn[]): void {
+    this.stop();
+    // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
+    this.messages = normalizeTurns(turns).map(
+      (t): ChatMessage => (t.role === "user" ? { role: "user", content: t.text } : { role: "assistant", content: t.text }),
+    );
+    this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list()) : "";
+    this.webSearchActive = this.webSearchFor(this.deps.getSettings());
+  }
+
   // ---------------------------------------------------------------------------
+
+  /** Búsqueda web activa para una conversación nueva: ajuste activo y (nativa o con clave de Tavily). */
+  private webSearchFor(settings: Settings): boolean {
+    return settings.webSearch && (webSearchMode(this.provider) === "native" || Boolean(this.deps.getSearchKey()));
+  }
 
   private getClient(creds: Credentials, baseURL: string): OpenAI {
     const apiKey = creds.apiKey ?? creds.accessToken ?? "no-key";
@@ -252,19 +299,50 @@ export class ChatAssistant implements IAssistant {
   ): Promise<StreamedTurn> {
     const cfg = settings.providers[this.provider];
     const vision = cfg.vision;
-    const messages: ChatMessage[] = [{ role: "system", content: genericSystemPrompt(vision) }, ...history];
-    const tools: ChatTool[] | undefined = vision
-      ? [
-          {
-            type: "function",
-            function: {
-              name: "computer",
-              description: COMPUTER_TOOL_DESCRIPTION,
-              parameters: COMPUTER_TOOL_PARAMETERS,
-            },
+    const system =
+      genericSystemPrompt(vision) +
+      (this.memorySection ? `\n\n${this.memorySection}` : "") +
+      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
+    const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
+    const chatTools: ChatTool[] = [];
+    if (vision) {
+      chatTools.push({
+        type: "function",
+        function: {
+          name: "computer",
+          description: COMPUTER_TOOL_DESCRIPTION,
+          parameters: COMPUTER_TOOL_PARAMETERS,
+        },
+      });
+    }
+    // La memoria se ofrece con o sin visión, según la fijada al empezar la conversación.
+    if (this.memorySection) {
+      chatTools.push({
+        type: "function",
+        function: {
+          name: MEMORY_TOOL_NAME,
+          description: MEMORY_TOOL_DESCRIPTION,
+          parameters: MEMORY_TOOL_PARAMETERS,
+        },
+      });
+    }
+    // Búsqueda web: con herramienta nativa (OpenRouter) va como complemento; con Tavily, como función propia.
+    let webPlugins: OpenRouterWebExtra | undefined;
+    if (this.webSearchActive) {
+      if (webSearchMode(this.provider) === "native") {
+        webPlugins = { plugins: [{ id: "web", max_results: 5 }] };
+      } else {
+        chatTools.push({
+          type: "function",
+          function: {
+            name: WEB_SEARCH_TOOL_NAME,
+            description: WEB_SEARCH_TOOL_DESCRIPTION,
+            parameters: WEB_SEARCH_TOOL_PARAMETERS,
           },
-        ]
-      : undefined;
+        });
+      }
+    }
+    const tools: ChatTool[] | undefined = chatTools.length > 0 ? chatTools : undefined;
 
     // effortParams solo produce campos válidos para este estilo; el cast evita tipar cada proveedor.
     const body: ChatCreateParams = {
@@ -273,6 +351,7 @@ export class ChatAssistant implements IAssistant {
       tools,
       stream: true,
       ...(extra as Partial<ChatCreateParams>),
+      ...webPlugins,
     };
 
     const stream = await client.chat.completions.create(body, { signal });

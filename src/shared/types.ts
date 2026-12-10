@@ -212,8 +212,135 @@ export interface Settings {
   idleMinutes: number;
   /** Leer en voz alta las respuestas (speechSynthesis). */
   voice: boolean;
+  /** Nombre de la voz del sistema (SpeechSynthesisVoice.name). "" = automática (la primera en español). */
+  voiceName: string;
+  /** Velocidad de lectura, de VOICE_LIMITS.rate. 1 = normal. */
+  voiceRate: number;
+  /** Tono de la voz, de VOICE_LIMITS.pitch. 1 = normal. */
+  voicePitch: number;
+  /** Motor que entiende la voz del usuario (dictado y llamadas). */
+  sttEngine: SttEngine;
+  /** Modelo de Whisper local (solo con sttEngine "whisper"). */
+  whisperModel: WhisperModel;
   /** Pedir permiso antes de usar mouse/teclado en cada petición. */
   requireApproval: boolean;
+  /** Memoria a largo plazo: Lemo recuerda cosas del usuario entre conversaciones. */
+  memory: boolean;
+  /** Guardar las conversaciones (sesiones) en este equipo para poder reabrirlas. */
+  saveHistory: boolean;
+  /** Permitir que Lemo busque en internet (ver webSearchMode). Se aplica desde la próxima conversación. */
+  webSearch: boolean;
+}
+
+/**
+ * Cómo busca Lemo en internet con cada proveedor:
+ * - native: herramienta del propio proveedor (Claude: web_search + web_fetch; OpenAI/ChatGPT:
+ *   web_search de Responses; OpenRouter: complemento "web"). Puede tener coste adicional.
+ * - tavily: herramienta propia "web_search" que llama a la API de Tavily con la clave del usuario.
+ */
+export function webSearchMode(provider: ProviderId): "native" | "tavily" {
+  return provider === "anthropic" || provider === "openai" || provider === "chatgpt" || provider === "openrouter"
+    ? "native"
+    : "tavily";
+}
+
+/** Un mensaje de una conversación guardada. Solo texto: nunca capturas de pantalla. */
+/** Límites de los ajustes de voz (los valores fuera de rango se ajustan al más cercano). */
+export const VOICE_LIMITS = {
+  rate: { min: 0.5, max: 2, step: 0.1 },
+  pitch: { min: 0.5, max: 1.5, step: 0.1 },
+} as const;
+
+// ---------- Reconocimiento de voz (dictado y llamadas) ----------
+
+/**
+ * Motores de reconocimiento de voz:
+ * - "whisper": Whisper en el propio equipo (transformers.js en un Worker, WebGPU si hay; si no, WASM).
+ *   Gratis y privado; descarga el modelo la primera vez.
+ * - "windows": reconocedor de Windows (WinRT) en un proceso auxiliar de PowerShell. Necesita activar
+ *   "Reconocimiento de voz en línea" en la privacidad de Windows (envía el audio a Microsoft).
+ * - "openai": transcripción en la API de OpenAI (OPENAI_TRANSCRIBE_MODEL) con la clave de OpenAI guardada.
+ */
+export type SttEngine = "whisper" | "windows" | "openai";
+export const STT_ENGINES: readonly SttEngine[] = ["whisper", "windows", "openai"];
+
+export type WhisperModel = "base" | "small" | "large-v3-turbo";
+export const WHISPER_MODELS: Readonly<Record<WhisperModel, { id: string; label: string; approxSize: string }>> = {
+  base: { id: "onnx-community/whisper-base", label: "Rápido", approxSize: "unos 200 MB" },
+  small: { id: "onnx-community/whisper-small", label: "Equilibrado", approxSize: "unos 600 MB" },
+  "large-v3-turbo": { id: "onnx-community/whisper-large-v3-turbo", label: "Preciso", approxSize: "unos 1,6 GB" },
+};
+
+export const OPENAI_TRANSCRIBE_MODEL = "gpt-transcribe";
+
+/** Resultado de escuchar una frase con el reconocedor de Windows. */
+export interface WindowsListenResult {
+  /**
+   * ok: se entendió `text`. silence: nadie habló antes del tiempo límite. cancelled: se cortó con
+   * windowsStopListening (text puede traer lo entendido hasta entonces, o ""). privacy: falta activar
+   * "Reconocimiento de voz en línea". unavailable: no hay reconocedor (no es Windows, sin micrófono,
+   * sin idioma de voz...). error: otro fallo (ver message).
+   */
+  status: "ok" | "silence" | "cancelled" | "privacy" | "unavailable" | "error";
+  text: string;
+  /** Explicación en español para la interfaz (siempre en privacy, unavailable y error). */
+  message?: string;
+}
+
+/** Páginas de la configuración de Windows que Lemo puede abrir. */
+export type WindowsSettingsPage = "speech" | "privacy-speech" | "privacy-microphone";
+
+export interface SendOptions {
+  /**
+   * El mensaje llega por voz en una llamada: main añade para el modelo una indicación de responder
+   * breve y hablado (sin Markdown ni listas). El texto guardado y mostrado es el del usuario, sin la indicación.
+   */
+  voiceCall?: boolean;
+}
+
+export interface SessionTurn {
+  role: "user" | "assistant";
+  text: string;
+  /** Milisegundos desde epoch. */
+  at: number;
+}
+
+/** Datos de una conversación guardada para la lista del historial. */
+export interface SessionSummary {
+  /** Identificador estable, seguro como nombre de archivo ([a-z0-9-]). */
+  id: string;
+  /** Primer mensaje del usuario en una línea, como máximo 60 caracteres. */
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  /** Número de mensajes (usuario + Lemo). */
+  messageCount: number;
+  /** Proveedor y modelo con los que se habló por última vez. */
+  provider: ProviderId;
+  model: string;
+}
+
+/** Una conversación guardada completa. */
+export interface Session extends SessionSummary {
+  messages: SessionTurn[];
+}
+
+/** Respuesta de listSessions: las conversaciones (la más reciente primero) y cuál está abierta. */
+export interface SessionList {
+  /** Id de la conversación en curso, o null si aún no se ha guardado ninguna en esta conversación. */
+  currentId: string | null;
+  items: SessionSummary[];
+}
+
+/** Un recuerdo de la memoria a largo plazo (se guarda cifrado en memory.json). */
+export interface MemoryItem {
+  /** Identificador corto y estable ("m1", "m2"…), visible para el modelo. */
+  id: string;
+  /** Frase corta y autocontenida, p. ej. "Se llama Ana". */
+  text: string;
+  /** Milisegundos desde epoch. */
+  createdAt: number;
+  updatedAt: number;
 }
 
 export function defaultProviderConfigs(): Record<ProviderId, ProviderConfig> {
@@ -232,7 +359,15 @@ export const DEFAULT_SETTINGS: Settings = {
   stopHotkey: "CommandOrControl+Shift+Backspace",
   idleMinutes: 5,
   voice: false,
+  voiceName: "",
+  voiceRate: 1,
+  voicePitch: 1,
+  sttEngine: "whisper",
+  whisperModel: "small",
   requireApproval: true,
+  memory: true,
+  saveHistory: true,
+  webSearch: false,
 };
 
 /** Estado de acceso de un proveedor visible para la UI (nunca incluye secretos). */
@@ -250,7 +385,11 @@ export interface ProviderAuthState {
 }
 
 /** Lo que ve el renderer: nunca recibe claves ni tokens. */
-export type PublicSettings = Settings & { auth: Record<ProviderId, ProviderAuthState> };
+export type PublicSettings = Settings & {
+  auth: Record<ProviderId, ProviderAuthState>;
+  /** Hay una clave de Tavily guardada (nunca se envía la clave a la UI). */
+  tavilyKeySaved: boolean;
+};
 
 /** Cambios de ajustes desde la UI. providers se fusiona por proveedor y campo. */
 export type SettingsPatch = Partial<Omit<Settings, "providers">> & {
@@ -282,6 +421,8 @@ export type AssistantEvent =
   | { type: "approval_request"; id: string; summary: string }
   /** La conversación se reinició (botón o automáticamente). */
   | { type: "conversation_reset"; reason: string }
+  /** Nota informativa dentro de la conversación, sin borrarla (p. ej. "Ahora hablas con …"). */
+  | { type: "notice"; text: string }
   | { type: "error"; message: string };
 
 /** Órdenes de main al renderer sobre la ventana. */
@@ -292,6 +433,8 @@ export type WindowEvent =
   | { type: "disappear" }
   /** Abrir el panel de ajustes (p. ej. desde la bandeja). */
   | { type: "open_settings" }
+  /** Se pulsó el atajo global de detener: callar la voz, colgar la llamada y cortar el dictado. */
+  | { type: "stop" }
   /**
    * Nueva colocación de la ventana y del personaje dentro de ella. main la envía al cargar,
    * tras cada moveCharacterTo y cuando cambian las pantallas. Ver LAYOUT.
@@ -346,7 +489,7 @@ export interface WindowLayout {
 
 /** API expuesta en window.lemo por el preload. */
 export interface LemoAPI {
-  sendMessage(text: string): void;
+  sendMessage(text: string, options?: SendOptions): void;
   stop(): void;
   newConversation(): void;
   respondApproval(id: string, approved: boolean): void;
@@ -354,6 +497,21 @@ export interface LemoAPI {
   saveSettings(patch: SettingsPatch): Promise<PublicSettings>;
   /** Guarda la clave de API de un proveedor. "" la borra. */
   setApiKey(provider: ProviderId, key: string): Promise<PublicSettings>;
+  /** Abre la configuración de voz de Windows (para instalar más voces). */
+  openVoiceSettings(): void;
+  /** Abre una página de la configuración de Windows (voz, privacidad de voz, micrófono). */
+  openWindowsSettings(page: WindowsSettingsPage): void;
+  /**
+   * Transcribe audio con OpenAI. `wav`: WAV PCM 16 bits, 16 kHz, mono. Devuelve el texto ("" si no
+   * había voz). Rechaza con un Error en español (sin clave de OpenAI, red, cuota...).
+   */
+  transcribeOpenAI(wav: ArrayBuffer): Promise<string>;
+  /** Escucha una frase con el reconocedor de Windows (arranca el proceso auxiliar si hace falta). */
+  windowsListen(): Promise<WindowsListenResult>;
+  /** Corta la escucha de Windows en curso: windowsListen resuelve con "cancelled". */
+  windowsStopListening(): void;
+  /** Guarda (cifrada) la clave de Tavily para buscar en internet. "" la borra. */
+  setSearchKey(key: string): Promise<PublicSettings>;
   /** Inicia sesión con OAuth en el navegador (chatgpt, openrouter). Rechaza con un mensaje en español. */
   startOAuth(provider: ProviderId): Promise<PublicSettings>;
   /** Cancela un inicio de sesión OAuth en curso. */
@@ -364,6 +522,24 @@ export interface LemoAPI {
   listModels(provider: ProviderId): Promise<ModelInfo[]>;
   /** Abre una URL https en el navegador (solo dominios de proveedores conocidos). */
   openExternal(url: string): void;
+  /** Recuerdos de la memoria a largo plazo, del más antiguo al más reciente. */
+  listMemories(): Promise<MemoryItem[]>;
+  /** Borra un recuerdo y devuelve la lista actualizada. */
+  deleteMemory(id: string): Promise<MemoryItem[]>;
+  /** Borra todos los recuerdos. */
+  clearMemories(): Promise<void>;
+  /** Conversaciones guardadas, de la más reciente a la más antigua. */
+  listSessions(): Promise<SessionList>;
+  /**
+   * Abre una conversación guardada: detiene lo que esté haciendo Lemo, la convierte en la
+   * conversación en curso (el modelo recibe su texto como historial) y la devuelve para pintarla.
+   * No emite conversation_reset. Lanza Error si no existe.
+   */
+  openSession(id: string): Promise<Session>;
+  /** Borra una conversación guardada (si es la que está en curso, empieza una nueva) y devuelve la lista. */
+  deleteSession(id: string): Promise<SessionList>;
+  /** Borra todas las conversaciones guardadas y empieza una nueva. */
+  clearSessions(): Promise<void>;
   onAssistantEvent(cb: (e: AssistantEvent) => void): () => void;
   onWindowEvent(cb: (e: WindowEvent) => void): () => void;
   /** Reinicia el contador de inactividad. Llamar en cada interacción del usuario. */
@@ -389,18 +565,31 @@ export interface LemoAPI {
 
 /** Nombres de canales IPC. */
 export const IPC = {
-  sendMessage: "lemo:send-message", // send(text)
+  sendMessage: "lemo:send-message", // send(text, options?: SendOptions)
   stop: "lemo:stop", // send()
   newConversation: "lemo:new-conversation", // send()
   respondApproval: "lemo:respond-approval", // send(id, approved)
   getSettings: "lemo:get-settings", // invoke() -> PublicSettings
   saveSettings: "lemo:save-settings", // invoke(patch) -> PublicSettings
   setApiKey: "lemo:set-api-key", // invoke(provider, key) -> PublicSettings
+  setSearchKey: "lemo:set-search-key", // invoke(key) -> PublicSettings
+  openVoiceSettings: "lemo:open-voice-settings", // send()
+  openWindowsSettings: "lemo:open-windows-settings", // send(page)
+  transcribeOpenAI: "lemo:transcribe-openai", // invoke(wav: ArrayBuffer) -> string
+  windowsListen: "lemo:windows-listen", // invoke() -> WindowsListenResult
+  windowsStopListening: "lemo:windows-stop-listening", // send()
   startOAuth: "lemo:start-oauth", // invoke(provider) -> PublicSettings
   cancelOAuth: "lemo:cancel-oauth", // send()
   logout: "lemo:logout", // invoke(provider) -> PublicSettings
   listModels: "lemo:list-models", // invoke(provider) -> ModelInfo[]
   openExternal: "lemo:open-external", // send(url)
+  listMemories: "lemo:list-memories", // invoke() -> MemoryItem[]
+  deleteMemory: "lemo:delete-memory", // invoke(id) -> MemoryItem[]
+  clearMemories: "lemo:clear-memories", // invoke()
+  listSessions: "lemo:list-sessions", // invoke() -> SessionList
+  openSession: "lemo:open-session", // invoke(id) -> Session
+  deleteSession: "lemo:delete-session", // invoke(id) -> SessionList
+  clearSessions: "lemo:clear-sessions", // invoke()
   assistantEvent: "lemo:assistant-event", // main -> renderer (AssistantEvent)
   windowEvent: "lemo:window-event", // main -> renderer (WindowEvent)
   activity: "lemo:activity", // send()

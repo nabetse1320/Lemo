@@ -8,6 +8,7 @@ import {
   Menu,
   nativeImage,
   screen,
+  session,
   shell,
   Tray,
   type WebContents,
@@ -25,10 +26,13 @@ import {
   type ProviderAuthState,
   type ProviderId,
   type PublicSettings,
+  type SendOptions,
+  type SessionList,
   type Settings,
   type SettingsPatch,
   type WindowEvent,
   type WindowLayout,
+  type WindowsSettingsPage,
 } from "../shared/types";
 import { Computer } from "./computer/computer";
 import { AssistantRouter } from "./providers/router";
@@ -38,6 +42,11 @@ import { getChatGPTAccessToken, loginChatGPT, logoutChatGPT } from "./auth/oauth
 import { loginOpenRouter, logoutOpenRouter } from "./auth/oauth-openrouter";
 import { listModels } from "./auth/models";
 import { SettingsStore } from "./settings";
+import { MemoryStore } from "./memory/store";
+import { SessionStore } from "./sessions/store";
+import { SessionRecorder } from "./sessions/recorder";
+import { WindowsSpeech } from "./stt/windows";
+import { transcribeWithOpenAI } from "./stt/openai";
 
 /** Dominios (y sus subdominios) a los que Lemo puede abrir enlaces. */
 const OPENABLE_DOMAINS: readonly string[] = [
@@ -51,16 +60,34 @@ const OPENABLE_DOMAINS: readonly string[] = [
   "google.com",
   "x.ai",
   "ollama.com",
+  "app.tavily.com",
 ];
 
 const HIDE_FALLBACK_MS = 2500;
 const IDLE_CHECK_MS = 10_000;
 const APPROVAL_TIMEOUT_MS = 5 * 60_000;
 
+/** Páginas de Configuración de Windows que Lemo puede abrir (solo en Windows). */
+const WINDOWS_SETTINGS_URIS: Readonly<Record<WindowsSettingsPage, string>> = {
+  speech: "ms-settings:speech",
+  "privacy-speech": "ms-settings:privacy-speech",
+  "privacy-microphone": "ms-settings:privacy-microphone",
+};
+
+/** Indicación para el modelo cuando el mensaje llega por voz en una llamada (no se guarda). */
+const VOICE_CALL_HINT =
+  "(Te lo dije por voz en una llamada: responde como en una conversación hablada, breve y natural, en una a tres frases, sin Markdown, listas, emojis ni enlaces; si hace falta algo largo, resúmelo y ofrece seguir.)";
+
+/** Reconocimiento de voz de Windows: el auxiliar de PowerShell se arranca solo cuando hace falta. */
+const windowsSpeech = new WindowsSpeech();
+
 app.setAppUserModelId("co.lemo.app");
 
 let store: SettingsStore;
 let secrets: SecretStore;
+let memory: MemoryStore;
+let sessions: SessionStore;
+let recorder: SessionRecorder;
 let computer: Computer;
 let assistant: IAssistant;
 let win: BrowserWindow | null = null;
@@ -109,6 +136,23 @@ async function start(): Promise<void> {
   store = new SettingsStore();
   await store.load(secrets);
 
+  memory = new MemoryStore();
+  try {
+    await memory.load();
+  } catch {
+    // No se registra el error: podría contener fragmentos de la memoria. Se sigue sin recuerdos.
+    console.error("No pude cargar la memoria; empiezo sin recuerdos.");
+  }
+
+  sessions = new SessionStore();
+  try {
+    await sessions.load();
+  } catch {
+    // No se registra el error: podría contener fragmentos de conversaciones. Se sigue sin historial.
+    console.error("No pude cargar las conversaciones guardadas; empiezo sin historial.");
+  }
+  recorder = new SessionRecorder(sessions, () => store.get());
+
   computer = new Computer({
     // Antes de tocar mouse/teclado: los clics y el texto llegan a la app de debajo, nunca a Lemo.
     beforeAction: () => {
@@ -127,6 +171,8 @@ async function start(): Promise<void> {
     emit,
     requestApproval,
     getCredentials,
+    memory,
+    getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
     onWorkingChange: (working: boolean) => {
       if (working) return;
       computerActive = false;
@@ -135,8 +181,9 @@ async function start(): Promise<void> {
         win.setIgnoreMouseEvents(true, { forward: true });
       }
     },
-  });
+  }, { getTranscript: () => recorder.turns() });
 
+  configurePermissions();
   registerIpc();
   createWindow();
   createTray();
@@ -178,7 +225,7 @@ async function getCredentials(provider: ProviderId): Promise<Credentials> {
 function toPublic(): PublicSettings {
   const auth = {} as Record<ProviderId, ProviderAuthState>;
   for (const p of PROVIDERS) auth[p.id] = secrets.authState(p.id);
-  return { ...store.get(), auth };
+  return { ...store.get(), auth, tavilyKeySaved: Boolean(secrets.get().searchKeys?.tavily) };
 }
 
 // ---------- Utilidades de envío al renderer ----------
@@ -206,6 +253,7 @@ function sendWindowEvent(e: WindowEvent): void {
 
 function emit(e: AssistantEvent): void {
   bumpActivity();
+  recorder.onAssistantEvent(e);
   sendToRenderer(IPC.assistantEvent, e);
 }
 
@@ -428,7 +476,10 @@ function createWindow(): void {
     const debugText = process.env.LEMO_DEBUG_SEND;
     if (debugText) {
       w.webContents.once("did-finish-load", () => {
-        setTimeout(() => void assistant.send(debugText), 2000);
+        setTimeout(() => {
+          recorder.onUserMessage(debugText);
+          void assistant.send(debugText);
+        }, 2000);
       });
     }
   }
@@ -530,12 +581,26 @@ function newConversation(): void {
   assistant.reset("Nueva conversación.");
 }
 
+// ---------- Conversaciones guardadas ----------
+
+function parseSessionId(value: unknown): string {
+  if (typeof value !== "string" || value.trim() === "") throw new Error("Id de conversación no válido.");
+  return value;
+}
+
+function sessionList(): SessionList {
+  return { currentId: recorder.currentId, items: sessions.list() };
+}
+
 // ---------- Atajos globales ----------
 
 function registerHotkeys(s: Settings): void {
   globalShortcut.unregisterAll();
   registerShortcut(s.hotkey, toggleLemo);
-  registerShortcut(s.stopHotkey, stopAll);
+  registerShortcut(s.stopHotkey, () => {
+    stopAll();
+    sendWindowEvent({ type: "stop" });
+  });
 }
 
 function registerShortcut(accelerator: string, handler: () => void): void {
@@ -604,11 +669,75 @@ function handleIpc(channel: string, listener: (...args: unknown[]) => unknown): 
   });
 }
 
+/** Solo la ventana de Lemo (no otras páginas ni ventanas) puede usar permisos sensibles. */
+function isOwnWebContents(wc: WebContents | null): boolean {
+  return wc !== null && isLemoSender(wc);
+}
+
+/**
+ * Permisos de la sesión por defecto. Solo se conceden el micrófono (solo audio, desde la ventana
+ * de Lemo) y escribir en el portapapeles; el resto se deniega.
+ */
+function configurePermissions(): void {
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    let allow = false;
+    if (isOwnWebContents(wc)) {
+      if (permission === "media") {
+        const types = "mediaTypes" in details ? (details.mediaTypes ?? []) : [];
+        allow = types.includes("audio") && !types.includes("video");
+      } else if (permission === "clipboard-sanitized-write") {
+        allow = true;
+      }
+    }
+    callback(allow);
+  });
+  ses.setPermissionCheckHandler((wc, permission) => {
+    if (permission === "media") return isOwnWebContents(wc);
+    return true;
+  });
+}
+
+/** Convierte lo recibido por IPC (ArrayBuffer o Uint8Array) en Buffer. Lanza Error en español si no sirve. */
+function toBuffer(data: unknown): Buffer {
+  if (data instanceof ArrayBuffer) return Buffer.from(data);
+  if (data instanceof Uint8Array) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  throw new Error("El audio no es válido.");
+}
+
 function registerIpc(): void {
-  onIpc(IPC.sendMessage, (text) => {
+  onIpc(IPC.sendMessage, (text, options) => {
     if (typeof text !== "string" || text.trim() === "") return;
     bumpActivity();
-    assistant.send(text).catch((err: unknown) => emitError(errorMessage(err)));
+    // El historial guarda solo el texto del usuario (recorder); el modelo recibe la indicación de llamada.
+    recorder.onUserMessage(text);
+    const voiceCall =
+      typeof options === "object" && options !== null && (options as SendOptions).voiceCall === true;
+    const outgoing = voiceCall ? `${text}\n\n${VOICE_CALL_HINT}` : text;
+    assistant.send(outgoing).catch((err: unknown) => emitError(errorMessage(err)));
+  });
+
+  handleIpc(IPC.transcribeOpenAI, async (data) => {
+    const wav = toBuffer(data);
+    if (wav.byteLength === 0) throw new Error("No hay audio que transcribir.");
+    bumpActivity();
+    // Se usa la clave de OpenAI aunque el proveedor activo sea otro.
+    const apiKey = secrets.get().apiKeys.openai?.trim() ?? "";
+    if (apiKey === "") {
+      throw new Error(
+        "Para usar la transcripción de OpenAI guarda tu clave de API de OpenAI en Ajustes → IA (proveedor OpenAI).",
+      );
+    }
+    return transcribeWithOpenAI(apiKey, wav);
+  });
+
+  handleIpc(IPC.windowsListen, () => windowsSpeech.listen());
+  onIpc(IPC.windowsStopListening, () => windowsSpeech.stop());
+
+  onIpc(IPC.openWindowsSettings, (page) => {
+    if (process.platform !== "win32") return;
+    if (typeof page !== "string" || !Object.prototype.hasOwnProperty.call(WINDOWS_SETTINGS_URIS, page)) return;
+    shell.openExternal(WINDOWS_SETTINGS_URIS[page as WindowsSettingsPage]).catch(() => undefined);
   });
 
   onIpc(IPC.stop, () => stopAll());
@@ -654,6 +783,22 @@ function registerIpc(): void {
     return toPublic();
   });
 
+  handleIpc(IPC.setSearchKey, async (key) => {
+    if (typeof key !== "string") throw new Error("La clave de Tavily debe ser texto.");
+    const value = key.trim();
+    if (value.length > 300) throw new Error("La clave de Tavily es demasiado larga.");
+    if (/\s/.test(value)) throw new Error("La clave de Tavily no puede contener espacios.");
+    await secrets.update((data) => {
+      const keys = { ...data.searchKeys };
+      if (value === "") delete keys.tavily;
+      else keys.tavily = value;
+      // Sin claves de búsqueda no se deja el objeto vacío en secrets.json.
+      if (keys.tavily === undefined) delete data.searchKeys;
+      else data.searchKeys = keys;
+    });
+    return toPublic();
+  });
+
   handleIpc(IPC.startOAuth, async (provider) => {
     const id = parseProviderId(provider);
     if (id !== "chatgpt" && id !== "openrouter") {
@@ -686,6 +831,48 @@ function registerIpc(): void {
   });
 
   handleIpc(IPC.listModels, (provider) => listModels(parseProviderId(provider), secrets, store.get()));
+
+  handleIpc(IPC.listMemories, () => memory.list());
+
+  handleIpc(IPC.deleteMemory, async (id) => {
+    if (typeof id !== "string" || id.trim() === "") throw new Error("Id de recuerdo no válido.");
+    await memory.remove(id);
+    return memory.list();
+  });
+
+  handleIpc(IPC.clearMemories, () => memory.clear());
+
+  handleIpc(IPC.listSessions, () => sessionList());
+
+  handleIpc(IPC.openSession, (id) => {
+    const sid = parseSessionId(id);
+    stopAll();
+    const s = recorder.open(sid);
+    assistant.loadHistory(s.messages);
+    bumpActivity();
+    return s;
+  });
+
+  handleIpc(IPC.deleteSession, async (id) => {
+    const sid = parseSessionId(id);
+    const wasCurrent = recorder.currentId === sid;
+    await sessions.remove(sid);
+    if (wasCurrent) {
+      recorder.forget(sid);
+      assistant.reset("Nueva conversación.");
+    }
+    return sessionList();
+  });
+
+  handleIpc(IPC.clearSessions, async () => {
+    await sessions.clear();
+    assistant.reset("Nueva conversación.");
+  });
+
+  // Configuración de voz de Windows: ahí se instalan más voces para leer en voz alta.
+  onIpc(IPC.openVoiceSettings, () => {
+    if (process.platform === "win32") void shell.openExternal("ms-settings:speech");
+  });
 
   onIpc(IPC.openExternal, (url) => {
     if (typeof url !== "string") return;
@@ -742,5 +929,6 @@ function quitApp(): void {
   globalShortcut.unregisterAll();
   assistant.stop();
   computer.dispose();
+  windowsSpeech.dispose();
   app.quit();
 }

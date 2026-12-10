@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 import { IPC, type AssistantEvent, type LemoAPI, type WindowEvent } from "../shared/types";
 
 const api: LemoAPI = {
-  sendMessage: (text) => ipcRenderer.send(IPC.sendMessage, text),
+  sendMessage: (text, options) => ipcRenderer.send(IPC.sendMessage, text, options),
   stop: () => ipcRenderer.send(IPC.stop),
   newConversation: () => ipcRenderer.send(IPC.newConversation),
   respondApproval: (id, approved) => ipcRenderer.send(IPC.respondApproval, id, approved),
@@ -14,6 +14,19 @@ const api: LemoAPI = {
   logout: (provider) => ipcRenderer.invoke(IPC.logout, provider),
   listModels: (provider) => ipcRenderer.invoke(IPC.listModels, provider),
   openExternal: (url) => ipcRenderer.send(IPC.openExternal, url),
+  listMemories: () => ipcRenderer.invoke(IPC.listMemories),
+  deleteMemory: (id) => ipcRenderer.invoke(IPC.deleteMemory, id),
+  clearMemories: () => ipcRenderer.invoke(IPC.clearMemories),
+  setSearchKey: (key) => ipcRenderer.invoke(IPC.setSearchKey, key),
+  openVoiceSettings: () => ipcRenderer.send(IPC.openVoiceSettings),
+  openWindowsSettings: (page) => ipcRenderer.send(IPC.openWindowsSettings, page),
+  transcribeOpenAI: (wav) => ipcRenderer.invoke(IPC.transcribeOpenAI, wav),
+  windowsListen: () => ipcRenderer.invoke(IPC.windowsListen),
+  windowsStopListening: () => ipcRenderer.send(IPC.windowsStopListening),
+  listSessions: () => ipcRenderer.invoke(IPC.listSessions),
+  openSession: (id) => ipcRenderer.invoke(IPC.openSession, id),
+  deleteSession: (id) => ipcRenderer.invoke(IPC.deleteSession, id),
+  clearSessions: () => ipcRenderer.invoke(IPC.clearSessions),
   onAssistantEvent: (cb) => {
     const h = (_e: IpcRendererEvent, ev: AssistantEvent) => cb(ev);
     ipcRenderer.on(IPC.assistantEvent, h);

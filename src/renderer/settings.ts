@@ -1,6 +1,7 @@
-import { PROVIDERS, defaultProviderConfigs, getProvider } from "../shared/types";
+import { PROVIDERS, VOICE_LIMITS, WHISPER_MODELS, defaultProviderConfigs, getProvider, webSearchMode } from "../shared/types";
 import type {
   Effort,
+  MemoryItem,
   ModelInfo,
   ProviderAuthState,
   ProviderConfig,
@@ -8,8 +9,12 @@ import type {
   ProviderInfo,
   PublicSettings,
   SettingsPatch,
+  SttEngine,
+  WhisperModel,
 } from "../shared/types";
 import { isProviderReady } from "./providers";
+import { cancelSpeech, isSpanishVoice, isSpeaking, listVoices, onVoicesChanged, speak } from "./voice";
+import { createRecognizer, hasWebGpu, prepareWhisper, whisperModelStatus, type Recognizer } from "./stt";
 
 /** Vista de ajustes dentro del panel de chat. */
 
@@ -20,6 +25,164 @@ export interface SettingsHooks {
   onSaved(settings: PublicSettings): void;
 }
 
+/** Motores de reconocimiento de voz, con su descripción para elegir. */
+const STT_OPTIONS: ReadonlyArray<{ id: SttEngine; label: string; hint: string }> = [
+  {
+    id: "whisper",
+    label: "Whisper en tu equipo",
+    hint: "Gratis y privado. Entiende muy bien el español. Descarga el modelo una vez.",
+  },
+  {
+    id: "windows",
+    label: "Reconocedor de Windows",
+    hint: "Sin descargas. Necesita activar «Reconocimiento de voz en línea» en Windows (envía el audio a Microsoft).",
+  },
+  {
+    id: "openai",
+    label: "OpenAI",
+    hint: "Muy preciso. Usa tu clave de OpenAI y cuesta por minuto; envía el audio a OpenAI.",
+  },
+];
+const WHISPER_NO_GPU_NOTE =
+  "Tu equipo no tiene WebGPU: Whisper usará la CPU y será más lento; prueba el modelo Rápido.";
+const MIC_TEST_LABEL = "🎙 Probar micrófono";
+const MIC_TEST_STOP_LABEL = "■ Detener prueba";
+
+/** Controles de la sección de reconocimiento de voz (pestaña Voz). */
+interface SttControls {
+  el: HTMLElement;
+  radios: Map<SttEngine, HTMLInputElement>;
+  whisperBlock: HTMLElement;
+  whisperModel: HTMLSelectElement;
+  whisperStatus: HTMLElement;
+  downloadBtn: HTMLButtonElement;
+  progress: HTMLElement;
+  progressFill: HTMLElement;
+  gpuNote: HTMLElement;
+  windowsBlock: HTMLElement;
+  openaiBlock: HTMLElement;
+  openaiText: HTMLElement;
+  /** Mensajes de descarga y acciones (error o éxito). */
+  msg: HTMLElement;
+  testBtn: HTMLButtonElement;
+  meterFill: HTMLElement;
+  testResult: HTMLElement;
+}
+
+function buildSttControls(): SttControls {
+  const radios = new Map<SttEngine, HTMLInputElement>();
+  const cards: HTMLElement[] = [];
+  for (const opt of STT_OPTIONS) {
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = "lemo-stt-engine";
+    input.id = `lemo-stt-engine-${opt.id}`;
+    radios.set(opt.id, input);
+    const text = make("span", "stt-card-text");
+    text.append(make("span", "stt-card-title", opt.label), make("span", "stt-card-hint", opt.hint));
+    const card = make("label", "stt-card interactive");
+    card.append(input, text);
+    cards.push(card);
+  }
+  const options = make("div", "stt-options");
+  options.setAttribute("role", "radiogroup");
+  options.setAttribute("aria-label", "Motor de reconocimiento de voz");
+  options.append(...cards);
+
+  // Whisper: modelo, estado de la descarga y progreso.
+  const whisperModel = document.createElement("select");
+  whisperModel.id = "lemo-whisper-model";
+  for (const id of Object.keys(WHISPER_MODELS) as WhisperModel[]) {
+    const m = WHISPER_MODELS[id];
+    whisperModel.add(new Option(`${m.label} — ${m.approxSize}`, id));
+  }
+  const whisperStatus = make("span", "stt-model-status");
+  const downloadBtn = make("button", "btn interactive", "Descargar ahora");
+  downloadBtn.type = "button";
+  const statusRow = make("div", "stt-model-row");
+  statusRow.append(whisperStatus, downloadBtn);
+  const progressFill = make("span", "progress-fill");
+  const progress = make("div", "progress");
+  progress.hidden = true;
+  progress.setAttribute("role", "progressbar");
+  progress.setAttribute("aria-label", "Descarga del modelo");
+  progress.append(progressFill);
+  const gpuNote = make("p", "hint", WHISPER_NO_GPU_NOTE);
+  gpuNote.hidden = true;
+  const whisperBlock = block([
+    field("Modelo", whisperModel.id, whisperModel),
+    statusRow,
+    progress,
+    gpuNote,
+  ]);
+
+  // Reconocedor de Windows: nota y acceso a la privacidad de voz.
+  const windowsBtn = make("button", "link-btn interactive", "Abrir privacidad de voz de Windows");
+  windowsBtn.type = "button";
+  windowsBtn.addEventListener("click", () => window.lemo.openWindowsSettings("privacy-speech"));
+  const windowsBlock = block([
+    make(
+      "p",
+      "hint",
+      "Usa el reconocedor de Windows. Debe estar activado «Reconocimiento de voz en línea» en la privacidad de voz de Windows.",
+    ),
+    windowsBtn,
+  ]);
+
+  // OpenAI: aviso según haya o no clave guardada.
+  const openaiText = make("p", "hint");
+  const openaiBlock = block([openaiText]);
+
+  // Prueba del micrófono con el motor elegido (sin guardar).
+  const testBtn = make("button", "btn interactive", MIC_TEST_LABEL);
+  testBtn.type = "button";
+  const meterFill = make("span", "level-fill");
+  const meter = make("span", "level-meter");
+  meter.setAttribute("aria-hidden", "true");
+  meter.append(meterFill);
+  const testResult = make("p", "save-status");
+  testResult.setAttribute("aria-live", "polite");
+  const msg = make("p", "save-status");
+  msg.setAttribute("aria-live", "polite");
+  const testRow = make("div", "stt-test-row");
+  testRow.append(testBtn, meter);
+
+  const el = section(
+    "Reconocimiento de voz (dictado y llamadas)",
+    options,
+    whisperBlock,
+    windowsBlock,
+    openaiBlock,
+    testRow,
+    testResult,
+    msg,
+  );
+
+  return {
+    el,
+    radios,
+    whisperBlock,
+    whisperModel,
+    whisperStatus,
+    downloadBtn,
+    progress,
+    progressFill,
+    gpuNote,
+    windowsBlock,
+    openaiBlock,
+    openaiText,
+    msg,
+    testBtn,
+    meterFill,
+    testResult,
+  };
+}
+
+/** Porcentaje de una fracción 0..1, para mostrar en la descarga. */
+function formatPercent(fraction: number): string {
+  return `${Math.round(Math.min(1, Math.max(0, fraction)) * 100)} %`;
+}
+
 const EFFORTS: ReadonlyArray<{ value: Effort; label: string }> = [
   { value: "low", label: "Bajo" },
   { value: "medium", label: "Medio" },
@@ -28,8 +191,20 @@ const EFFORTS: ReadonlyArray<{ value: Effort; label: string }> = [
   { value: "max", label: "Máximo" },
 ];
 
+type SettingsTab = "ia" | "memory" | "internet" | "voice" | "general";
+
+const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
+  { id: "ia", label: "IA" },
+  { id: "memory", label: "Memoria" },
+  { id: "internet", label: "Internet" },
+  { id: "voice", label: "Voz" },
+  { id: "general", label: "General" },
+];
+
 const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 const CHATGPT_NOTICE_KEY = "lemo.chatgptNoticeShown";
+const TAVILY_URL = "https://app.tavily.com";
+const VOICE_PREVIEW_TEXT = "¡Hola! Soy Lemo. Así sonará mi voz al leer tus respuestas.";
 
 /** Proveedores que dejan elegir la URL de la API. */
 function hasBaseUrlField(id: ProviderId): boolean {
@@ -79,6 +254,43 @@ function block(children: Node[]): HTMLDivElement {
   return wrap;
 }
 
+/** Control deslizante con los límites de VOICE_LIMITS (velocidad o tono). */
+function rangeInput(id: string, limits: { min: number; max: number; step: number }): HTMLInputElement {
+  const input = document.createElement("input");
+  input.id = id;
+  input.type = "range";
+  input.min = String(limits.min);
+  input.max = String(limits.max);
+  input.step = String(limits.step);
+  return input;
+}
+
+/** Fila con la etiqueta a la izquierda y su valor a la derecha, y el deslizante debajo. */
+function rangeField(label: string, input: HTMLInputElement, value: HTMLSpanElement): HTMLDivElement {
+  const head = make("div", "range-head");
+  const text = make("label", "field-label", label);
+  text.htmlFor = input.id;
+  head.append(text, value);
+  const wrap = make("div", "field");
+  wrap.append(head, input);
+  return wrap;
+}
+
+/** Número con una cifra decimal, con formato español (1,0). */
+function formatDecimal(n: number): string {
+  return n.toLocaleString("es-ES", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
+
+/** Nombre corto de una voz: sin "Microsoft " ni " - Idioma (País)". Ej.: "Helena". */
+function shortVoiceName(name: string): string {
+  return name.replace(/^Microsoft\s+/, "").replace(/\s+-\s+[^()]*\([^()]*\)\s*$/, "");
+}
+
+/** Redondea a una cifra decimal (los deslizantes pueden dar 1.2000000000000002). */
+function roundTenth(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
 function toEffort(value: string): Effort {
   return EFFORTS.find((e) => e.value === value)?.value ?? "medium";
 }
@@ -108,6 +320,10 @@ export class SettingsPanel {
   /** Sube en cada inicio o cancelación de OAuth para descartar respuestas viejas. */
   private oauthSeq = 0;
   private noticeEl: HTMLElement | null = null;
+  /** Pestaña activa. Se recuerda durante la sesión (no se guarda en disco). */
+  private tab: SettingsTab = "ia";
+  private readonly tabButtons = new Map<SettingsTab, HTMLButtonElement>();
+  private readonly panels = new Map<SettingsTab, HTMLElement>();
 
   // Proveedor y su tarjeta
   private readonly providerSelect: HTMLSelectElement;
@@ -116,10 +332,20 @@ export class SettingsPanel {
   private readonly baseUrlInput: HTMLInputElement;
   private readonly baseUrlField: HTMLDivElement;
   private readonly modelInput: HTMLInputElement;
-  private readonly modelList: HTMLDataListElement;
+  private readonly modelToggle: HTMLButtonElement;
+  private readonly modelMenu: HTMLDivElement;
   private readonly loadModelsBtn: HTMLButtonElement;
   private readonly modelStatusEl: HTMLElement;
   private readonly modelField: HTMLDivElement;
+  /** Desplegable de modelos: abierto, texto de filtro, opciones visibles y la activa (teclado o puntero). */
+  private menuOpen = false;
+  private menuFilter = "";
+  private menuModels: ModelInfo[] = [];
+  private menuOptions: HTMLDivElement[] = [];
+  private activeIndex = -1;
+  /** Proveedores con una petición de modelos en curso, y el último error de cada uno. */
+  private readonly modelsLoading = new Set<ProviderId>();
+  private readonly modelErrors = new Map<ProviderId, string>();
   private readonly visionInput: HTMLInputElement;
   private readonly visionField: HTMLDivElement;
   private readonly effortSelect: HTMLSelectElement;
@@ -130,10 +356,53 @@ export class SettingsPanel {
   private readonly hotkeyInput: HTMLInputElement;
   private readonly stopHotkeyInput: HTMLInputElement;
   private readonly idleInput: HTMLInputElement;
-  private readonly voiceInput: HTMLInputElement;
   private readonly approvalInput: HTMLInputElement;
+  private readonly historyInput: HTMLInputElement;
   private readonly saveBtn: HTMLButtonElement;
   private readonly statusEl: HTMLElement;
+  private readonly dirtyEl: HTMLSpanElement;
+
+  // Voz
+  private readonly voiceInput: HTMLInputElement;
+  private readonly voiceControls: HTMLDivElement;
+  private readonly voiceNameSelect: HTMLSelectElement;
+  private readonly voiceRateInput: HTMLInputElement;
+  private readonly voiceRateValue: HTMLSpanElement;
+  private readonly voicePitchInput: HTMLInputElement;
+  private readonly voicePitchValue: HTMLSpanElement;
+  private readonly voicePreviewBtn: HTMLButtonElement;
+  /** La vista de prueba está leyendo (el botón muestra "Detener"). */
+  private previewing = false;
+  // Reconocimiento de voz (dictado y llamadas)
+  private readonly stt: SttControls;
+  /** Prueba del micrófono en curso (reconocedor temporal, sin guardar). */
+  private micTest: Recognizer | null = null;
+  /** Sube al empezar o parar una prueba, para descartar sus resultados. */
+  private micTestSeq = 0;
+  /** Descarga de Whisper en curso. */
+  private sttBusy = false;
+
+  // Memoria
+  private readonly memoryInput: HTMLInputElement;
+  private readonly memoryCountEl: HTMLSpanElement;
+  private readonly memoryClearBtn: HTMLButtonElement;
+  private readonly memoryListEl: HTMLDivElement;
+  private readonly memoryStatusEl: HTMLElement;
+  /** True tras el primer clic en "Borrar todo", mientras dura la confirmación. */
+  private clearArmed = false;
+  private clearTimer: number | null = null;
+
+  // Internet
+  private readonly webSearchInput: HTMLInputElement;
+  private readonly webSearchHintEl: HTMLElement;
+  private readonly webSearchWarnEl: HTMLElement;
+  private readonly searchKeyBlock: HTMLDivElement;
+  private readonly searchKeyInput: HTMLInputElement;
+  private readonly searchActions: HTMLDivElement;
+  private readonly searchStatusEl: HTMLElement;
+  private searchBusy = false;
+  /** Último mensaje de la sección (acción o error). Si está vacío, se muestra el estado de la clave. */
+  private searchMsg = { text: "", isError: false };
 
   constructor(hooks: SettingsHooks) {
     this.hooks = hooks;
@@ -147,11 +416,31 @@ export class SettingsPanel {
     back.addEventListener("click", () => this.hooks.onClose());
     header.append(back, make("span", "settings-title", "Ajustes"));
 
+    // Pestañas: la barra queda fija arriba; solo se desplaza el panel activo.
+    const tabBar = make("div", "settings-tabs interactive");
+    tabBar.setAttribute("role", "tablist");
+    tabBar.setAttribute("aria-label", "Secciones de ajustes");
+    for (const t of SETTINGS_TABS) {
+      const btn = make("button", "settings-tab interactive", t.label);
+      btn.type = "button";
+      btn.id = `lemo-tab-${t.id}`;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-controls", `lemo-panel-${t.id}`);
+      btn.addEventListener("click", () => this.selectTab(t.id, false));
+      btn.addEventListener("keydown", (e) => this.onTabKeydown(e, t.id));
+      this.tabButtons.set(t.id, btn);
+      tabBar.append(btn);
+    }
+
     const form = make("form", "settings-form interactive");
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       void this.save();
     });
+    // Cualquier edición de un control del formulario deja cambios pendientes.
+    form.addEventListener("input", (e) => this.onFormEdit(e));
+    form.addEventListener("change", (e) => this.onFormEdit(e));
+    const body = make("div", "settings-body interactive");
 
     // Proveedor
     this.providerSelect = document.createElement("select");
@@ -170,18 +459,43 @@ export class SettingsPanel {
 
     this.modelInput = textInput("lemo-model", "text");
     this.modelInput.placeholder = "Elige o escribe un modelo";
-    this.modelInput.setAttribute("list", "lemo-model-list");
-    this.modelInput.addEventListener("input", () => this.syncVisionFromModel());
-    this.modelList = document.createElement("datalist");
-    this.modelList.id = "lemo-model-list";
-    this.loadModelsBtn = make("button", "btn interactive", "Cargar modelos");
+    this.modelInput.setAttribute("role", "combobox");
+    this.modelInput.setAttribute("aria-autocomplete", "list");
+    this.modelInput.setAttribute("aria-expanded", "false");
+    this.modelInput.setAttribute("aria-controls", "lemo-model-menu");
+    this.modelInput.addEventListener("input", () => this.onModelInput());
+    this.modelInput.addEventListener("keydown", (e) => this.onModelKeydown(e));
+
+    this.modelToggle = make("button", "model-toggle interactive", "▾");
+    this.modelToggle.type = "button";
+    this.modelToggle.setAttribute("aria-label", "Mostrar modelos");
+    this.modelToggle.setAttribute("aria-haspopup", "listbox");
+    this.modelToggle.setAttribute("aria-expanded", "false");
+    this.modelToggle.setAttribute("aria-controls", "lemo-model-menu");
+    this.modelToggle.addEventListener("click", () => this.onToggleClick());
+    const modelCombo = make("div", "model-combo");
+    modelCombo.append(this.modelInput, this.modelToggle);
+
+    this.modelMenu = make("div", "model-menu interactive");
+    this.modelMenu.id = "lemo-model-menu";
+    this.modelMenu.setAttribute("role", "listbox");
+    this.modelMenu.setAttribute("aria-label", "Modelos disponibles");
+    this.modelMenu.hidden = true;
+
+    this.loadModelsBtn = make("button", "btn interactive", "Actualizar");
     this.loadModelsBtn.type = "button";
+    this.loadModelsBtn.title = "Volver a pedir la lista al proveedor";
     this.loadModelsBtn.addEventListener("click", () => void this.loadModels());
     const modelRow = make("div", "model-row");
-    modelRow.append(this.modelInput, this.loadModelsBtn);
+    modelRow.append(modelCombo, this.loadModelsBtn);
     this.modelStatusEl = make("p", "save-status");
     this.modelStatusEl.setAttribute("aria-live", "polite");
-    this.modelField = field("Modelo", this.modelInput.id, modelRow, this.modelList, this.modelStatusEl);
+    this.modelField = field("Modelo", this.modelInput.id, modelRow, this.modelMenu, this.modelStatusEl);
+
+    // Cierra el desplegable al pulsar fuera de la tarjeta del modelo.
+    document.addEventListener("pointerdown", (e) => {
+      if (this.menuOpen && e.target instanceof Node && !this.modelField.contains(e.target)) this.closeMenu();
+    });
 
     // Visión
     this.visionInput = document.createElement("input");
@@ -213,36 +527,226 @@ export class SettingsPanel {
     this.idleInput.min = "0";
     this.idleInput.max = "1440";
     this.idleInput.step = "1";
-    this.voiceInput = document.createElement("input");
-    this.voiceInput.id = "lemo-voice";
     this.approvalInput = document.createElement("input");
     this.approvalInput.id = "lemo-approval";
-    const voiceRow = checkbox(this.voiceInput, "Leer respuestas en voz alta");
     const approvalRow = checkbox(this.approvalInput, "Pedir permiso antes de usar mouse y teclado");
+    this.historyInput = document.createElement("input");
+    this.historyInput.id = "lemo-history";
+    const historyRow = checkbox(this.historyInput, "Guardar mis conversaciones en este equipo");
+    const historyNote = make(
+      "p",
+      "hint",
+      "Se guardan cifradas, solo el texto (nunca capturas de pantalla). Las ves con el botón ☰ del chat.",
+    );
 
-    const aiSection = section(
-      "Proveedor de IA",
+    const aiPanel = this.panel(
+      "ia",
       field("Proveedor", this.providerSelect.id, this.providerSelect),
       this.card,
     );
-    const generalSection = section(
-      "General",
+
+    // Memoria
+    this.memoryInput = document.createElement("input");
+    this.memoryInput.id = "lemo-memory";
+    const memoryRow = checkbox(this.memoryInput, "Recordar cosas sobre mí entre conversaciones");
+    const memoryNote = make(
+      "p",
+      "hint",
+      "Lemo guarda aquí lo que le cuentas de ti para tenerlo en cuenta en próximas conversaciones. " +
+        "Se guarda cifrado en este equipo. Los cambios se aplican a partir de la próxima conversación.",
+    );
+    this.memoryCountEl = make("span", "memory-count", "Recuerdos (0)");
+    this.memoryClearBtn = make("button", "link-btn danger memory-clear interactive", "Borrar todo");
+    this.memoryClearBtn.type = "button";
+    this.memoryClearBtn.hidden = true;
+    this.memoryClearBtn.addEventListener("click", () => this.onClearClick());
+    const memoryHeader = make("div", "memory-header");
+    memoryHeader.append(this.memoryCountEl, this.memoryClearBtn);
+    this.memoryListEl = make("div", "memory-list");
+    this.memoryStatusEl = make("p", "save-status");
+    this.memoryStatusEl.setAttribute("aria-live", "polite");
+
+    // Internet
+    this.webSearchInput = document.createElement("input");
+    this.webSearchInput.id = "lemo-web-search";
+    this.webSearchInput.addEventListener("change", () => this.renderInternet());
+    const webSearchRow = checkbox(this.webSearchInput, "Permitir que Lemo busque en internet");
+    this.webSearchHintEl = make("p", "hint");
+    this.webSearchWarnEl = make("p", "warn");
+    this.searchKeyInput = textInput("lemo-search-key", "password");
+    this.searchKeyInput.placeholder = "tvly-…";
+    this.searchKeyInput.setAttribute("aria-label", "Clave de Tavily");
+    this.searchActions = make("div", "auth-actions");
+    this.searchKeyBlock = block([
+      field("Clave de Tavily", this.searchKeyInput.id, this.searchKeyInput),
+      this.searchActions,
+    ]);
+    this.searchStatusEl = make("p", "save-status");
+    this.searchStatusEl.setAttribute("aria-live", "polite");
+    const internetPanel = this.panel(
+      "internet",
+      webSearchRow,
+      this.webSearchHintEl,
+      this.webSearchWarnEl,
+      this.searchKeyBlock,
+      this.searchStatusEl,
+      make("p", "hint", "Se aplica desde la próxima conversación."),
+    );
+
+    const memoryPanel = this.panel(
+      "memory",
+      memoryRow,
+      memoryNote,
+      memoryHeader,
+      this.memoryListEl,
+      this.memoryStatusEl,
+      section("Conversaciones", historyRow, historyNote),
+    );
+
+    // Voz: se puede probar aunque la lectura esté desactivada; con la casilla apagada se ve atenuada.
+    this.voiceInput = document.createElement("input");
+    this.voiceInput.id = "lemo-voice";
+    const voiceToggle = checkbox(this.voiceInput, "Leer respuestas en voz alta");
+    this.voiceInput.addEventListener("change", () => this.renderVoiceDim());
+
+    this.voiceNameSelect = document.createElement("select");
+    this.voiceNameSelect.id = "lemo-voice-name";
+    this.voiceRateInput = rangeInput("lemo-voice-rate", VOICE_LIMITS.rate);
+    this.voiceRateValue = make("span", "range-value");
+    this.voiceRateInput.addEventListener("input", () => this.renderVoiceValues());
+    this.voicePitchInput = rangeInput("lemo-voice-pitch", VOICE_LIMITS.pitch);
+    this.voicePitchValue = make("span", "range-value");
+    this.voicePitchInput.addEventListener("input", () => this.renderVoiceValues());
+
+    this.voicePreviewBtn = make("button", "btn interactive", "▶ Probar voz");
+    this.voicePreviewBtn.type = "button";
+    this.voicePreviewBtn.addEventListener("click", () => this.togglePreview());
+    const previewRow = make("div", "voice-preview-row");
+    previewRow.append(this.voicePreviewBtn);
+
+    this.voiceControls = make("div", "voice-controls");
+    this.voiceControls.append(
+      field("Voz", this.voiceNameSelect.id, this.voiceNameSelect),
+      rangeField("Velocidad", this.voiceRateInput, this.voiceRateValue),
+      rangeField("Tono", this.voicePitchInput, this.voicePitchValue),
+      previewRow,
+    );
+
+    const voiceHint = make(
+      "p",
+      "hint",
+      "Lemo usa las voces instaladas en Windows. Puedes añadir más (de otros acentos o idiomas) en la " +
+        "configuración de voz de Windows; aparecerán aquí al volver a abrir Ajustes.",
+    );
+    const openVoices = make("button", "link-btn interactive", "Añadir voces en Windows");
+    openVoices.type = "button";
+    openVoices.addEventListener("click", () => window.lemo.openVoiceSettings());
+    // Las voces se cargan de forma asíncrona: la lista se rehace al estar lista, sin perder la elección.
+    onVoicesChanged(() => this.renderVoiceOptions(this.voiceNameSelect.value));
+
+    this.stt = buildSttControls();
+    this.stt.radios.forEach((input) => input.addEventListener("change", () => this.renderStt()));
+    this.stt.whisperModel.addEventListener("change", () => this.renderStt());
+    this.stt.downloadBtn.addEventListener("click", () => void this.downloadWhisper());
+    this.stt.testBtn.addEventListener("click", () => void this.toggleMicTest());
+    this.stt.gpuNote.hidden = true;
+    void hasWebGpu().then((ok) => {
+      this.stt.gpuNote.hidden = ok;
+    });
+
+    const voicePanel = this.panel("voice", voiceToggle, this.voiceControls, voiceHint, openVoices, this.stt.el);
+
+    const generalPanel = this.panel(
+      "general",
       field("Atajo para mostrar/esconder", this.hotkeyInput.id, this.hotkeyInput),
       field("Atajo para detener", this.stopHotkeyInput.id, this.stopHotkeyInput),
       field("Esconderse tras (minutos, 0 = nunca)", this.idleInput.id, this.idleInput),
-      voiceRow,
       approvalRow,
     );
 
+    // Pie fijo: estado a la izquierda, Guardar a la derecha.
     const footer = make("div", "settings-footer");
+    this.dirtyEl = make("span", "dirty-note", "Cambios sin guardar");
+    this.dirtyEl.hidden = true;
     this.statusEl = make("span", "save-status");
     this.statusEl.setAttribute("aria-live", "polite");
+    const statusGroup = make("div", "settings-footer-status");
+    statusGroup.append(this.dirtyEl, this.statusEl);
     this.saveBtn = make("button", "btn btn-primary", "Guardar");
     this.saveBtn.type = "submit";
-    footer.append(this.statusEl, this.saveBtn);
+    footer.append(statusGroup, this.saveBtn);
 
-    form.append(aiSection, generalSection, footer);
-    this.el.append(header, form);
+    body.append(aiPanel, memoryPanel, internetPanel, voicePanel, generalPanel);
+    form.append(body, footer);
+    this.el.append(header, tabBar, form);
+    this.selectTab(this.tab, false);
+  }
+
+  /** Crea el panel de una pestaña (oculto hasta que se selecciona). */
+  private panel(id: SettingsTab, ...children: Node[]): HTMLElement {
+    const el = make("div", "settings-panel");
+    el.id = `lemo-panel-${id}`;
+    el.setAttribute("role", "tabpanel");
+    el.setAttribute("aria-labelledby", `lemo-tab-${id}`);
+    el.tabIndex = 0;
+    el.append(...children);
+    this.panels.set(id, el);
+    return el;
+  }
+
+  /** Activa una pestaña. Con `focus`, también mueve el foco a su botón. */
+  private selectTab(id: SettingsTab, focus: boolean): void {
+    this.closeMenu();
+    this.stopPreview();
+    this.stopMicTest();
+    this.tab = id;
+    this.tabButtons.forEach((btn, tabId) => {
+      const on = tabId === id;
+      btn.setAttribute("aria-selected", String(on));
+      btn.tabIndex = on ? 0 : -1;
+      btn.classList.toggle("active", on);
+    });
+    this.panels.forEach((el, tabId) => {
+      el.hidden = tabId !== id;
+    });
+    if (focus) this.tabButtons.get(id)?.focus();
+  }
+
+  /** Flechas izquierda/derecha (también Inicio/Fin) cambian de pestaña. */
+  private onTabKeydown(e: KeyboardEvent, id: SettingsTab): void {
+    const last = SETTINGS_TABS.length - 1;
+    const index = SETTINGS_TABS.findIndex((t) => t.id === id);
+    let next: number;
+    switch (e.key) {
+      case "ArrowRight":
+        next = index >= last ? 0 : index + 1;
+        break;
+      case "ArrowLeft":
+        next = index <= 0 ? last : index - 1;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = last;
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    const target = SETTINGS_TABS[next];
+    if (target) this.selectTab(target.id, true);
+  }
+
+  /** Marca cambios pendientes. Las claves (acción inmediata) no cuentan. */
+  private onFormEdit(e: Event): void {
+    if (e.target === this.keyInput || e.target === this.searchKeyInput) return;
+    this.setDirty(true);
+  }
+
+  private setDirty(on: boolean): void {
+    this.dirtyEl.hidden = !on;
+    this.saveBtn.classList.toggle("is-dirty", on);
   }
 
   /** Muestra la vista y carga los ajustes actuales. */
@@ -250,16 +754,238 @@ export class SettingsPanel {
     this.el.hidden = false;
     this.setStatus("", false);
     this.modelCache.clear();
+    this.modelErrors.clear();
     try {
       this.fill(await window.lemo.getSettings());
       this.autoLoadModels();
     } catch (err) {
       this.setStatus(`No se pudieron cargar los ajustes: ${errorText(err)}`, true);
     }
+    void this.loadMemories();
   }
 
   hide(): void {
     this.el.hidden = true;
+    this.closeMenu();
+    this.disarmClear();
+    this.stopPreview();
+    this.stopMicTest();
+  }
+
+  /** Abre una pestaña concreta (p. ej. IA, desde el aviso de falta de clave de OpenAI). */
+  openTab(id: SettingsTab): void {
+    this.selectTab(id, false);
+  }
+
+  // ---------- Voz ----------
+
+  /**
+   * Rellena el desplegable de voces con las instaladas. `selectedName` es la voz a seleccionar;
+   * si no está instalada se mantiene como "<nombre> (no instalada)" para no perder la elección.
+   */
+  private renderVoiceOptions(selectedName: string): void {
+    const select = this.voiceNameSelect;
+    const installed = listVoices();
+    const spanish = installed.filter(isSpanishVoice);
+    const others = installed.filter((v) => !isSpanishVoice(v));
+
+    select.replaceChildren(new Option("Automática (español)", ""));
+    const groups: ReadonlyArray<[string, SpeechSynthesisVoice[]]> = [
+      ["Español", spanish],
+      ["Otros idiomas", others],
+    ];
+    for (const [label, voices] of groups) {
+      if (voices.length === 0) continue;
+      const group = document.createElement("optgroup");
+      group.label = label;
+      for (const v of voices) {
+        group.append(new Option(`${shortVoiceName(v.name)} — ${v.lang}`, v.name));
+      }
+      select.append(group);
+    }
+    if (selectedName && !installed.some((v) => v.name === selectedName)) {
+      select.add(new Option(`${selectedName} (no instalada)`, selectedName));
+    }
+    select.value = selectedName;
+  }
+
+  private renderVoiceValues(): void {
+    this.voiceRateValue.textContent = `${formatDecimal(Number(this.voiceRateInput.value))}×`;
+    this.voicePitchValue.textContent = formatDecimal(Number(this.voicePitchInput.value));
+  }
+
+  /** Con la lectura desactivada los controles se ven atenuados (siguen usables para probarlos). */
+  private renderVoiceDim(): void {
+    this.voiceControls.classList.toggle("is-off", !this.voiceInput.checked);
+  }
+
+  /** Lee el texto de prueba con los valores actuales del formulario (sin guardar). */
+  private togglePreview(): void {
+    if (this.previewing) {
+      this.stopPreview();
+      return;
+    }
+    speak(VOICE_PREVIEW_TEXT, {
+      voiceName: this.voiceNameSelect.value,
+      rate: roundTenth(Number(this.voiceRateInput.value)),
+      pitch: roundTenth(Number(this.voicePitchInput.value)),
+    }, {
+      // Al terminar (o cancelarse, p. ej. por otra lectura) el botón vuelve a "Probar voz".
+      onEnd: () => this.setPreviewing(false),
+    });
+    // isSpeaking() ya es true aquí, sin esperar al evento de inicio.
+    this.setPreviewing(isSpeaking());
+  }
+
+  private stopPreview(): void {
+    if (!this.previewing) return;
+    cancelSpeech();
+    this.setPreviewing(false);
+  }
+
+  private setPreviewing(on: boolean): void {
+    this.previewing = on;
+    this.voicePreviewBtn.textContent = on ? "■ Detener" : "▶ Probar voz";
+  }
+
+  // ---------- Reconocimiento de voz ----------
+
+  /** Motor elegido en el formulario (sin guardar). */
+  private sttEngine(): SttEngine {
+    for (const [id, input] of this.stt.radios) {
+      if (input.checked) return id;
+    }
+    return "whisper";
+  }
+
+  /** Muestra solo el bloque del motor elegido y el estado de su clave o modelo. */
+  private renderStt(): void {
+    const engine = this.sttEngine();
+    this.stt.whisperBlock.hidden = engine !== "whisper";
+    this.stt.windowsBlock.hidden = engine !== "windows";
+    this.stt.openaiBlock.hidden = engine !== "openai";
+    if (engine === "whisper") void this.refreshWhisperStatus();
+    const hasKey = this.state?.auth.openai.hasKey === true;
+    this.stt.openaiText.textContent = hasKey
+      ? "Se usará tu clave de OpenAI."
+      : "No tienes una clave de OpenAI guardada: añádela en la pestaña IA eligiendo OpenAI como proveedor.";
+    this.stt.openaiText.classList.toggle("warn", !hasKey);
+  }
+
+  private async refreshWhisperStatus(): Promise<void> {
+    const model = this.stt.whisperModel.value as WhisperModel;
+    const status = await whisperModelStatus(model);
+    // Si el usuario cambió de modelo mientras tanto, esta respuesta ya no vale.
+    if (model !== this.stt.whisperModel.value) return;
+    this.stt.whisperStatus.textContent = status.downloaded ? "Descargado ✓" : "No descargado";
+    this.stt.downloadBtn.hidden = status.downloaded;
+  }
+
+  /** Descarga (o carga) el modelo elegido en el formulario, con barra de progreso. */
+  private async downloadWhisper(): Promise<void> {
+    if (this.sttBusy) return;
+    const model = this.stt.whisperModel.value as WhisperModel;
+    const label = WHISPER_MODELS[model].label;
+    this.sttBusy = true;
+    this.stt.downloadBtn.disabled = true;
+    this.stt.progress.hidden = false;
+    this.setProgress(0);
+    this.setSttMessage(`Descargando Whisper (${label})…`, false);
+    try {
+      await prepareWhisper(model, (p) => {
+        if (p.phase === "download") {
+          this.setProgress(p.fraction ?? 0);
+          const pct = p.fraction === undefined ? "" : ` ${formatPercent(p.fraction)}`;
+          this.setSttMessage(`Descargando Whisper (${label})…${pct}`, false);
+        } else if (p.phase === "load") {
+          this.setProgress(1);
+          this.setSttMessage("Preparando Whisper…", false);
+        }
+      });
+      this.setSttMessage("Modelo listo ✓", false);
+    } catch (err) {
+      this.setSttMessage(errorText(err), true);
+    } finally {
+      this.sttBusy = false;
+      this.stt.downloadBtn.disabled = false;
+      this.stt.progress.hidden = true;
+      void this.refreshWhisperStatus();
+    }
+  }
+
+  private setProgress(fraction: number): void {
+    this.stt.progressFill.style.width = formatPercent(fraction);
+  }
+
+  private setSttMessage(text: string, isError: boolean): void {
+    this.stt.msg.textContent = text;
+    this.stt.msg.classList.toggle("error", isError);
+  }
+
+  /** Escucha una frase con el motor y el modelo del formulario (sin guardar). Otra pulsación la detiene. */
+  private async toggleMicTest(): Promise<void> {
+    if (this.micTest) {
+      this.micTest.stop();
+      return;
+    }
+    const engine = this.sttEngine();
+    const model = this.stt.whisperModel.value as WhisperModel;
+    const rec = createRecognizer(engine, { whisperModel: model });
+    const seq = ++this.micTestSeq;
+    this.micTest = rec;
+    this.stt.testBtn.textContent = MIC_TEST_STOP_LABEL;
+    this.setTestResult("", false);
+    try {
+      if (engine === "whisper") {
+        this.setTestResult("Preparando Whisper…", false);
+        await prepareWhisper(model);
+      }
+      if (seq !== this.micTestSeq) return;
+      this.setTestResult("Di una frase…", false);
+      const text = await rec.listenOnce({
+        endSilenceMs: 1000,
+        startTimeoutMs: 8000,
+        maxPhraseMs: 30000,
+        onState: (state) => {
+          if (seq === this.micTestSeq && state === "transcribing") this.setTestResult("Transcribiendo…", false);
+        },
+        onLevel: (level) => {
+          if (seq === this.micTestSeq) this.setMeter(level);
+        },
+      });
+      if (seq === this.micTestSeq) this.setTestResult(text ? `Entendí: «${text}»` : "No oí nada.", false);
+    } catch (err) {
+      if (seq === this.micTestSeq) this.setTestResult(errorText(err), true);
+    }
+    // Solo la prueba vigente limpia el estado (stopMicTest ya lo ha hecho si la cancelaron).
+    if (seq === this.micTestSeq) {
+      this.micTest = null;
+      rec.dispose();
+      this.stt.testBtn.textContent = MIC_TEST_LABEL;
+      this.setMeter(0);
+    }
+  }
+
+  /** Corta la prueba del micrófono (al cambiar de pestaña o esconder los ajustes). */
+  private stopMicTest(): void {
+    const rec = this.micTest;
+    if (!rec) return;
+    this.micTest = null;
+    this.micTestSeq++;
+    rec.abort();
+    rec.dispose();
+    this.stt.testBtn.textContent = MIC_TEST_LABEL;
+    this.setMeter(0);
+    this.setTestResult("", false);
+  }
+
+  private setMeter(level: number): void {
+    this.stt.meterFill.style.transform = `scaleX(${Math.min(1, Math.max(0, level)).toFixed(3)})`;
+  }
+
+  private setTestResult(text: string, isError: boolean): void {
+    this.stt.testResult.textContent = text;
+    this.stt.testResult.classList.toggle("error", isError);
   }
 
   // ---------- Carga y render ----------
@@ -274,23 +1000,37 @@ export class SettingsPanel {
     this.stopHotkeyInput.value = s.stopHotkey;
     this.idleInput.value = String(s.idleMinutes);
     this.voiceInput.checked = s.voice;
+    this.renderVoiceOptions(s.voiceName);
+    this.voiceRateInput.value = String(s.voiceRate);
+    this.voicePitchInput.value = String(s.voicePitch);
+    this.renderVoiceValues();
+    this.renderVoiceDim();
     this.approvalInput.checked = s.requireApproval;
+    this.historyInput.checked = s.saveHistory;
+    this.memoryInput.checked = s.memory;
+    this.webSearchInput.checked = s.webSearch;
+    for (const [id, input] of this.stt.radios) input.checked = id === s.sttEngine;
+    this.stt.whisperModel.value = s.whisperModel;
+    this.renderStt();
     this.keyInput.value = "";
     this.setCardStatus("", false);
     this.loadControls();
     this.renderCard();
+    this.searchMsg = { text: "", isError: false };
+    this.renderInternet();
+    this.setDirty(false);
   }
 
   /** Vuelca el borrador del proveedor seleccionado en los controles de modelo, URL y visión. */
   private loadControls(): void {
     const cfg = this.drafts[this.selected];
+    this.closeMenu();
     this.baseUrlInput.value = cfg.baseUrl;
     this.baseUrlInput.placeholder =
       this.selected === "ollama" ? "http://localhost:11434/v1" : "https://…/v1";
     this.modelInput.value = cfg.model;
     this.visionInput.checked = cfg.vision;
-    this.loadModelsBtn.disabled = false;
-    this.fillModelList(this.modelCache.get(this.selected) ?? []);
+    this.loadModelsBtn.disabled = this.modelsLoading.has(this.selected);
     this.setModelStatus("", false);
   }
 
@@ -422,8 +1162,171 @@ export class SettingsPanel {
     return btn;
   }
 
-  private fillModelList(models: readonly ModelInfo[]): void {
-    this.modelList.replaceChildren(...models.map((m) => new Option(m.label, m.id)));
+  // ---------- Desplegable de modelos ----------
+
+  private onModelInput(): void {
+    this.syncVisionFromModel();
+    if (this.menuOpen) {
+      this.menuFilter = this.modelInput.value.trim();
+      this.renderMenu();
+    } else {
+      this.openMenu(this.modelInput.value.trim(), false);
+    }
+  }
+
+  private onToggleClick(): void {
+    if (this.menuOpen) this.closeMenu();
+    else this.openMenu("", true);
+    this.modelInput.focus();
+  }
+
+  private onModelKeydown(e: KeyboardEvent): void {
+    switch (e.key) {
+      case "ArrowDown":
+        e.preventDefault();
+        if (!this.menuOpen) this.openMenu("", true);
+        else this.moveActive(1);
+        break;
+      case "ArrowUp":
+        if (!this.menuOpen) return;
+        e.preventDefault();
+        this.moveActive(-1);
+        break;
+      case "Enter": {
+        if (!this.menuOpen) return;
+        e.preventDefault();
+        const picked = this.menuModels[this.activeIndex];
+        if (picked) this.selectModel(picked.id);
+        else this.closeMenu();
+        break;
+      }
+      case "Escape":
+        if (!this.menuOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeMenu();
+        break;
+      case "Tab":
+        this.closeMenu();
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** Abre el desplegable. Con `filter` vacío muestra todos los modelos en caché. */
+  private openMenu(filter: string, scrollToCurrent: boolean): void {
+    this.menuOpen = true;
+    this.menuFilter = filter;
+    this.modelMenu.hidden = false;
+    this.modelInput.setAttribute("aria-expanded", "true");
+    this.modelToggle.setAttribute("aria-expanded", "true");
+    if (!this.modelCache.has(this.selected) && !this.modelsLoading.has(this.selected)) void this.loadModels();
+    this.renderMenu();
+    if (scrollToCurrent) {
+      const current = this.modelInput.value.trim();
+      const idx = this.menuModels.findIndex((m) => m.id === current);
+      if (idx >= 0) this.setActive(idx, true);
+    }
+  }
+
+  private closeMenu(): void {
+    if (!this.menuOpen) return;
+    this.menuOpen = false;
+    this.menuFilter = "";
+    this.menuModels = [];
+    this.menuOptions = [];
+    this.activeIndex = -1;
+    this.modelMenu.replaceChildren();
+    this.modelMenu.hidden = true;
+    this.modelInput.setAttribute("aria-expanded", "false");
+    this.modelInput.removeAttribute("aria-activedescendant");
+    this.modelToggle.setAttribute("aria-expanded", "false");
+  }
+
+  /** Reconstruye las opciones según la caché, el filtro y el estado de carga. */
+  private renderMenu(): void {
+    if (!this.menuOpen) return;
+    const provider = this.selected;
+    const cached = this.modelCache.get(provider);
+    const rows: HTMLElement[] = [];
+    this.menuModels = [];
+    this.menuOptions = [];
+    this.activeIndex = -1;
+
+    if (cached === undefined) {
+      if (this.modelsLoading.has(provider)) {
+        rows.push(make("div", "model-menu-msg", "Cargando modelos…"));
+      } else {
+        const err = this.modelErrors.get(provider);
+        rows.push(make("div", err ? "model-menu-msg error" : "model-menu-msg", err ?? "No hay modelos cargados."));
+      }
+    } else if (cached.length === 0) {
+      rows.push(make("div", "model-menu-msg", "El proveedor no devolvió modelos."));
+    } else {
+      const query = this.menuFilter.toLowerCase();
+      this.menuModels = query
+        ? cached.filter((m) => m.id.toLowerCase().includes(query) || m.label.toLowerCase().includes(query))
+        : [...cached];
+      if (this.menuModels.length === 0) {
+        rows.push(make("div", "model-menu-msg", "Ningún modelo coincide. Puedes escribir el id a mano."));
+      }
+      const current = this.modelInput.value.trim();
+      this.menuModels.forEach((m, i) => {
+        const opt = this.modelOption(m, i, m.id === current);
+        this.menuOptions.push(opt);
+        rows.push(opt);
+      });
+    }
+    this.modelMenu.replaceChildren(...rows);
+  }
+
+  private modelOption(m: ModelInfo, index: number, selected: boolean): HTMLDivElement {
+    const label = m.label || m.id;
+    const opt = make("div", "model-option interactive");
+    opt.id = `lemo-model-opt-${index}`;
+    opt.setAttribute("role", "option");
+    opt.setAttribute("aria-selected", String(selected));
+
+    const head = make("div", "model-option-head");
+    head.append(make("span", "model-option-label", label));
+    if (m.vision === true) head.append(make("span", "model-option-badge", "ve pantalla"));
+    if (selected) head.append(make("span", "model-option-check", "✓"));
+    opt.append(head);
+    if (label !== m.id) opt.append(make("span", "model-option-id", m.id));
+
+    opt.addEventListener("pointerenter", () => this.setActive(index, false));
+    opt.addEventListener("click", () => this.selectModel(m.id));
+    return opt;
+  }
+
+  private moveActive(delta: number): void {
+    const last = this.menuOptions.length - 1;
+    if (last < 0) return;
+    const next = this.activeIndex < 0 ? (delta > 0 ? 0 : last) : Math.min(last, Math.max(0, this.activeIndex + delta));
+    this.setActive(next, true);
+  }
+
+  /** Marca la opción activa (aria-activedescendant) y, si `scroll`, la lleva a la vista. */
+  private setActive(index: number, scroll: boolean): void {
+    this.menuOptions[this.activeIndex]?.classList.remove("active");
+    this.activeIndex = index;
+    const opt = this.menuOptions[index];
+    if (!opt) {
+      this.modelInput.removeAttribute("aria-activedescendant");
+      return;
+    }
+    opt.classList.add("active");
+    this.modelInput.setAttribute("aria-activedescendant", opt.id);
+    if (scroll) opt.scrollIntoView({ block: "nearest" });
+  }
+
+  private selectModel(id: string): void {
+    this.modelInput.value = id;
+    this.syncVisionFromModel();
+    this.setDirty(true);
+    this.closeMenu();
+    this.modelInput.focus();
   }
 
   // ---------- Proveedor ----------
@@ -437,6 +1340,7 @@ export class SettingsPanel {
     this.setCardStatus("", false);
     this.loadControls();
     this.renderCard();
+    this.renderInternet();
     this.autoLoadModels();
   }
 
@@ -450,22 +1354,32 @@ export class SettingsPanel {
 
   private async loadModels(): Promise<void> {
     const provider = this.selected;
+    this.modelsLoading.add(provider);
+    this.modelErrors.delete(provider);
     this.loadModelsBtn.disabled = true;
     this.setModelStatus("Cargando…", false);
+    this.renderMenu();
     try {
       const models = await window.lemo.listModels(provider);
       this.modelCache.set(provider, models);
       if (provider === this.selected) {
-        this.fillModelList(models);
         this.setModelStatus(
-          models.length > 0 ? `${models.length} modelos disponibles.` : "El proveedor no devolvió modelos.",
+          models.length > 0
+            ? `${models.length} modelos disponibles con tu cuenta.`
+            : "El proveedor no devolvió modelos.",
           false,
         );
       }
     } catch (err) {
-      if (provider === this.selected) this.setModelStatus(errorText(err), true);
+      const message = errorText(err);
+      this.modelErrors.set(provider, message);
+      if (provider === this.selected) this.setModelStatus(message, true);
     } finally {
-      if (provider === this.selected) this.loadModelsBtn.disabled = false;
+      this.modelsLoading.delete(provider);
+      if (provider === this.selected) {
+        this.loadModelsBtn.disabled = false;
+        this.renderMenu();
+      }
     }
   }
 
@@ -546,6 +1460,8 @@ export class SettingsPanel {
   /** Acepta el estado devuelto por main (sin secretos) sin tocar lo que el usuario está editando. */
   private applyState(s: PublicSettings): void {
     this.state = s;
+    this.renderInternet();
+    this.renderStt();
     this.hooks.onSaved(s);
   }
 
@@ -581,6 +1497,171 @@ export class SettingsPanel {
     this.noticeEl = null;
   }
 
+  // ---------- Memoria ----------
+
+  /** Carga los recuerdos guardados y reconstruye la lista. */
+  private async loadMemories(): Promise<void> {
+    try {
+      this.renderMemories(await window.lemo.listMemories());
+      this.setMemoryStatus("", false);
+    } catch (err) {
+      this.setMemoryStatus(`No se pudieron cargar los recuerdos: ${errorText(err)}`, true);
+    }
+  }
+
+  /** Muestra los recuerdos del más reciente al más antiguo (la lista llega del más antiguo). */
+  private renderMemories(items: readonly MemoryItem[]): void {
+    const newestFirst = [...items].reverse();
+    this.memoryCountEl.textContent = `Recuerdos (${items.length})`;
+    this.memoryClearBtn.hidden = items.length === 0;
+    if (items.length === 0) this.disarmClear();
+
+    const rows: Node[] =
+      newestFirst.length === 0
+        ? [make("p", "hint memory-empty", "Aún no recuerdo nada sobre ti.")]
+        : newestFirst.map((item) => this.memoryRow(item));
+    this.memoryListEl.replaceChildren(...rows);
+  }
+
+  private memoryRow(item: MemoryItem): HTMLDivElement {
+    const row = make("div", "memory-row");
+    const text = make("p", "memory-text", item.text);
+    const forget = make("button", "memory-forget interactive", "×");
+    forget.type = "button";
+    forget.title = "Olvidar este recuerdo";
+    forget.setAttribute("aria-label", "Olvidar este recuerdo");
+    forget.addEventListener("click", () => void this.forgetMemory(item.id));
+    row.append(text, forget);
+    return row;
+  }
+
+  private async forgetMemory(id: string): Promise<void> {
+    this.setMemoryStatus("", false);
+    try {
+      this.renderMemories(await window.lemo.deleteMemory(id));
+    } catch (err) {
+      this.setMemoryStatus(`No se pudo olvidar: ${errorText(err)}`, true);
+    }
+  }
+
+  /** Primer clic: pide confirmación. Segundo clic dentro de la ventana: borra todo. */
+  private onClearClick(): void {
+    if (!this.clearArmed) {
+      this.armClear();
+      return;
+    }
+    this.disarmClear();
+    void this.clearAllMemories();
+  }
+
+  private armClear(): void {
+    this.clearArmed = true;
+    this.memoryClearBtn.textContent = "¿Seguro? Pulsa otra vez para borrar todo";
+    this.memoryClearBtn.classList.add("armed");
+    this.clearTimer = window.setTimeout(() => this.disarmClear(), 4000);
+  }
+
+  private disarmClear(): void {
+    if (this.clearTimer !== null) window.clearTimeout(this.clearTimer);
+    this.clearTimer = null;
+    this.clearArmed = false;
+    this.memoryClearBtn.textContent = "Borrar todo";
+    this.memoryClearBtn.classList.remove("armed");
+  }
+
+  private async clearAllMemories(): Promise<void> {
+    this.memoryClearBtn.disabled = true;
+    try {
+      await window.lemo.clearMemories();
+      await this.loadMemories();
+    } catch (err) {
+      this.setMemoryStatus(`No se pudieron borrar los recuerdos: ${errorText(err)}`, true);
+    } finally {
+      this.memoryClearBtn.disabled = false;
+    }
+  }
+
+  // ---------- Internet ----------
+
+  /** Refresca la sección Internet según el proveedor elegido, la casilla y si hay clave de Tavily. */
+  private renderInternet(): void {
+    const s = this.state;
+    if (!s) return;
+    const mode = webSearchMode(this.selected);
+    const keySaved = s.tavilyKeySaved;
+
+    if (mode === "native") {
+      const info = getProvider(this.selected);
+      let text = `Con ${info.label} usa la búsqueda del propio proveedor. Puede tener un coste adicional por búsqueda.`;
+      if (this.selected === "anthropic") text += " Lemo también puede leer páginas web.";
+      this.webSearchHintEl.textContent = text;
+    } else {
+      this.webSearchHintEl.textContent =
+        "Este proveedor no tiene búsqueda propia: Lemo usa Tavily (gratis hasta 1.000 búsquedas al mes) con tu clave.";
+    }
+    const missingKey = mode === "tavily" && this.webSearchInput.checked && !keySaved;
+    this.webSearchWarnEl.textContent = missingKey ? "Guarda una clave de Tavily para activarla." : "";
+    this.webSearchWarnEl.hidden = !missingKey;
+
+    this.searchKeyBlock.hidden = mode !== "tavily" && !keySaved;
+    const saveBtn = this.actionButton("Guardar clave", "btn btn-primary", this.searchBusy, () => void this.saveSearchKey());
+    const getKey = this.actionButton("Conseguir una clave", "link-btn", false, () =>
+      window.lemo.openExternal(TAVILY_URL),
+    );
+    const actions: HTMLElement[] = [saveBtn, getKey];
+    if (keySaved) {
+      actions.push(
+        this.actionButton("Quitar clave", "link-btn danger", this.searchBusy, () => void this.runSearchKey("", "Clave de Tavily borrada.")),
+      );
+    }
+    this.searchActions.replaceChildren(...actions);
+    this.renderSearchStatus();
+  }
+
+  /** Muestra el último mensaje de la sección o, si no hay, el estado de la clave guardada. */
+  private renderSearchStatus(): void {
+    const keySaved = this.state?.tavilyKeySaved === true;
+    let text = this.searchMsg.text;
+    let isError = this.searchMsg.isError;
+    if (!text && keySaved) {
+      text = "Clave de Tavily guardada (cifrada en este equipo).";
+      isError = false;
+    }
+    this.searchStatusEl.textContent = text;
+    this.searchStatusEl.classList.toggle("error", isError);
+  }
+
+  private async saveSearchKey(): Promise<void> {
+    const value = this.searchKeyInput.value.trim();
+    if (!value) {
+      this.setSearchStatus("Escribe la clave antes de guardarla.", true);
+      return;
+    }
+    await this.runSearchKey(value, "Clave de Tavily guardada.");
+  }
+
+  /** Guarda o borra (key = "") la clave de Tavily y refresca el estado devuelto por main. */
+  private async runSearchKey(key: string, okText: string): Promise<void> {
+    this.searchBusy = true;
+    this.setSearchStatus("", false);
+    this.renderInternet();
+    try {
+      this.applyState(await window.lemo.setSearchKey(key));
+      this.searchKeyInput.value = "";
+      this.setSearchStatus(okText, false);
+    } catch (err) {
+      this.setSearchStatus(errorText(err), true);
+    } finally {
+      this.searchBusy = false;
+      this.renderInternet();
+    }
+  }
+
+  private setSearchStatus(text: string, isError: boolean): void {
+    this.searchMsg = { text, isError };
+    this.renderSearchStatus();
+  }
+
   // ---------- Guardar ----------
 
   private async save(): Promise<void> {
@@ -589,18 +1670,18 @@ export class SettingsPanel {
     const hotkey = this.hotkeyInput.value.trim();
     const stopHotkey = this.stopHotkeyInput.value.trim();
     if (!hotkey || !stopHotkey) {
-      this.setStatus("Los atajos no pueden estar vacíos.", true);
+      this.failSave("Los atajos no pueden estar vacíos.", "general", hotkey ? this.stopHotkeyInput : this.hotkeyInput);
       return;
     }
     this.captureCurrent();
     const info = getProvider(this.selected);
     const cfg = this.drafts[this.selected];
     if (!cfg.model) {
-      this.setStatus("Elige o escribe un modelo.", true);
+      this.failSave("Elige o escribe un modelo.", "ia", this.modelInput);
       return;
     }
     if (hasBaseUrlField(info.id) && !/^https?:\/\//i.test(cfg.baseUrl)) {
-      this.setStatus("La URL de la API debe empezar por http:// o https://", true);
+      this.failSave("La URL de la API debe empezar por http:// o https://", "ia", this.baseUrlInput);
       return;
     }
 
@@ -621,9 +1702,24 @@ export class SettingsPanel {
       stopHotkey,
       idleMinutes: Math.max(0, Math.round(Number(this.idleInput.value) || 0)),
       voice: this.voiceInput.checked,
+      voiceName: this.voiceNameSelect.value,
+      voiceRate: roundTenth(parseFloat(this.voiceRateInput.value)),
+      voicePitch: roundTenth(parseFloat(this.voicePitchInput.value)),
       requireApproval: this.approvalInput.checked,
+      memory: this.memoryInput.checked,
+      saveHistory: this.historyInput.checked,
+      webSearch: this.webSearchInput.checked,
+      sttEngine: this.sttEngine(),
+      whisperModel: this.stt.whisperModel.value as WhisperModel,
     };
     await this.persist(patch, "Guardado ✓");
+  }
+
+  /** Error de validación: lleva a la pestaña del control afectado y lo enfoca. */
+  private failSave(text: string, tab: SettingsTab, control: HTMLElement): void {
+    this.selectTab(tab, false);
+    this.setStatus(text, true);
+    control.focus();
   }
 
   private async persist(patch: SettingsPatch, okMessage: string): Promise<void> {
@@ -655,5 +1751,10 @@ export class SettingsPanel {
   private setModelStatus(text: string, isError: boolean): void {
     this.modelStatusEl.textContent = text;
     this.modelStatusEl.classList.toggle("error", isError);
+  }
+
+  private setMemoryStatus(text: string, isError: boolean): void {
+    this.memoryStatusEl.textContent = text;
+    this.memoryStatusEl.classList.toggle("error", isError);
   }
 }

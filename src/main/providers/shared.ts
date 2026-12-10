@@ -4,6 +4,8 @@ import type { Effort, EffortStyle, ProviderId, Settings } from "../../shared/typ
 import { getProvider } from "../../shared/types";
 import type { ToolOutput } from "../computer/types";
 import { READ_ONLY_ACTIONS } from "../computer/types";
+import { MEMORY_TOOL_NAME, parseMemoryArgs, runMemoryCall } from "../memory/tool";
+import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
 import type { EngineDeps } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -365,6 +367,25 @@ export async function runComputerCalls(
   for (const call of calls) {
     if (signal.aborted) {
       results.push({ id: call.id, text: STOPPED_BY_USER, isError: true });
+      continue;
+    }
+    // Búsqueda web (Tavily): no es una acción de pantalla. Sin permiso, sin "trabajando" y sin captura.
+    if (call.name === WEB_SEARCH_TOOL_NAME) {
+      const searchResult = await runWebSearchCall(deps.getSearchKey(), call.argumentsJson, signal);
+      deps.emit({ type: "action", label: searchResult.label });
+      results.push({ id: call.id, text: searchResult.text, isError: searchResult.isError });
+      continue;
+    }
+    // Memoria: no es una acción de pantalla. No pide permiso, no marca "trabajando" y no cuenta como fallo.
+    if (call.name === MEMORY_TOOL_NAME) {
+      const input = parseMemoryArgs(call.argumentsJson);
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      const memoryResult = await runMemoryCall(deps.memory, input, deps.getSettings().memory);
+      deps.emit({ type: "action", label: memoryResult.label });
+      results.push({ id: call.id, text: memoryResult.text, isError: memoryResult.isError });
       continue;
     }
     if (call.name !== "computer") {

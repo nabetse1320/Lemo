@@ -1,12 +1,24 @@
 import Anthropic from "@anthropic-ai/sdk";
-import type { AssistantEvent, CharacterState, Settings } from "../../shared/types";
+import type { AssistantEvent, CharacterState, SessionTurn, Settings } from "../../shared/types";
+import { webSearchMode } from "../../shared/types";
 import type { IComputer, ToolOutput } from "../computer/types";
 import { READ_ONLY_ACTIONS } from "../computer/types";
 import type { Credentials, EngineDeps, IAssistant } from "../providers/types";
+import {
+  MEMORY_TOOL_DESCRIPTION,
+  MEMORY_TOOL_NAME,
+  MEMORY_TOOL_PARAMETERS,
+  memoryPromptSection,
+  runMemoryCall,
+} from "../memory/tool";
+import { WEB_SEARCH_PROMPT, searchLabel } from "../search/tavily";
+import { normalizeTurns } from "../sessions/turns";
 import { SYSTEM_PROMPT } from "./prompt";
 
 type BetaMessageParam = Anthropic.Beta.BetaMessageParam;
 type BetaMessage = Anthropic.Beta.BetaMessage;
+type BetaTool = Anthropic.Beta.BetaTool;
+type BetaToolUnion = Anthropic.Beta.BetaToolUnion;
 type BetaToolUseBlock = Anthropic.Beta.BetaToolUseBlock;
 type BetaToolUseBlockParam = Anthropic.Beta.BetaToolUseBlockParam;
 type BetaToolResultBlockParam = Anthropic.Beta.BetaToolResultBlockParam;
@@ -29,6 +41,15 @@ const NO_CREDENTIALS =
 
 export class Assistant implements IAssistant {
   private messages: BetaMessageParam[] = [];
+  /** Memoria de la conversación (vacía si estaba desactivada al empezarla); no se recalcula por petición. */
+  private memorySection = "";
+  /** Búsqueda web de la conversación (fijada al empezar, como la memoria). */
+  private webSearchActive = false;
+  /**
+   * Contenedor del entorno de ejecución que Anthropic crea para las herramientas de servidor
+   * (búsqueda/lectura web). Se reenvía en las peticiones siguientes de la misma conversación.
+   */
+  private containerId: string | undefined = undefined;
   private client: Anthropic | null = null;
   private clientKey: string | undefined = undefined;
   private abort: AbortController | null = null;
@@ -83,6 +104,11 @@ export class Assistant implements IAssistant {
       // Se captura la referencia: si reset() se llama durante la petición,
       // esta lista queda desconectada y no contamina la nueva conversación.
       history = this.messages;
+      // Al empezar la conversación se fija la memoria; durante toda ella se usa esa misma copia.
+      if (history.length === 0) {
+        this.memorySection = settings.memory ? memoryPromptSection(this.deps.memory.list()) : "";
+        this.webSearchActive = this.webSearchFor(settings);
+      }
       history.push({ role: "user", content: text });
       this.setState("thinking");
 
@@ -126,10 +152,30 @@ export class Assistant implements IAssistant {
     this.stop();
     // Se reemplaza el array (no se vacía) para que una petición en curso no escriba en la nueva conversación.
     this.messages = [];
+    this.memorySection = "";
+    this.webSearchActive = false;
+    this.containerId = undefined;
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
+  /** Igual que reset(), pero en silencio y rellenando el historial con la conversación guardada. */
+  loadHistory(turns: readonly SessionTurn[]): void {
+    this.stop();
+    // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
+    this.messages = normalizeTurns(turns).map(
+      (t): BetaMessageParam => ({ role: t.role, content: t.text }),
+    );
+    this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list()) : "";
+    this.webSearchActive = this.webSearchFor(this.deps.getSettings());
+    this.containerId = undefined;
+  }
+
   // ---------------------------------------------------------------------------
+
+  /** Búsqueda web activa para una conversación nueva: ajuste activo y (nativa o con clave de Tavily). */
+  private webSearchFor(settings: Settings): boolean {
+    return settings.webSearch && (webSearchMode("anthropic") === "native" || Boolean(this.deps.getSearchKey()));
+  }
 
   private async getClient(): Promise<Anthropic | null> {
     let creds: Credentials;
@@ -167,6 +213,7 @@ export class Assistant implements IAssistant {
       if (signal.aborted) return;
 
       const msg = await this.streamTurn(client, settings, model, history, signal);
+      if (msg.container?.id) this.containerId = msg.container.id;
       // Se añade tal cual llega (incluidos bloques de thinking): el historial es append-only.
       history.push({ role: "assistant", content: msg.content });
       if (signal.aborted) return;
@@ -174,6 +221,13 @@ export class Assistant implements IAssistant {
       let turnText = "";
       for (const block of msg.content) {
         if (block.type === "text") turnText += block.text;
+        // Búsqueda del servidor: ya terminada, se muestra la consulta exacta. Los resultados no se tocan.
+        if (block.type === "server_tool_use" && block.name === "web_search") {
+          const input = block.input;
+          if (isRecord(input) && typeof input.query === "string") {
+            this.deps.emit({ type: "action", label: searchLabel(input.query) });
+          }
+        }
       }
       if (turnText.trim()) this.visibleTurns.push(turnText.trim());
 
@@ -222,10 +276,36 @@ export class Assistant implements IAssistant {
   ): Promise<BetaMessage> {
     const isHaiku = model.startsWith("claude-haiku");
 
+    // El prompt de sistema y las herramientas dependen de la memoria fijada al empezar la conversación.
+    const system =
+      SYSTEM_PROMPT +
+      (this.memorySection ? `\n\n${this.memorySection}` : "") +
+      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
+    // Los tools personalizados no llevan toolset_name. cache_control va en la última herramienta.
+    const memoryTool: BetaTool = {
+      name: MEMORY_TOOL_NAME,
+      description: MEMORY_TOOL_DESCRIPTION,
+      input_schema: MEMORY_TOOL_PARAMETERS,
+    };
+    // Herramientas fijas durante toda la conversación (según lo fijado al empezarla).
+    const tools: BetaToolUnion[] = [{ type: "computer_toolset_20260801" }];
+    if (this.memorySection) tools.push(memoryTool);
+    if (this.webSearchActive) {
+      // Herramientas de servidor: Anthropic las ejecuta; sus resultados llegan como bloques en el mensaje.
+      tools.push(
+        { type: "web_search_20260318", name: "web_search", max_uses: 5 },
+        { type: "web_fetch_20260318", name: "web_fetch", max_uses: 5 },
+      );
+    }
+    // cache_control va en la última herramienta (la caché cubre todo el bloque de herramientas).
+    const lastTool = tools.length - 1;
+    tools[lastTool] = { ...tools[lastTool], cache_control: { type: "ephemeral" } };
+
     const stream = client.beta.messages.stream(
       {
         model,
         max_tokens: 32000,
+        ...(this.containerId ? { container: this.containerId } : {}),
         ...(isHaiku
           ? {}
           : {
@@ -236,8 +316,8 @@ export class Assistant implements IAssistant {
           ? { type: "adaptive" as const }
           : { type: "adaptive" as const, display: "updates" as const },
         output_config: { effort: settings.effort },
-        system: SYSTEM_PROMPT,
-        tools: [{ type: "computer_toolset_20260801", cache_control: { type: "ephemeral" } }],
+        system,
+        tools,
         messages: history,
         cache_control: { type: "ephemeral" },
       },
@@ -250,6 +330,14 @@ export class Assistant implements IAssistant {
         this.setState("talking");
       }
       this.deps.emit({ type: "text_delta", text: delta });
+    });
+
+    // Al empezar una herramienta de servidor (búsqueda o lectura web) se avisa en la línea de estado.
+    stream.on("streamEvent", (event) => {
+      if (event.type !== "content_block_start" || event.content_block.type !== "server_tool_use") return;
+      const name = event.content_block.name;
+      if (name === "web_search") this.deps.emit({ type: "action", label: searchLabel(undefined) });
+      else if (name === "web_fetch") this.deps.emit({ type: "action", label: "Leyendo una página web" });
     });
 
     stream.on("contentBlock", (block) => {
@@ -277,15 +365,25 @@ export class Assistant implements IAssistant {
     let failed = false;
     let ranAction = false;
     let lastExecuted: string | null = null;
+    // Último resultado de computer use: ahí se adjunta la captura (la memoria no es de pantalla).
+    let lastComputerResult: BetaToolResultBlockParam | null = null;
 
     for (const block of toolUses) {
       const input: Record<string, unknown> = isRecord(block.input) ? block.input : {};
+      // Herramienta personalizada (memoria): no es una acción de computer use.
+      const custom = block.name === MEMORY_TOOL_NAME && !block.toolset_name;
       let content: ToolOutput;
       let isError = false;
 
       if (signal.aborted) {
         content = STOPPED_BY_USER;
         isError = true;
+      } else if (custom) {
+        // Sin aprobación, sin estado "trabajando" y sin bloquear por fallos de acciones previas.
+        const result = await runMemoryCall(this.deps.memory, input, this.deps.getSettings().memory);
+        this.deps.emit({ type: "action", label: result.label });
+        content = result.text;
+        isError = result.isError;
       } else if (block.toolset_name !== "computer") {
         content = UNKNOWN_TOOL;
         isError = true;
@@ -327,13 +425,17 @@ export class Assistant implements IAssistant {
         }
       }
 
-      results.push({
+      const result: BetaToolResultBlockParam = {
         type: "tool_result",
         tool_use_id: block.id,
-        toolset_name: "computer",
         content,
         is_error: isError,
-      });
+      };
+      if (!custom) {
+        result.toolset_name = "computer";
+        lastComputerResult = result;
+      }
+      results.push(result);
     }
 
     // Tras acciones que cambian la pantalla, se adjunta una captura al último resultado.
@@ -341,7 +443,7 @@ export class Assistant implements IAssistant {
       await new Promise<void>((resolve) => setTimeout(resolve, SCREENSHOT_DELAY_MS));
       try {
         const shot = await computer.screenshot();
-        const last = results[results.length - 1];
+        const last = lastComputerResult ?? results[results.length - 1];
         const prev = last.content;
         const before: Array<{ type: "text"; text: string }> =
           typeof prev === "string" ? (prev ? [{ type: "text", text: prev }] : []) : [];
@@ -399,10 +501,11 @@ export class Assistant implements IAssistant {
 
     history.push({
       role: "user",
-      content: uses.map((use) => ({
-        type: "tool_result" as const,
+      content: uses.map((use): BetaToolResultBlockParam => ({
+        type: "tool_result",
         tool_use_id: use.id,
-        toolset_name: "computer",
+        // Solo las herramientas del toolset llevan toolset_name en su resultado.
+        ...(use.toolset_name ? { toolset_name: use.toolset_name } : {}),
         content: reason,
         is_error: true,
       })),

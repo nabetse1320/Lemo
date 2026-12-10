@@ -1,11 +1,14 @@
 import { renderMarkdown } from "./markdown";
 import { SettingsPanel } from "./settings";
+import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
-import type { PublicSettings } from "../shared/types";
+import type { PublicSettings, Session } from "../shared/types";
 import { computePanelPlacement, getLayout } from "./layout";
+import type { NoticeAction, VoiceUi } from "./dictation";
+import type { CallUi } from "./call";
 
-/** Panel de chat de Lemo: mensajes, entrada, estado, aprobaciones y ajustes. */
+/** Panel de chat de Lemo: mensajes, entrada, estado, aprobaciones, voz (dictado y llamada) y ajustes. */
 
 export interface ChatHooks {
   /** El campo de texto gana (true) o pierde (false) el foco. */
@@ -16,14 +19,35 @@ export interface ChatHooks {
   onStop(): void;
   /** Se guardaron ajustes desde el panel. */
   onSettingsSaved(settings: PublicSettings): void;
+  /** El usuario pulsó el micrófono: empieza o termina el dictado. */
+  onDictateToggle(): void;
+  /** El usuario pulsó el teléfono: llama a Lemo o cuelga. */
+  onCallToggle(): void;
+  onCallInterrupt(): void;
+  onCallHangUp(): void;
+  /** Escape con el dictado o la llamada activos. */
+  onVoiceCancel(): void;
+  /** La ventana de chat se cierra o se esconde. */
+  onClosed(): void;
+  /** Se abren ajustes o conversaciones guardadas: el dictado y la llamada se detienen. */
+  onOverlayOpen(): void;
+  /** El usuario pulsó "Nueva conversación". */
+  onNewConversation(): void;
+  /** El usuario respondió a una aprobación de control del equipo. */
+  onApprovalAnswered(): void;
 }
 
 const MAX_MESSAGES = 60;
+const DEFAULT_PLACEHOLDER = "Pídele algo a Lemo…";
 
 const SEND_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11.6 20.2 4 15 20.5l-3.6-6.7z" fill="currentColor"/></svg>';
 const STOP_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="currentColor"/></svg>';
+const MIC_ICON =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+const PHONE_ICON =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 3.5 9.3 3l1.6 4.2-2 1.6a11 11 0 0 0 5.3 5.3l1.6-2 4.2 1.6-.5 2.7c-.2 1-1 1.7-2 1.7A15.5 15.5 0 0 1 4.9 5.5c0-1 .7-1.8 1.7-2z" fill="currentColor"/></svg>';
 
 const KEY_LABELS: Record<string, string> = {
   CommandOrControl: "Ctrl",
@@ -71,7 +95,7 @@ function iconButton(symbol: string, label: string): HTMLButtonElement {
   return btn;
 }
 
-export class ChatPanel {
+export class ChatPanel implements VoiceUi, CallUi {
   readonly el: HTMLElement;
   private readonly hooks: ChatHooks;
   private readonly mainView: HTMLElement;
@@ -84,10 +108,22 @@ export class ChatPanel {
   private readonly input: HTMLTextAreaElement;
   private readonly sendBtn: HTMLButtonElement;
   private readonly stopBtn: HTMLButtonElement;
+  private readonly micBtn: HTMLButtonElement;
+  private readonly callBtn: HTMLButtonElement;
+  private readonly callBar: HTMLElement;
+  private readonly callStatusEl: HTMLElement;
+  private readonly callMeterFill: HTMLElement;
+  private readonly callInterruptBtn: HTMLButtonElement;
   private readonly subtitle: HTMLElement;
   private readonly settings: SettingsPanel;
+  private readonly sessions: SessionsPanel;
   private busy = false;
+  private dictating = false;
+  private callActive = false;
+  /** Se está cerrando el chat (los avisos no deben reabrirlo). */
+  private closing = false;
   private settingsVisible = false;
+  private sessionsVisible = false;
   private statusMessage = "";
   private approvalId: string | null = null;
   /** Burbuja de Lemo que se está escribiendo en streaming. */
@@ -95,6 +131,8 @@ export class ChatPanel {
   private streamText = "";
   /** Último valor de colocación aplicado, para no tocar el estilo sin cambios. */
   private lastPlacement = "";
+  /** La conversación sigue al último mensaje mientras el usuario no suba a leer mensajes anteriores. */
+  private stickToBottom = true;
   private frame = 0;
 
   constructor(parent: HTMLElement, hooks: ChatHooks) {
@@ -110,10 +148,13 @@ export class ChatPanel {
     heading.append(make("span", "chat-name", "Lemo"), this.subtitle);
     title.append(make("span", "status-dot"), heading);
     const actions = make("div", "chat-actions");
+    const sessionsBtn = iconButton("☰", "Conversaciones");
     const resetBtn = iconButton("⟲", "Nueva conversación");
+    this.callBtn = iconButton("", "Llamar a Lemo");
+    this.callBtn.innerHTML = PHONE_ICON;
     const settingsBtn = iconButton("⚙", "Ajustes");
     const hideBtn = iconButton("⌄", "Esconder a Lemo");
-    actions.append(resetBtn, settingsBtn, hideBtn);
+    actions.append(sessionsBtn, resetBtn, this.callBtn, settingsBtn, hideBtn);
     header.append(title, actions);
 
     // Vista principal de chat
@@ -121,6 +162,27 @@ export class ChatPanel {
     this.list = make("div", "messages");
     this.list.setAttribute("role", "log");
     this.list.setAttribute("aria-live", "polite");
+
+    // Barra de la llamada: estado, nivel del micrófono, Interrumpir (solo mientras habla) y Colgar.
+    this.callBar = make("div", "call-bar interactive");
+    this.callBar.setAttribute("role", "status");
+    this.callBar.hidden = true;
+    const callDot = make("span", "call-dot");
+    callDot.setAttribute("aria-hidden", "true");
+    this.callStatusEl = make("span", "call-status", "Te escucho…");
+    const meter = make("span", "level-meter");
+    meter.setAttribute("aria-hidden", "true");
+    this.callMeterFill = make("span", "level-fill");
+    meter.append(this.callMeterFill);
+    this.callInterruptBtn = make("button", "btn interactive call-interrupt", "Interrumpir");
+    this.callInterruptBtn.type = "button";
+    this.callInterruptBtn.hidden = true;
+    const callHangBtn = make("button", "btn interactive call-hangup", "Colgar");
+    callHangBtn.type = "button";
+    this.callBar.append(callDot, this.callStatusEl, meter, this.callInterruptBtn, callHangBtn);
+    callHangBtn.addEventListener("click", () => this.hooks.onCallHangUp());
+    this.callInterruptBtn.addEventListener("click", () => this.hooks.onCallInterrupt());
+    this.callBtn.addEventListener("click", () => this.hooks.onCallToggle());
 
     this.statusEl = make("div", "status-line");
     this.spinner = make("span", "spinner");
@@ -145,8 +207,15 @@ export class ChatPanel {
     const row = make("div", "input-row");
     this.input = make("textarea", "input interactive");
     this.input.rows = 1;
-    this.input.placeholder = "Pídele algo a Lemo…";
+    this.input.placeholder = DEFAULT_PLACEHOLDER;
     this.input.setAttribute("aria-label", "Mensaje para Lemo");
+    this.micBtn = make("button", "mic-btn interactive");
+    this.micBtn.type = "button";
+    this.micBtn.title = "Dictar";
+    this.micBtn.setAttribute("aria-label", "Dictar");
+    this.micBtn.setAttribute("aria-pressed", "false");
+    this.micBtn.innerHTML = MIC_ICON;
+    this.micBtn.addEventListener("click", () => this.hooks.onDictateToggle());
     this.sendBtn = make("button", "send-btn interactive");
     this.sendBtn.type = "button";
     this.sendBtn.title = "Enviar";
@@ -158,9 +227,9 @@ export class ChatPanel {
     this.stopBtn.setAttribute("aria-label", "Detener");
     this.stopBtn.innerHTML = STOP_ICON;
     this.stopBtn.hidden = true;
-    row.append(this.input, this.sendBtn, this.stopBtn);
+    row.append(this.input, this.micBtn, this.sendBtn, this.stopBtn);
 
-    this.mainView.append(this.list, this.statusEl, this.approvalEl, row);
+    this.mainView.append(this.callBar, this.list, this.statusEl, this.approvalEl, row);
 
     this.settings = new SettingsPanel({
       onClose: () => this.hideSettings(),
@@ -170,14 +239,44 @@ export class ChatPanel {
       },
     });
 
-    this.el.append(header, this.mainView, this.settings.el);
+    this.sessions = new SessionsPanel({
+      onClose: () => this.hideSessions(),
+      onOpen: (s) => this.loadSession(s),
+      onNew: () => {
+        this.hideSessions();
+        window.lemo.newConversation();
+      },
+    });
+
+    this.el.append(header, this.mainView, this.settings.el, this.sessions.el);
     parent.appendChild(this.el);
 
     // Si el contenido cambia de tamaño (mensajes nuevos, ajustes), recoloca el panel.
     new ResizeObserver(() => this.scheduleUpdate()).observe(this.el);
 
+    // Pegado al final: tras cualquier cambio de tamaño de la lista (panel recolocado, línea de
+    // estado, entrada que crece) o de su contenido (texto en streaming), vuelve al último mensaje.
+    this.list.addEventListener(
+      "scroll",
+      () => {
+        const gap = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight;
+        this.stickToBottom = gap < 32;
+      },
+      { passive: true },
+    );
+    new ResizeObserver(() => this.keepAtEnd()).observe(this.list);
+    new MutationObserver(() => this.keepAtEnd()).observe(this.list, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+
     // Eventos
-    resetBtn.addEventListener("click", () => window.lemo.newConversation());
+    sessionsBtn.addEventListener("click", () => this.toggleSessions());
+    resetBtn.addEventListener("click", () => {
+      this.hooks.onNewConversation();
+      window.lemo.newConversation();
+    });
     settingsBtn.addEventListener("click", () => this.showSettings());
     hideBtn.addEventListener("click", () => window.lemo.requestHide());
     this.sendBtn.addEventListener("click", () => this.send());
@@ -205,6 +304,9 @@ export class ChatPanel {
   open(focus = true): void {
     this.el.classList.add("open");
     this.updatePlacement();
+    // Al desplegar el chat se muestra siempre el último mensaje.
+    this.scrollToEnd();
+    requestAnimationFrame(() => this.keepAtEnd());
     if (focus) this.focusInput();
   }
 
@@ -250,6 +352,13 @@ export class ChatPanel {
     this.el.classList.remove("open");
     const active = document.activeElement;
     if (active instanceof HTMLElement && this.el.contains(active)) active.blur();
+    // Al cerrar se cuelga la llamada y se avisa en la conversación: esa nota no debe reabrir el chat.
+    this.closing = true;
+    try {
+      this.hooks.onClosed();
+    } finally {
+      this.closing = false;
+    }
   }
 
   toggle(): void {
@@ -258,7 +367,7 @@ export class ChatPanel {
   }
 
   focusInput(): void {
-    if (!this.settingsVisible) this.input.focus({ preventScroll: true });
+    if (!this.settingsVisible && !this.sessionsVisible) this.input.focus({ preventScroll: true });
   }
 
   private ensureOpen(focus: boolean): void {
@@ -299,7 +408,7 @@ export class ChatPanel {
     }
     this.streamText += text;
     this.streamBody.textContent = this.streamText;
-    this.scrollToEnd();
+    this.keepAtEnd();
   }
 
   /** Cierra la respuesta: muestra el texto final con formato. */
@@ -312,7 +421,7 @@ export class ChatPanel {
     }
     this.streamBody = null;
     this.streamText = "";
-    this.scrollToEnd();
+    this.keepAtEnd();
   }
 
   showError(message: string): void {
@@ -347,7 +456,7 @@ export class ChatPanel {
   showWelcome(s: PublicSettings): void {
     const info = getProvider(s.provider);
     const cfg = s.providers[s.provider];
-    let text = `¡Hola! Soy Lemo 🍋 Pídeme lo que necesites: puedo ver tu pantalla y ayudarte a hacer cosas en el computador. Escóndeme o llámame con ${formatAccelerator(s.hotkey)}.`;
+    let text = `¡Hola! Soy Lemo 🤖 Pídeme lo que necesites: puedo ver tu pantalla y ayudarte a hacer cosas en el computador. Escóndeme o llámame con ${formatAccelerator(s.hotkey)}.`;
     if (!isProviderReady(info, s.auth[s.provider], cfg)) {
       text +=
         info.id === "anthropic"
@@ -364,7 +473,7 @@ export class ChatPanel {
 
   /** Muestra la tarjeta de aprobación para controlar mouse y teclado. */
   showApproval(id: string, summary: string): void {
-    this.hideSettings();
+    this.closeOverlays();
     this.approvalId = id;
     this.approvalText.textContent = summary;
     this.approvalEl.hidden = false;
@@ -381,14 +490,18 @@ export class ChatPanel {
     if (this.approvalId === null) return;
     window.lemo.respondApproval(this.approvalId, approved);
     this.hideApproval();
+    this.hooks.onApprovalAnswered();
   }
 
   // ---------- Ajustes ----------
 
   showSettings(): void {
     this.ensureOpen(false);
+    this.closeOverlays();
+    this.hooks.onOverlayOpen();
     this.settingsVisible = true;
     this.mainView.hidden = true;
+    this.el.classList.add("expanded");
     void this.settings.show();
   }
 
@@ -397,7 +510,158 @@ export class ChatPanel {
     this.settingsVisible = false;
     this.settings.hide();
     this.mainView.hidden = false;
+    this.el.classList.remove("expanded");
     this.scrollToEnd();
+  }
+
+  // ---------- Conversaciones guardadas ----------
+
+  showSessions(): void {
+    this.ensureOpen(false);
+    this.closeOverlays();
+    this.hooks.onOverlayOpen();
+    this.sessionsVisible = true;
+    this.mainView.hidden = true;
+    this.el.classList.add("expanded");
+    void this.sessions.show();
+  }
+
+  hideSessions(): void {
+    if (!this.sessionsVisible) return;
+    this.sessionsVisible = false;
+    this.sessions.hide();
+    this.mainView.hidden = false;
+    this.el.classList.remove("expanded");
+    this.scrollToEnd();
+  }
+
+  toggleSessions(): void {
+    if (this.sessionsVisible) this.hideSessions();
+    else this.showSessions();
+  }
+
+  /** Cierra la vista de ajustes o la de conversaciones; solo una vista visible a la vez. */
+  private closeOverlays(): void {
+    if (this.settingsVisible) this.hideSettings();
+    if (this.sessionsVisible) this.hideSessions();
+  }
+
+  /** Pinta una conversación guardada (ya abierta en main) como la conversación en curso. */
+  loadSession(session: Session): void {
+    this.hideSessions();
+    // Detiene la lectura en voz alta y deja a Lemo en reposo mientras se carga la conversación.
+    this.hooks.onStop();
+    this.streamBody = null;
+    this.streamText = "";
+    this.hideApproval();
+    const when = new Intl.DateTimeFormat("es", {
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(session.createdAt);
+    this.list.replaceChildren(make("div", "msg-note", `Conversación del ${when}`));
+    for (const turn of session.messages) {
+      if (turn.role === "user") {
+        this.appendMessage("user").textContent = turn.text;
+      } else {
+        this.appendMessage("lemo").replaceChildren(renderMarkdown(turn.text));
+      }
+    }
+    this.setBusy(false);
+    this.setStatus(null);
+    this.ensureOpen(false);
+    this.scrollToEnd();
+    this.focusInput();
+  }
+
+  /** Añade una nota informativa al final de la conversación, sin borrarla. */
+  showNotice(text: string): void {
+    this.notice(text);
+  }
+
+  /** Nota informativa; con `action`, incluye un botón (p. ej. "Abrir Ajustes"). */
+  notice(text: string, action?: NoticeAction): void {
+    if (!this.closing) this.ensureOpen(false);
+    const note = make("div", action ? "msg-note msg-note-action" : "msg-note", text);
+    if (action) {
+      const btn = make("button", "btn interactive notice-btn", action.label);
+      btn.type = "button";
+      btn.addEventListener("click", () => action.run());
+      note.append(btn);
+    }
+    this.list.appendChild(note);
+    this.trimMessages();
+    this.scrollToEnd();
+  }
+
+  openSettings(tab: "ia"): void {
+    this.showSettings();
+    this.settings.openTab(tab);
+  }
+
+  // ---------- Dictado ----------
+
+  getInputText(): string {
+    return this.input.value;
+  }
+
+  setInputText(text: string): void {
+    this.input.value = text;
+    this.autoGrow();
+    this.input.focus({ preventScroll: true });
+    this.input.setSelectionRange(text.length, text.length);
+  }
+
+  setPlaceholder(text: string | null): void {
+    this.input.placeholder = text ?? DEFAULT_PLACEHOLDER;
+  }
+
+  setDictating(on: boolean): void {
+    this.dictating = on;
+    this.micBtn.classList.toggle("is-recording", on);
+    this.micBtn.setAttribute("aria-pressed", String(on));
+    // El dictado y la llamada no se usan a la vez.
+    this.callBtn.disabled = on;
+  }
+
+  setLevel(level: number): void {
+    this.micBtn.style.setProperty("--level", String(Math.min(1, Math.max(0, level)).toFixed(3)));
+  }
+
+  // ---------- Llamada ----------
+
+  setCallActive(on: boolean): void {
+    this.callActive = on;
+    this.callBar.hidden = !on;
+    this.callBtn.classList.toggle("is-on", on);
+    this.callBtn.title = on ? "Colgar" : "Llamar a Lemo";
+    this.micBtn.disabled = on;
+    if (on) this.callStatusEl.textContent = "Preparando…";
+    else this.setCallLevel(0);
+  }
+
+  setCallStatus(text: string): void {
+    this.callStatusEl.textContent = text;
+  }
+
+  setCallLevel(level: number): void {
+    const value = Math.min(1, Math.max(0, level));
+    this.callMeterFill.style.transform = `scaleX(${value.toFixed(3)})`;
+  }
+
+  setCallInterruptVisible(on: boolean): void {
+    this.callInterruptBtn.hidden = !on;
+  }
+
+  sendVoiceMessage(text: string): void {
+    this.appendMessage("user").textContent = text;
+    this.setBusy(true);
+    this.setStatus(null);
+    window.lemo.sendMessage(text, { voiceCall: true });
+    this.hooks.onSend();
   }
 
   // ---------- Internos ----------
@@ -425,7 +689,12 @@ export class ChatPanel {
 
   private onEscape(e: KeyboardEvent): void {
     if (e.key !== "Escape" || !this.isOpen()) return;
+    if (this.dictating || this.callActive) {
+      this.hooks.onVoiceCancel();
+      return;
+    }
     if (this.settingsVisible) this.hideSettings();
+    else if (this.sessionsVisible) this.hideSessions();
     else if (this.busy) this.stop();
     else this.close();
   }
@@ -436,7 +705,10 @@ export class ChatPanel {
     msg.appendChild(body);
     this.list.appendChild(msg);
     this.trimMessages();
-    this.scrollToEnd();
+    // Tus mensajes y los errores siempre se muestran; las respuestas de Lemo no te mueven si
+    // subiste a leer mensajes anteriores.
+    if (kind === "lemo") this.keepAtEnd();
+    else this.scrollToEnd();
     return body;
   }
 
@@ -450,8 +722,15 @@ export class ChatPanel {
     }
   }
 
+  /** Lleva la conversación al último mensaje y la deja pegada al final. */
   private scrollToEnd(): void {
+    this.stickToBottom = true;
     this.list.scrollTop = this.list.scrollHeight;
+  }
+
+  /** Vuelve al último mensaje si la conversación estaba pegada al final. */
+  private keepAtEnd(): void {
+    if (this.stickToBottom) this.list.scrollTop = this.list.scrollHeight;
   }
 
   private autoGrow(): void {

@@ -5,6 +5,11 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_SETTINGS,
+  VOICE_LIMITS,
+  STT_ENGINES,
+  WHISPER_MODELS,
+  type SttEngine,
+  type WhisperModel,
   PROVIDERS,
   defaultProviderConfigs,
   type Effort,
@@ -48,6 +53,12 @@ function parseEffort(value: unknown): Effort {
 function parseIdle(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) throw new Error("Ajuste no válido: idleMinutes");
   return Math.min(MAX_IDLE_MINUTES, Math.max(0, value));
+}
+
+/** Número dentro de [min, max] (se ajusta al límite más cercano), redondeado a una décima. */
+function parseRange(key: string, value: unknown, limits: { min: number; max: number }): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`Ajuste no válido: ${key}`);
+  return Math.round(Math.min(limits.max, Math.max(limits.min, value)) * 10) / 10;
 }
 
 function parseBool(key: string, value: unknown): boolean {
@@ -147,8 +158,39 @@ function applyKey(s: Settings, key: string, value: unknown, strict: boolean): vo
     case "voice":
       s.voice = parseBool(key, value);
       break;
+    case "voiceName":
+      if (typeof value !== "string" || value.length > 200) throw new Error("Ajuste no válido: voiceName");
+      s.voiceName = value.trim();
+      break;
+    case "voiceRate":
+      s.voiceRate = parseRange(key, value, VOICE_LIMITS.rate);
+      break;
+    case "voicePitch":
+      s.voicePitch = parseRange(key, value, VOICE_LIMITS.pitch);
+      break;
+    case "sttEngine":
+      if (typeof value !== "string" || !(STT_ENGINES as readonly string[]).includes(value)) {
+        throw new Error("Ajuste no válido: sttEngine");
+      }
+      s.sttEngine = value as SttEngine;
+      break;
+    case "whisperModel":
+      if (typeof value !== "string" || !Object.hasOwn(WHISPER_MODELS, value)) {
+        throw new Error("Ajuste no válido: whisperModel");
+      }
+      s.whisperModel = value as WhisperModel;
+      break;
     case "requireApproval":
       s.requireApproval = parseBool(key, value);
+      break;
+    case "memory":
+      s.memory = parseBool(key, value);
+      break;
+    case "saveHistory":
+      s.saveHistory = parseBool(key, value);
+      break;
+    case "webSearch":
+      s.webSearch = parseBool(key, value);
       break;
     default:
       // Claves desconocidas (p. ej. `auth` que devuelve la UI) se ignoran.
@@ -275,7 +317,15 @@ export class SettingsStore {
       stopHotkey: s.stopHotkey,
       idleMinutes: s.idleMinutes,
       voice: s.voice,
+      voiceName: s.voiceName,
+      voiceRate: s.voiceRate,
+      voicePitch: s.voicePitch,
+      sttEngine: s.sttEngine,
+      whisperModel: s.whisperModel,
       requireApproval: s.requireApproval,
+      memory: s.memory,
+      saveHistory: s.saveHistory,
+      webSearch: s.webSearch,
     };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;

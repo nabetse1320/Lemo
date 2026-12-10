@@ -1,5 +1,6 @@
-# Genera resources\icon.png (64x64) para la bandeja de Lemo: círculo verde lima con contorno,
-# hoja verde oscuro arriba y dos ojos blancos con pupilas. Fondo transparente.
+# Genera resources\icon.png (64x64) para la bandeja de Lemo: el robotito dentro de un monitor
+# (carcasa gris clara, pantalla oscura con ojos y sonrisa azules, antena y pie). Fondo transparente.
+# Las formas son simples y con contorno marcado para que se distinga a 16 px.
 
 Add-Type -AssemblyName System.Drawing
 
@@ -19,43 +20,62 @@ function Get-Color([string]$hex) {
   return [System.Drawing.ColorTranslator]::FromHtml($hex)
 }
 
-$lime = Get-Color "#9BD43A"
-$limeDark = Get-Color "#6FA82A"
-$leaf = Get-Color "#2E6B1F"
-$white = [System.Drawing.Color]::White
-$pupil = Get-Color "#1E1E1E"
+# Rectángulo redondeado como GraphicsPath.
+function New-RoundRect([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
+  $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+  $d = 2 * $r
+  $p.AddArc($x, $y, $d, $d, 180, 90)
+  $p.AddArc($x + $w - $d, $y, $d, $d, 270, 90)
+  $p.AddArc($x + $w - $d, $y + $h - $d, $d, $d, 0, 90)
+  $p.AddArc($x, $y + $h - $d, $d, $d, 90, 90)
+  $p.CloseFigure()
+  return $p
+}
 
-# Leaf (arriba, detrás del cuerpo): elipse rotada.
-$leafState = $g.Save()
-$g.TranslateTransform(35.0, 9.0)
-$g.RotateTransform(-35.0)
-$leafBrush = New-Object System.Drawing.SolidBrush $leaf
-$g.FillEllipse($leafBrush, -8.0, -4.5, 16.0, 9.0)
-$leafPen = New-Object System.Drawing.Pen $leaf, 1.0
-$g.DrawLine($leafPen, -6.0, 0.0, 5.0, 0.0)
-$g.Restore($leafState)
+$casing = Get-Color "#E9EEF4"
+$outline = Get-Color "#7C889B"
+$screenColor = Get-Color "#101A2E"
+$blue = Get-Color "#46C2FF"
+$blueLight = Get-Color "#9BE0FF"
 
-# Cuerpo: círculo centrado con contorno.
-$bodyRect = New-Object System.Drawing.RectangleF 6.0, 14.0, 52.0, 52.0
-$bodyBrush = New-Object System.Drawing.SolidBrush $lime
-$g.FillEllipse($bodyBrush, $bodyRect)
-$outlinePen = New-Object System.Drawing.Pen $limeDark, 3.0
-$g.DrawEllipse($outlinePen, 7.5, 15.5, 49.0, 49.0)
+$outlinePen = New-Object System.Drawing.Pen $outline, 2.5
+$casingBrush = New-Object System.Drawing.SolidBrush $casing
+$screenBrush = New-Object System.Drawing.SolidBrush $screenColor
+$blueBrush = New-Object System.Drawing.SolidBrush $blue
+$blueLightBrush = New-Object System.Drawing.SolidBrush $blueLight
 
-# Ojos blancos.
-$eyeBrush = New-Object System.Drawing.SolidBrush $white
-$g.FillEllipse($eyeBrush, 17.0, 27.0, 11.0, 13.0)
-$g.FillEllipse($eyeBrush, 36.0, 27.0, 11.0, 13.0)
+# Antena: palito y bombilla azul.
+$antennaPen = New-Object System.Drawing.Pen $outline, 3.0
+$g.DrawLine($antennaPen, 32.0, 14.0, 32.0, 6.0)
+$g.FillEllipse($blueBrush, 27.5, 1.5, 9.0, 9.0)
+$g.FillEllipse($blueLightBrush, 29.5, 3.0, 3.5, 3.5)
 
-# Pupilas oscuras (ligeramente hacia la derecha/abajo).
-$pupilBrush = New-Object System.Drawing.SolidBrush $pupil
-$g.FillEllipse($pupilBrush, 21.0, 32.0, 5.5, 6.5)
-$g.FillEllipse($pupilBrush, 40.0, 32.0, 5.5, 6.5)
+# Pie: cuello y base.
+$neck = New-RoundRect 27.0 49.0 10.0 8.0 1.5
+$g.FillPath($casingBrush, $neck); $g.DrawPath($outlinePen, $neck)
+$base = New-RoundRect 18.0 56.0 28.0 6.0 3.0
+$g.FillPath($casingBrush, $base); $g.DrawPath($outlinePen, $base)
+
+# Carcasa del monitor.
+$body = New-RoundRect 4.0 13.0 56.0 38.0 9.0
+$g.FillPath($casingBrush, $body); $g.DrawPath($outlinePen, $body)
+
+# Pantalla oscura.
+$screenPath = New-RoundRect 9.5 18.0 45.0 28.0 5.0
+$g.FillPath($screenBrush, $screenPath)
+
+# Ojos (rectángulos redondeados azules) y sonrisa.
+$eyeL = New-RoundRect 18.0 23.5 7.0 10.0 3.5
+$eyeR = New-RoundRect 39.0 23.5 7.0 10.0 3.5
+$g.FillPath($blueBrush, $eyeL); $g.FillPath($blueBrush, $eyeR)
+$smilePen = New-Object System.Drawing.Pen $blue, 2.6
+$smilePen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+$smilePen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+$g.DrawArc($smilePen, 26.0, 32.0, 12.0, 7.0, 20, 140)
 
 $bmp.Save($outFile, [System.Drawing.Imaging.ImageFormat]::Png)
 
-$leafBrush.Dispose(); $leafPen.Dispose(); $bodyBrush.Dispose(); $outlinePen.Dispose()
-$eyeBrush.Dispose(); $pupilBrush.Dispose()
+foreach ($o in @($outlinePen, $casingBrush, $screenBrush, $blueBrush, $blueLightBrush, $antennaPen, $neck, $base, $body, $screenPath, $eyeL, $eyeR, $smilePen)) { $o.Dispose() }
 $g.Dispose()
 $bmp.Dispose()
 

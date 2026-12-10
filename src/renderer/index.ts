@@ -1,78 +1,106 @@
 import type { AssistantEvent, CharacterState, PublicSettings, WindowEvent } from "../shared/types";
+import { CallController } from "./call";
 import { Character } from "./character";
 import { ChatPanel } from "./chat";
-import { stripMarkdown } from "./markdown";
+import { Dictation, SttHolder } from "./dictation";
 import { setLayout } from "./layout";
+import { cancelSpeech, setSpeechListener, speak } from "./voice";
 
-/** Entrada del renderer: conecta el personaje, el chat, la voz y los eventos de main. */
+/** Entrada del renderer: conecta el personaje, el chat, la voz (lectura, dictado y llamadas) y los eventos de main. */
 
 const stage = document.getElementById("stage");
 if (!stage) throw new Error("Falta #stage en index.html");
 
 let charState: CharacterState = "idle";
 let settings: PublicSettings | null = null;
-let utterance: SpeechSynthesisUtterance | null = null;
 
 function setCharState(next: CharacterState): void {
   charState = next;
   character.setState(next);
 }
 
-// ---------- Voz (speechSynthesis) ----------
+// ---------- Voz ----------
 
-function cancelSpeech(): void {
-  if (!utterance) return;
-  utterance = null;
-  speechSynthesis.cancel();
-  if (charState === "talking") setCharState("idle");
+/** Lee una respuesta con la voz y velocidad de los ajustes; el personaje habla mientras suena. */
+function speakReply(text: string, s: PublicSettings): void {
+  speak(
+    text,
+    { voiceName: s.voiceName, rate: s.voiceRate, pitch: s.voicePitch },
+  );
 }
 
-function speak(text: string): void {
-  if (!("speechSynthesis" in window)) return;
-  cancelSpeech();
-  const clean = stripMarkdown(text);
-  if (!clean) return;
-
-  const u = new SpeechSynthesisUtterance(clean);
-  const voice = speechSynthesis.getVoices().find((v) => v.lang.toLowerCase().startsWith("es"));
-  if (voice) {
-    u.voice = voice;
-    u.lang = voice.lang;
-  } else {
-    u.lang = "es-ES";
-  }
-  const finish = (): void => {
-    if (utterance !== u) return;
-    utterance = null;
+// Toda lectura (respuestas y pruebas de voz en Ajustes) hace hablar al personaje, palabra a palabra.
+setSpeechListener({
+  onStart: () => setCharState("talking"),
+  onWord: (word, rate) => character.sayWord(word, rate),
+  onEnd: () => {
     if (charState === "talking") setCharState("idle");
-  };
-  u.onend = finish;
-  u.onerror = finish;
-
-  utterance = u;
-  setCharState("talking");
-  speechSynthesis.speak(u);
-}
+  },
+});
 
 // ---------- Componentes ----------
 
+// Dictado y llamada: comparten un único reconocedor (SttHolder). Se referencian desde los hooks del
+// chat; se crean justo después (los hooks solo se ejecutan con la interfaz ya montada).
 const chat = new ChatPanel(stage, {
   onInputFocusChange: (focused) => {
+    // Mientras se dicta o se llama, el personaje escucha por su cuenta (no por el foco del campo).
+    if (dictation.isActive() || call.isActive()) return;
     if (focused && charState === "idle") setCharState("listening");
     else if (!focused && charState === "listening") setCharState("idle");
   },
   onSend: () => {
     cancelSpeech();
+    // Al enviar, lo dictado hasta ahora ya está en el mensaje: se corta lo que se estaba diciendo.
+    dictation.abort();
     setCharState("thinking");
   },
   onStop: () => {
     cancelSpeech();
+    call.hangUp();
+    dictation.abort();
     setCharState("idle");
   },
   onSettingsSaved: (s) => {
     settings = s;
+    stt.sync(s);
     if (!s.voice) cancelSpeech();
   },
+  onDictateToggle: () => dictation.toggle(),
+  onCallToggle: () => {
+    if (call.isActive()) call.hangUp();
+    else void call.start();
+  },
+  onCallInterrupt: () => call.interrupt(),
+  onCallHangUp: () => call.hangUp(),
+  onVoiceCancel: () => {
+    dictation.abort();
+    call.hangUp();
+  },
+  onClosed: () => {
+    dictation.abort();
+    call.hangUp();
+  },
+  onOverlayOpen: () => {
+    dictation.abort();
+    call.hangUp();
+  },
+  onNewConversation: () => call.onUserNewConversation(),
+  onApprovalAnswered: () => call.onApprovalAnswered(),
+});
+
+const stt = new SttHolder();
+const dictation = new Dictation({
+  ui: chat,
+  holder: stt,
+  settings: () => settings,
+  setCharacter: (state) => setCharState(state),
+});
+const call = new CallController({
+  ui: chat,
+  holder: stt,
+  settings: () => settings,
+  setCharacter: (state) => setCharState(state),
 });
 
 const character = new Character(stage, {
@@ -119,7 +147,8 @@ document.documentElement.addEventListener("mouseleave", () => {
 window.lemo.onAssistantEvent((e: AssistantEvent) => {
   switch (e.type) {
     case "state":
-      setCharState(e.state);
+      // En una llamada, al terminar el turno el personaje sigue el estado de la llamada (hablar, escuchar).
+      setCharState(e.state === "idle" && call.isActive() ? call.characterState() : e.state);
       chat.setBusy(e.state === "thinking" || e.state === "talking" || e.state === "working");
       break;
     case "text_delta":
@@ -135,18 +164,26 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       chat.finishMessage(e.text);
       chat.setStatus(null);
       chat.setBusy(false);
-      if (settings?.voice) speak(e.text);
+      // En una llamada la respuesta se lee siempre (aunque la lectura esté desactivada) y no dos veces.
+      if (call.isActive()) call.onMessageDone(e.text);
+      else if (settings?.voice) speakReply(e.text, settings);
       break;
     case "approval_request":
       chat.showApproval(e.id, e.summary);
+      call.onApprovalRequested();
       break;
     case "conversation_reset":
       cancelSpeech();
       chat.reset(e.reason);
+      call.onConversationReset();
+      break;
+    case "notice":
+      chat.showNotice(e.text);
       break;
     case "error":
       chat.showError(e.message);
       setCharState("error");
+      call.onAssistantError();
       break;
     default:
       break;
@@ -177,6 +214,13 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
       break;
     case "open_settings":
       chat.showSettings();
+      break;
+    case "stop":
+      // Atajo global de detener: también calla a Lemo, cuelga la llamada y corta el dictado.
+      cancelSpeech();
+      call.hangUp();
+      dictation.abort();
+      if (charState === "talking" || charState === "listening") setCharState("idle");
       break;
     case "layout":
       // main ha movido la ventana o al personaje: se coloca el personaje y el panel de chat.

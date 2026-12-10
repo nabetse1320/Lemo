@@ -1,8 +1,16 @@
 // Motor de la OpenAI Responses API (clave de OpenAI o plan de ChatGPT, que solo admite POST /v1/responses).
 import OpenAI from "openai";
-import type { CharacterState, Settings } from "../../shared/types";
-import { getProvider } from "../../shared/types";
+import type { CharacterState, SessionTurn, Settings } from "../../shared/types";
+import { getProvider, webSearchMode } from "../../shared/types";
+import { normalizeTurns } from "../sessions/turns";
 import type { EngineDeps, IAssistant } from "./types";
+import {
+  MEMORY_TOOL_DESCRIPTION,
+  MEMORY_TOOL_NAME,
+  MEMORY_TOOL_PARAMETERS,
+  memoryPromptSection,
+} from "../memory/tool";
+import { WEB_SEARCH_PROMPT, searchLabel } from "../search/tavily";
 import {
   COMPUTER_TOOL_DESCRIPTION,
   COMPUTER_TOOL_PARAMETERS,
@@ -41,6 +49,10 @@ interface StreamedTurn {
 export class ResponsesAssistant implements IAssistant {
   /** Historial stateless (store: false): se reconstruye sin ids del servidor ni elementos de razonamiento. */
   private items: InputItem[] = [];
+  /** Memoria de la conversación (vacía si estaba desactivada al empezarla); no se recalcula por petición. */
+  private memorySection = "";
+  /** Búsqueda web de la conversación (fijada al empezar, como la memoria). */
+  private webSearchActive = false;
   private client: OpenAI | null = null;
   private clientKey = "";
   private abort: AbortController | null = null;
@@ -97,6 +109,11 @@ export class ResponsesAssistant implements IAssistant {
       // Se captura la referencia: si reset() se llama durante la petición,
       // esta lista queda desconectada y no contamina la nueva conversación.
       history = this.items;
+      // Al empezar la conversación se fija la memoria; durante toda ella se usa esa misma copia.
+      if (history.length === 0) {
+        this.memorySection = settings.memory ? memoryPromptSection(this.deps.memory.list()) : "";
+        this.webSearchActive = this.webSearchFor(settings);
+      }
       history.push({ role: "user", content: [{ type: "input_text", text }] });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
       this.setState("thinking");
@@ -138,10 +155,34 @@ export class ResponsesAssistant implements IAssistant {
     this.stop();
     // Se reemplaza el array (no se vacía) para que una petición en curso no escriba en la nueva conversación.
     this.items = [];
+    this.memorySection = "";
+    this.webSearchActive = false;
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
+  /**
+   * Igual que reset(), pero en silencio y rellenando el historial con la conversación guardada.
+   * No hay estado en el servidor que limpiar: el motor trabaja con store: false y sin previous_response_id.
+   */
+  loadHistory(turns: readonly SessionTurn[]): void {
+    this.stop();
+    // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
+    this.items = normalizeTurns(turns).map(
+      (t): InputItem =>
+        t.role === "user"
+          ? { role: "user", content: [{ type: "input_text", text: t.text }] }
+          : { role: "assistant", content: t.text },
+    );
+    this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list()) : "";
+    this.webSearchActive = this.webSearchFor(this.deps.getSettings());
+  }
+
   // ---------------------------------------------------------------------------
+
+  /** Búsqueda web activa para una conversación nueva: ajuste activo y (nativa o con clave de Tavily). */
+  private webSearchFor(settings: Settings): boolean {
+    return settings.webSearch && (webSearchMode(this.provider) === "native" || Boolean(this.deps.getSearchKey()));
+  }
 
   /** Pide credenciales antes de cada petición: el token de ChatGPT puede haberse refrescado. */
   private async clientFor(label: string): Promise<OpenAI> {
@@ -239,21 +280,42 @@ export class ResponsesAssistant implements IAssistant {
   ): Promise<StreamedTurn> {
     const cfg = settings.providers[this.provider];
     const vision = cfg.vision;
-    const tool: OpenAI.Responses.FunctionTool = {
-      type: "function",
-      name: "computer",
-      description: COMPUTER_TOOL_DESCRIPTION,
-      parameters: COMPUTER_TOOL_PARAMETERS,
-      strict: false,
-    };
+    const tools: OpenAI.Responses.Tool[] = [];
+    if (vision) {
+      tools.push({
+        type: "function",
+        name: "computer",
+        description: COMPUTER_TOOL_DESCRIPTION,
+        parameters: COMPUTER_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    // La memoria se ofrece con o sin visión, según la fijada al empezar la conversación.
+    if (this.memorySection) {
+      tools.push({
+        type: "function",
+        name: MEMORY_TOOL_NAME,
+        description: MEMORY_TOOL_DESCRIPTION,
+        parameters: MEMORY_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    // Búsqueda web nativa de OpenAI: herramienta "web_search" del propio proveedor.
+    if (this.webSearchActive) {
+      tools.push({ type: "web_search" });
+    }
+    const instructions =
+      genericSystemPrompt(vision) +
+      (this.memorySection ? `\n\n${this.memorySection}` : "") +
+      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
 
     // No se envían max_output_tokens, temperature, top_p, truncation, metadata, user ni previous_response_id
     // (el plan de ChatGPT los rechaza). effortParams solo produce el campo de razonamiento.
     const body: ResponsesCreateParams = {
       model: cfg.model.trim(),
-      instructions: genericSystemPrompt(vision),
+      instructions,
       input: history,
-      tools: vision ? [tool] : [],
+      tools,
       stream: true,
       store: false,
       ...(extra as Partial<ResponsesCreateParams>),
@@ -266,6 +328,8 @@ export class ResponsesAssistant implements IAssistant {
     const calls: PendingCall[] = [];
     let completed = false;
     let incomplete = false;
+    // Búsquedas ya anunciadas (una sola línea de estado por llamada).
+    const searchesNoted = new Set<string>();
 
     for await (const event of stream) {
       switch (event.type) {
@@ -276,6 +340,14 @@ export class ResponsesAssistant implements IAssistant {
             this.setState("talking");
           }
           this.deps.emit({ type: "text_delta", text: event.delta });
+          break;
+        case "response.web_search_call.in_progress":
+        case "response.web_search_call.searching":
+          // Solo informativo: la búsqueda la ejecuta OpenAI. Sin consulta visible en el evento.
+          if (!searchesNoted.has(event.item_id)) {
+            searchesNoted.add(event.item_id);
+            this.deps.emit({ type: "action", label: searchLabel(undefined) });
+          }
           break;
         case "response.output_item.done":
           if (event.item.type === "function_call") {

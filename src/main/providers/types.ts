@@ -1,6 +1,7 @@
 // Contrato de los motores de conversación. Todos exponen la misma interfaz a main.
-import type { AssistantEvent, ProviderId, Settings } from "../../shared/types";
+import type { AssistantEvent, ProviderId, SessionTurn, Settings } from "../../shared/types";
 import type { IComputer } from "../computer/types";
+import type { IMemory } from "../memory/types";
 
 /** Credenciales resueltas para una petición. */
 export interface Credentials {
@@ -23,6 +24,22 @@ export interface EngineDeps {
    * Lanza Error (mensaje en español) si no hay forma de autenticarse.
    */
   getCredentials: (provider: ProviderId) => Promise<Credentials>;
+  /**
+   * Memoria a largo plazo. Los motores, al empezar cada conversación (historial vacío), toman
+   * memoryPromptSection(memory.list()) si settings.memory está activo y lo añaden al prompt de
+   * sistema durante toda la conversación (no se recalcula en cada petición, para no invalidar la
+   * caché). Con la memoria activa ofrecen la herramienta "memory" (ver memory/tool.ts) aunque el
+   * modelo no tenga visión, y ejecutan sus llamadas con runMemoryCall.
+   */
+  memory: IMemory;
+  /**
+   * Clave de Tavily guardada, o undefined. Búsqueda web: los motores fijan al empezar cada
+   * conversación (y en loadHistory) si está activa, con settings.webSearch, y no la cambian hasta
+   * reset(). Con webSearchMode(provider) === "native" usan la herramienta del proveedor; con
+   * "tavily" ofrecen la herramienta propia de search/tavily.ts solo si hay clave. Añaden
+   * WEB_SEARCH_PROMPT al prompt de sistema cuando la búsqueda queda activa.
+   */
+  getSearchKey: () => string | undefined;
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */
@@ -33,4 +50,11 @@ export interface IAssistant {
   stop(): void;
   /** Limpia el historial (detiene antes si está ocupado) y emite conversation_reset. */
   reset(reason?: string): void;
+  /**
+   * Sustituye la conversación por una guardada, en silencio (sin emitir conversation_reset):
+   * detiene lo que esté en curso, limpia el historial y lo rellena con normalizeTurns(turns) como
+   * mensajes de texto (usuario/asistente). Si la memoria está activa, fija la sección de memoria
+   * de esta conversación igual que al empezar una nueva, porque el historial ya no estará vacío.
+   */
+  loadHistory(turns: readonly SessionTurn[]): void;
 }
