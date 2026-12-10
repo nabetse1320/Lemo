@@ -23,6 +23,7 @@ import {
   WEB_SEARCH_TOOL_NAME,
   WEB_SEARCH_TOOL_PARAMETERS,
 } from "../search/tavily";
+import { SCREEN_TOOL_DESCRIPTION, SCREEN_TOOL_NAME, SCREEN_TOOL_PARAMETERS } from "../screen";
 import {
   COMPUTER_TOOL_DESCRIPTION,
   COMPUTER_TOOL_PARAMETERS,
@@ -83,6 +84,10 @@ export class ChatAssistant implements IAssistant {
   private handsSection = "";
   /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
   private handsPending = false;
+  /** Sección "## Pantalla" del prompt, fijada al empezar la conversación (ver IScreenRouter.promptSection). */
+  private screenSection = "";
+  /** true cuando la pantalla de la conversación aún hay que elegir (reset) en la siguiente petición. */
+  private screenPending = false;
   private client: OpenAI | null = null;
   private clientSig = "";
   private abort: AbortController | null = null;
@@ -149,10 +154,18 @@ export class ChatAssistant implements IAssistant {
         this.handsActive = this.deps.hands.isEnabled();
         this.handsSection = "";
         this.handsPending = this.handsActive;
+        this.screenSection = "";
+        this.screenPending = true;
       }
       if (this.handsPending) {
         this.handsSection = await this.deps.hands.promptSection();
         this.handsPending = false;
+      }
+      if (this.screenPending) {
+        // Elige la pantalla de la conversación (nunca lanza) y fija su sección del prompt.
+        await this.deps.computer.reset();
+        this.screenSection = this.deps.computer.promptSection();
+        this.screenPending = false;
       }
       history.push({ role: "user", content: text });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
@@ -200,6 +213,8 @@ export class ChatAssistant implements IAssistant {
     this.handsActive = false;
     this.handsSection = "";
     this.handsPending = false;
+    this.screenSection = "";
+    this.screenPending = false;
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
@@ -216,6 +231,9 @@ export class ChatAssistant implements IAssistant {
     this.handsActive = this.deps.hands.isEnabled();
     this.handsSection = "";
     this.handsPending = this.handsActive;
+    // La pantalla se elige en la siguiente petición (reset es asíncrono).
+    this.screenSection = "";
+    this.screenPending = true;
   }
 
   // ---------------------------------------------------------------------------
@@ -329,6 +347,7 @@ export class ChatAssistant implements IAssistant {
     const system =
       genericSystemPrompt(vision) +
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
+      (vision && this.screenSection ? `\n\n${this.screenSection}` : "") +
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
@@ -340,6 +359,15 @@ export class ChatAssistant implements IAssistant {
           name: "computer",
           description: COMPUTER_TOOL_DESCRIPTION,
           parameters: COMPUTER_TOOL_PARAMETERS,
+        },
+      });
+      // Cambio de pantalla (PC o host): solo con computer use, que es lo único que ofrece la visión.
+      chatTools.push({
+        type: "function",
+        function: {
+          name: SCREEN_TOOL_NAME,
+          description: SCREEN_TOOL_DESCRIPTION,
+          parameters: SCREEN_TOOL_PARAMETERS,
         },
       });
     }

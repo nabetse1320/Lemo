@@ -246,3 +246,51 @@ export interface ExecResponse {
 //       Escribe en un temporal junto al destino y lo renombra al terminar; si la conexión se corta, borra el temporal.
 // Mismas reglas de rutas, auth y «tools on» que /v1/tools/fs. Errores como ErrorResponse.
 export const TRANSFER_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+
+// ======================================================================================
+// Fase 3: pantalla del host (computer use remoto en X11).
+//
+//   GET  /v1/screen/info    → ScreenInfo (funciona aunque esté desactivada: enabled false)
+//   POST /v1/screen/action  ScreenActionRequest → ScreenActionResponse
+// 403 { error: "screen_disabled" } si no se activó con «lemo-host screen on»;
+// 409 { error: "screen_unavailable" } si no hay sesión gráfica (DISPLAY) accesible;
+// 400 { error: "bad_request" } para acciones o argumentos no válidos.
+//
+// Las acciones y sus argumentos son los del toolset de computer use (ver COMPUTER_ACTIONS en
+// src/main/providers/shared.ts): screenshot, zoom, left_click, right_click, middle_click,
+// double_click, triple_click, left_click_drag, mouse_move, left_mouse_down, left_mouse_up,
+// cursor_position, scroll, type, key, hold_key, wait. Las coordenadas vienen en píxeles de la
+// ÚLTIMA captura que devolvió el host (el host guarda esa geometría y escala a píxeles reales).
+// Los nombres de teclas son los de xdotool.
+// ======================================================================================
+
+/** Lado largo máximo de las capturas (igual que en el PC). */
+export const SCREEN_MAX_SHOT_SIDE = 1366;
+
+export type ScreenErrorCode = "screen_disabled" | "screen_unavailable" | "bad_request";
+
+export interface ScreenInfo {
+  enabled: boolean;
+  /** true si hay una sesión gráfica accesible (DISPLAY y XAUTHORITY válidos). */
+  available: boolean;
+  /** Motivo en español cuando no está disponible. */
+  reason?: string;
+  /** Tamaño real de la pantalla y de las capturas que devuelve. */
+  width: number;
+  height: number;
+  shotWidth: number;
+  shotHeight: number;
+  display: string; // ":0"
+}
+
+export interface ScreenActionRequest {
+  name: string;
+  input: Record<string, unknown>;
+}
+
+export interface ScreenActionResponse {
+  /** Texto de resultado ("OK", "X=10, Y=20"). */
+  text?: string;
+  /** Captura (screenshot) o recorte ampliado (zoom), JPEG en base64. */
+  image?: { data: string; mediaType: "image/jpeg"; width: number; height: number };
+}

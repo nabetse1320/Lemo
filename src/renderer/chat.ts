@@ -3,7 +3,7 @@ import { SettingsPanel } from "./settings";
 import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
-import type { PublicSettings, Session, SharedFile } from "../shared/types";
+import type { PublicSettings, ScreenTarget, Session, SharedFile } from "../shared/types";
 import { computePanelPlacement, getLayout } from "./layout";
 import type { NoticeAction, VoiceUi } from "./dictation";
 import type { CallUi } from "./call";
@@ -153,6 +153,15 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly callMeterFill: HTMLElement;
   private readonly callInterruptBtn: HTMLButtonElement;
   private readonly subtitle: HTMLElement;
+  /** Vista previa fijada encima de la conversación (fuera del historial). */
+  private readonly screenPreview: HTMLElement;
+  private readonly screenCaption: HTMLElement;
+  private readonly screenThumb: HTMLButtonElement;
+  private readonly screenImg: HTMLImageElement;
+  /** El usuario la cerró: no vuelve a aparecer hasta la próxima conversación. */
+  private screenDismissed = false;
+  /** Pantalla de la conversación en curso (null hasta el primer aviso). */
+  private screenTarget: ScreenTarget | null = null;
   private readonly settings: SettingsPanel;
   private readonly sessions: SessionsPanel;
   private busy = false;
@@ -273,7 +282,28 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.stopBtn.hidden = true;
     row.append(this.input, this.micBtn, this.sendBtn, this.stopBtn);
 
-    this.mainView.append(this.callBar, this.list, this.statusEl, this.approvalEl, row);
+    // Vista previa de la pantalla que controla Lemo: fijada arriba, sin desplazarse con la conversación.
+    this.screenPreview = make("div", "screen-preview interactive");
+    this.screenPreview.hidden = true;
+    const screenHead = make("div", "screen-preview-head");
+    const screenDot = make("span", "screen-preview-dot");
+    screenDot.setAttribute("aria-hidden", "true");
+    this.screenCaption = make("span", "screen-preview-caption", "Pantalla");
+    const screenClose = iconButton("×", "Ocultar la vista previa de la pantalla");
+    screenClose.classList.add("screen-preview-close");
+    screenHead.append(screenDot, this.screenCaption, screenClose);
+    this.screenThumb = make("button", "screen-preview-thumb interactive");
+    this.screenThumb.type = "button";
+    this.screenThumb.title = "Ampliar";
+    this.screenThumb.setAttribute("aria-expanded", "false");
+    this.screenImg = make("img", "screen-preview-img");
+    this.screenImg.alt = "";
+    this.screenThumb.append(this.screenImg);
+    this.screenPreview.append(screenHead, this.screenThumb);
+    screenClose.addEventListener("click", () => this.hideScreenPreview());
+    this.screenThumb.addEventListener("click", () => this.toggleScreenZoom());
+
+    this.mainView.append(this.callBar, this.screenPreview, this.list, this.statusEl, this.approvalEl, row);
 
     this.settings = new SettingsPanel({
       onClose: () => this.hideSettings(),
@@ -587,6 +617,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.streamBody = null;
     this.streamText = "";
     this.hideApproval();
+    this.clearScreenPreview();
     this.list.replaceChildren(make("div", "msg-note", reason));
     this.setBusy(false);
     this.setStatus(null);
@@ -710,6 +741,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.streamBody = null;
     this.streamText = "";
     this.hideApproval();
+    this.clearScreenPreview();
     const when = new Intl.DateTimeFormat("es", {
       day: "numeric",
       month: "long",
@@ -751,6 +783,52 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.list.appendChild(note);
     this.trimMessages();
     this.scrollToEnd();
+  }
+
+  /**
+   * Aviso de cambio de pantalla dentro de la conversación. El primer aviso de cada conversación
+   * solo fija la pantalla de partida: no se anuncia.
+   */
+  showScreenTarget(target: ScreenTarget, label: string): void {
+    const changed = this.screenTarget !== null && this.screenTarget !== target;
+    this.screenTarget = target;
+    if (changed) this.showNotice(`Ahora uso la pantalla de ${label}`);
+  }
+
+  /** Muestra o actualiza la vista previa de la captura remota (no abre el chat si está cerrado). */
+  showRemoteScreen(dataUrl: string, hostName: string, width: number, height: number): void {
+    if (this.screenDismissed) return;
+    const name = hostName || "tu host";
+    this.screenCaption.textContent = `Pantalla de ${name}`;
+    this.screenImg.alt = `Lo que ve Lemo en la pantalla de ${name}`;
+    this.screenImg.style.aspectRatio = width > 0 && height > 0 ? `${width} / ${height}` : "";
+    this.screenImg.src = dataUrl;
+    this.screenPreview.hidden = false;
+  }
+
+  /** La × oculta la vista previa hasta la próxima conversación. */
+  private hideScreenPreview(): void {
+    this.screenDismissed = true;
+    this.clearScreenPreview();
+  }
+
+  /** Quita la vista previa y olvida la pantalla de la conversación anterior. */
+  private clearScreenPreview(): void {
+    this.screenDismissed = false;
+    this.screenTarget = null;
+    this.screenPreview.hidden = true;
+    this.screenPreview.classList.remove("is-expanded");
+    this.screenThumb.setAttribute("aria-expanded", "false");
+    this.screenThumb.title = "Ampliar";
+    this.screenImg.removeAttribute("src");
+  }
+
+  /** Clic en la miniatura: alterna entre tamaño de vista previa y ampliado (ancho del panel). */
+  private toggleScreenZoom(): void {
+    const on = !this.screenPreview.classList.contains("is-expanded");
+    this.screenPreview.classList.toggle("is-expanded", on);
+    this.screenThumb.setAttribute("aria-expanded", String(on));
+    this.screenThumb.title = on ? "Reducir" : "Ampliar";
   }
 
   openSettings(tab: "ia"): void {

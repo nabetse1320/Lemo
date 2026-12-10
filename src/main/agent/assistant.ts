@@ -19,6 +19,7 @@ import {
   FILES_TOOL_DESCRIPTION,
   FILES_TOOL_PARAMETERS,
 } from "../hands/tool";
+import { SCREEN_TOOL_DESCRIPTION, SCREEN_TOOL_NAME, SCREEN_TOOL_PARAMETERS } from "../screen";
 import { normalizeTurns } from "../sessions/turns";
 import { SYSTEM_PROMPT } from "./prompt";
 
@@ -58,6 +59,10 @@ export class Assistant implements IAssistant {
   private handsSection = "";
   /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
   private handsPending = false;
+  /** Sección "## Pantalla" del prompt, fijada al empezar la conversación (ver IScreenRouter.promptSection). */
+  private screenSection = "";
+  /** true cuando la pantalla de la conversación aún hay que elegir (reset) en la siguiente petición. */
+  private screenPending = false;
   /**
    * Contenedor del entorno de ejecución que Anthropic crea para las herramientas de servidor
    * (búsqueda/lectura web). Se reenvía en las peticiones siguientes de la misma conversación.
@@ -124,10 +129,18 @@ export class Assistant implements IAssistant {
         this.handsActive = this.deps.hands.isEnabled();
         this.handsSection = "";
         this.handsPending = this.handsActive;
+        this.screenSection = "";
+        this.screenPending = true;
       }
       if (this.handsPending) {
         this.handsSection = await this.deps.hands.promptSection();
         this.handsPending = false;
+      }
+      if (this.screenPending) {
+        // Elige la pantalla de la conversación (nunca lanza) y fija su sección del prompt.
+        await this.deps.computer.reset();
+        this.screenSection = this.deps.computer.promptSection();
+        this.screenPending = false;
       }
       history.push({ role: "user", content: text });
       this.setState("thinking");
@@ -177,6 +190,8 @@ export class Assistant implements IAssistant {
     this.handsActive = false;
     this.handsSection = "";
     this.handsPending = false;
+    this.screenSection = "";
+    this.screenPending = false;
     this.containerId = undefined;
     this.deps.emit({ type: "conversation_reset", reason });
   }
@@ -194,6 +209,9 @@ export class Assistant implements IAssistant {
     this.handsActive = this.deps.hands.isEnabled();
     this.handsSection = "";
     this.handsPending = this.handsActive;
+    // La pantalla se elige en la siguiente petición (reset es asíncrono).
+    this.screenSection = "";
+    this.screenPending = true;
     this.containerId = undefined;
   }
 
@@ -307,6 +325,7 @@ export class Assistant implements IAssistant {
     const system =
       SYSTEM_PROMPT +
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
+      (this.screenSection ? `\n\n${this.screenSection}` : "") +
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     // Los tools personalizados no llevan toolset_name. cache_control va en la última herramienta.
@@ -317,6 +336,12 @@ export class Assistant implements IAssistant {
     };
     // Herramientas fijas durante toda la conversación (según lo fijado al empezarla).
     const tools: BetaToolUnion[] = [{ type: "computer_toolset_20260801" }];
+    // Cambio de pantalla (PC o host): va con computer use, que Anthropic siempre ofrece.
+    tools.push({
+      name: SCREEN_TOOL_NAME,
+      description: SCREEN_TOOL_DESCRIPTION,
+      input_schema: SCREEN_TOOL_PARAMETERS,
+    });
     if (this.memorySection) tools.push(memoryTool);
     // Manos: files y run_command, con o sin visión (el modelo sin visión también las usa).
     if (this.handsActive) {
@@ -407,13 +432,20 @@ export class Assistant implements IAssistant {
       const input: Record<string, unknown> = isRecord(block.input) ? block.input : {};
       // Herramientas personalizadas (memoria y manos): no son acciones de computer use.
       const handsCall = HANDS_TOOL_NAMES.has(block.name) && !block.toolset_name;
-      const custom = handsCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+      const screenCall = block.name === SCREEN_TOOL_NAME && !block.toolset_name;
+      const custom = handsCall || screenCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let content: ToolOutput;
       let isError = false;
 
       if (signal.aborted) {
         content = STOPPED_BY_USER;
         isError = true;
+      } else if (screenCall) {
+        // Cambio de pantalla: sin aprobación de computer use, sin "trabajando" y sin contar como fallo.
+        this.deps.emit({ type: "action", label: "Cambiando de pantalla" });
+        const result = await this.deps.computer.runSwitch(input);
+        content = result.text;
+        isError = result.isError;
       } else if (handsCall) {
         // Sin aprobación de computer use, sin captura y sin contar como fallo.
         this.deps.emit({ type: "action", label: this.deps.hands.describe(block.name, input) });
@@ -451,7 +483,8 @@ export class Assistant implements IAssistant {
           failed = true;
         } else {
           try {
-            if (!readOnly && !this.workingStarted) {
+            // Solo con la pantalla local: la ventana de Lemo se hace click-through; en el host no hace falta.
+            if (!readOnly && !this.workingStarted && computer.isLocal()) {
               this.workingStarted = true;
               this.deps.onWorkingChange?.(true);
             }
@@ -512,7 +545,7 @@ export class Assistant implements IAssistant {
     if (signal.aborted) return Promise.resolve(false);
 
     const goal = truncate(this.lastProgress || this.requestText, APPROVAL_GOAL_MAX);
-    const summary = `Quiero usar el mouse y el teclado para: ${goal}. Primera acción: ${this.deps.computer.describe(name, input)}`;
+    const summary = `Quiero usar el mouse y el teclado para: ${goal}. Primera acción: ${this.deps.computer.describe(name, input)}${this.deps.computer.isLocal() ? " (en tu PC)" : ""}`;
 
     this.setState("idle");
     return new Promise<boolean>((resolve) => {

@@ -1,7 +1,7 @@
 // Configuración, clave de cifrado y certificado TLS de Lemo Host. Todo vive en la carpeta de datos.
 import { X509Certificate, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { hostname, networkInterfaces } from "node:os";
+import { homedir, hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { generate } from "selfsigned";
 import { HOST_DEFAULT_PORT } from "../shared/host-protocol";
@@ -210,5 +210,44 @@ export async function setToolsEnabled(paths: HostPaths, enabled: boolean): Promi
   const parsed: unknown = text === undefined ? undefined : JSON.parse(text);
   if (!isRecord(parsed)) throw new Error("config.json no es válido.");
   parsed.tools = enabled;
+  await writeFileAtomic(paths.config, JSON.stringify(parsed, null, 2) + "\n");
+}
+
+/** Pantalla del host (Fase 3): ajustes que se leen en cada petición. */
+export interface ScreenSettings {
+  enabled: boolean;
+  /** Pantalla X11 (por defecto ":0"). */
+  display: string;
+  /** Archivo de autorización de X (por defecto ~/.Xauthority). */
+  xauthority: string;
+}
+
+export const DEFAULT_SCREEN_DISPLAY = ":0";
+
+/** Lee `screen`, `display` y `xauthority` de config.json en cada llamada. Sin fichero o no válido → desactivada. */
+export function readScreenSettings(paths: HostPaths): ScreenSettings {
+  let parsed: unknown;
+  try {
+    const text = readOptional(paths.config);
+    parsed = text === undefined ? undefined : JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+  const obj = isRecord(parsed) ? parsed : {};
+  const display = typeof obj.display === "string" ? obj.display.trim() : "";
+  const xauth = typeof obj.xauthority === "string" ? obj.xauthority.trim() : "";
+  return {
+    enabled: obj.screen === true,
+    display: /^[A-Za-z0-9.:_-]{1,64}$/.test(display) ? display : DEFAULT_SCREEN_DISPLAY,
+    xauthority: xauth === "" ? join(homedir(), ".Xauthority") : xauth.replace(/^~(?=\/|$)/, homedir()),
+  };
+}
+
+/** Cambia `screen` en config.json conservando el resto de campos. */
+export async function setScreenEnabled(paths: HostPaths, enabled: boolean): Promise<void> {
+  const text = readOptional(paths.config);
+  const parsed: unknown = text === undefined ? undefined : JSON.parse(text);
+  if (!isRecord(parsed)) throw new Error("config.json no es válido.");
+  parsed.screen = enabled;
   await writeFileAtomic(paths.config, JSON.stringify(parsed, null, 2) + "\n");
 }

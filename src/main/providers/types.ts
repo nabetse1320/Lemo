@@ -1,8 +1,8 @@
 // Contrato de los motores de conversación. Todos exponen la misma interfaz a main.
 import type { AssistantEvent, ProviderId, SessionTurn, Settings } from "../../shared/types";
-import type { IComputer } from "../computer/types";
 import type { IMemory } from "../memory/types";
 import type { IHands } from "../hands/types";
+import type { IScreenRouter } from "../screen/types";
 
 /** Credenciales resueltas para una petición. */
 export interface Credentials {
@@ -14,7 +14,13 @@ export interface Credentials {
 
 export interface EngineDeps {
   getSettings: () => Settings;
-  computer: IComputer;
+  /**
+   * Control de la pantalla: el router reparte entre este PC y el host emparejado (IComputer +
+   * reset/promptSection/runSwitch/targetLabel/isLocal, ver screen/types.ts). Los motores llaman a
+   * reset() al empezar cada conversación, ofrecen use_screen junto a computer y no llaman a
+   * onWorkingChange salvo que la pantalla actual sea la local.
+   */
+  computer: IScreenRouter;
   emit: (e: AssistantEvent) => void;
   /** Pide permiso al usuario para usar mouse/teclado. Resuelve true/false. */
   requestApproval: (summary: string) => Promise<boolean>;

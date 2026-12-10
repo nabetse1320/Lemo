@@ -7,6 +7,7 @@ import { READ_ONLY_ACTIONS } from "../computer/types";
 import { HANDS_TOOL_NAMES } from "../hands/types";
 import { MEMORY_TOOL_NAME, parseMemoryArgs, runMemoryCall } from "../memory/tool";
 import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
+import { SCREEN_TOOL_NAME } from "../screen";
 import type { EngineDeps } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -377,6 +378,18 @@ export async function runComputerCalls(
       results.push({ id: call.id, text: searchResult.text, isError: searchResult.isError });
       continue;
     }
+    // Cambio de pantalla (use_screen): no es una acción de computer use. Sin permiso, sin "trabajando" y sin contar como fallo.
+    if (call.name === SCREEN_TOOL_NAME) {
+      const input = parseObjectArgs(call.argumentsJson);
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: "Cambiando de pantalla" });
+      const switchResult = await deps.computer.runSwitch(input);
+      results.push({ id: call.id, text: switchResult.text, isError: switchResult.isError });
+      continue;
+    }
     // Memoria: no es una acción de pantalla. No pide permiso, no marca "trabajando" y no cuenta como fallo.
     if (call.name === MEMORY_TOOL_NAME) {
       const input = parseMemoryArgs(call.argumentsJson);
@@ -439,7 +452,8 @@ export async function runComputerCalls(
     }
 
     try {
-      if (!readOnly && !ctx.workingStarted) {
+      // Solo con la pantalla local: la ventana de Lemo se hace click-through; en el host no hace falta.
+      if (!readOnly && !ctx.workingStarted && computer.isLocal()) {
         ctx.workingStarted = true;
         deps.onWorkingChange?.(true);
       }
@@ -509,7 +523,7 @@ function askApproval(ctx: ComputerTurn, action: string, params: Record<string, u
   if (signal.aborted) return Promise.resolve(false);
 
   const goal = truncate(ctx.lastProgress || ctx.requestText, APPROVAL_GOAL_MAX);
-  const summary = `Quiero usar el mouse y el teclado para: ${goal}. Primera acción: ${deps.computer.describe(action, params)}`;
+  const summary = `Quiero usar el mouse y el teclado para: ${goal}. Primera acción: ${deps.computer.describe(action, params)}${deps.computer.isLocal() ? " (en tu PC)" : ""}`;
 
   deps.emit({ type: "state", state: "idle" });
   return new Promise<boolean>((resolve) => {

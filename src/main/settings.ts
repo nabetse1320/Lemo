@@ -197,6 +197,10 @@ function applyKey(s: Settings, key: string, value: unknown, strict: boolean): vo
       if (value !== "standard" && value !== "outside" && value !== "none") throw new Error("Ajuste no válido: handsApprovalHost");
       s.handsApprovalHost = value;
       break;
+    case "screenDefault":
+      if (value !== "host" && value !== "pc") throw new Error("Ajuste no válido: screenDefault");
+      s.screenDefault = value;
+      break;
     case "handsTools":
       s.handsTools = parseBool(key, value);
       break;
@@ -342,6 +346,7 @@ export class SettingsStore {
       saveHistory: s.saveHistory,
       storageTarget: s.storageTarget,
       handsTools: s.handsTools,
+      screenDefault: s.screenDefault,
       handsApprovalPc: s.handsApprovalPc,
       handsApprovalHost: s.handsApprovalHost,
       webSearch: s.webSearch,

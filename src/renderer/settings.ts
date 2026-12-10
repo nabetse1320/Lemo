@@ -439,6 +439,12 @@ export class SettingsPanel {
   private readonly handsHostTitle: HTMLElement;
   private readonly handsPcWarn: HTMLElement;
   private readonly handsHostWarn: HTMLElement;
+  /** Pantalla por defecto: la del host emparejado o la de este PC. */
+  private readonly screenHostInput: HTMLInputElement;
+  private readonly screenPcInput: HTMLInputElement;
+  private readonly screenHostRow: HTMLLabelElement;
+  private readonly screenHostLabel: HTMLSpanElement;
+  private readonly screenUnpairedHint: HTMLElement;
   private readonly historyInput: HTMLInputElement;
   private readonly saveBtn: HTMLButtonElement;
   private readonly statusEl: HTMLElement;
@@ -638,6 +644,33 @@ export class SettingsPanel {
     this.approvalInput = document.createElement("input");
     this.approvalInput.id = "lemo-approval";
     const approvalRow = checkbox(this.approvalInput, "Pedir permiso antes de usar mouse y teclado");
+
+    // Pantalla: la que usa Lemo al empezar cada conversación (la del host o la de este PC).
+    this.screenHostInput = document.createElement("input");
+    this.screenHostInput.type = "radio";
+    this.screenHostInput.name = "lemo-screen-default";
+    this.screenHostInput.id = "lemo-screen-host";
+    this.screenPcInput = document.createElement("input");
+    this.screenPcInput.type = "radio";
+    this.screenPcInput.name = "lemo-screen-default";
+    this.screenPcInput.id = "lemo-screen-pc";
+    this.screenHostLabel = make("span", "", "La del host");
+    this.screenHostRow = make("label", "check");
+    this.screenHostRow.append(this.screenHostInput, this.screenHostLabel);
+    const screenHostHint = make(
+      "p",
+      "hint screen-hint",
+      "Lemo usa el ratón y el teclado del portátil; en tu PC solo si se lo pides.",
+    );
+    this.screenUnpairedHint = make("p", "hint screen-hint", "Empareja un host para usar su pantalla.");
+    const screenPcRow = make("label", "check");
+    screenPcRow.append(this.screenPcInput, make("span", "", "La de este PC"));
+    const screenChoices = make("div", "hands-choices");
+    screenChoices.setAttribute("role", "radiogroup");
+    screenChoices.append(this.screenHostRow, screenHostHint, this.screenUnpairedHint, screenPcRow);
+    const screenNote = make("p", "hint", "Para activarla en el host: lemo-host screen on");
+    const screenSection = section("Pantalla", screenChoices, screenNote);
+
     this.handsInput = document.createElement("input");
     this.handsInput.id = "lemo-hands";
     const handsRow = checkbox(this.handsInput, "Archivos y comandos");
@@ -886,6 +919,7 @@ export class SettingsPanel {
       field("Atajo para detener", this.stopHotkeyInput.id, this.stopHotkeyInput),
       field("Esconderse tras (minutos, 0 = nunca)", this.idleInput.id, this.idleInput),
       approvalRow,
+      screenSection,
       handsRow,
       handsNote,
       this.handsHostEl,
@@ -1249,6 +1283,8 @@ export class SettingsPanel {
     this.webSearchInput.checked = s.webSearch;
     this.storageLocalInput.checked = s.storageTarget !== "host";
     this.storageHostInput.checked = s.storageTarget === "host";
+    this.screenHostInput.checked = s.screenDefault === "host";
+    this.screenPcInput.checked = s.screenDefault === "pc";
     this.renderHost();
     for (const [id, input] of this.stt.radios) input.checked = id === s.sttEngine;
     this.stt.whisperModel.value = s.whisperModel;
@@ -1961,6 +1997,7 @@ export class SettingsPanel {
   /** Pinta el bloque de Lemo Host: emparejar (sin host) o estado y acciones (con host). */
   private renderHost(): void {
     this.renderHandsHost();
+    this.renderScreen();
     const s = this.hostStatus;
     const unpaired = s.state === "unpaired";
     this.storageHostInput.disabled = unpaired;
@@ -1973,6 +2010,21 @@ export class SettingsPanel {
     this.hostPairBtn.textContent = this.pairBusy ? "Emparejando…" : "Emparejar";
 
     if (!unpaired) this.renderPaired(s);
+  }
+
+  /**
+   * Opción "La del host" de la sección Pantalla: nombre del host y aviso si no hay host emparejado.
+   * Sin host la opción queda deshabilitada y se muestra "La de este PC".
+   */
+  private renderScreen(): void {
+    const s = this.hostStatus;
+    const paired = s.state !== "unpaired";
+    const name = s.hostName || s.address || "tu host";
+    this.screenHostLabel.textContent = paired ? `La del host (${name})` : "La del host";
+    this.screenHostInput.disabled = !paired;
+    this.screenHostRow.classList.toggle("is-off", !paired);
+    this.screenUnpairedHint.hidden = paired;
+    if (!paired && this.screenHostInput.checked) this.screenPcInput.checked = true;
   }
 
   private renderPaired(s: HostStatus): void {
@@ -2190,6 +2242,8 @@ export class SettingsPanel {
       webSearch: this.webSearchInput.checked,
       // Sin host emparejado la radio "host" está deshabilitada: se guarda "local".
       storageTarget: this.storageHostInput.checked && !this.storageHostInput.disabled ? "host" : "local",
+      // Igual que el almacenamiento: sin host emparejado la opción "host" está deshabilitada.
+      screenDefault: this.screenHostInput.checked && !this.screenHostInput.disabled ? "host" : "pc",
       sttEngine: this.sttEngine(),
       whisperModel: this.stt.whisperModel.value as WhisperModel,
     };

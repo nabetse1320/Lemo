@@ -38,6 +38,7 @@ import {
   type WindowsSettingsPage,
 } from "../shared/types";
 import { Computer } from "./computer/computer";
+import { ScreenRouter } from "./screen";
 import { AssistantRouter } from "./providers/router";
 import { Hands } from "./hands/hands";
 import { downloadToPc } from "./hands";
@@ -96,6 +97,8 @@ let sessions: SessionStore;
 let recorder: SessionRecorder;
 let hostManager: HostManager;
 let computer: Computer;
+/** Pantalla que controla Lemo: este PC o el host emparejado (los motores la usan como IComputer). */
+let screenRouter: ScreenRouter;
 let assistant: IAssistant;
 /** Archivos compartidos en el chat durante la sesión de la app (id -> archivo). */
 const sharedFiles = new Map<string, SharedFile>();
@@ -201,9 +204,21 @@ async function start(): Promise<void> {
     },
   });
 
+  // Pantalla: este PC (computer) o el host emparejado, según settings.screenDefault y cambios con use_screen.
+  // Los getters del host son perezosos: hostManager ya existe, y el host puede emparejarse después.
+  screenRouter = new ScreenRouter({
+    getSettings: () => store.get(),
+    local: computer,
+    host: {
+      getClient: () => hostManager.getClient(),
+      hostName: () => hostManager.hostName(),
+    },
+    emit,
+  });
+
   assistant = new AssistantRouter({
     getSettings: () => store.get(),
-    computer,
+    computer: screenRouter,
     emit,
     requestApproval,
     getCredentials,
@@ -1011,7 +1026,8 @@ function quitApp(): void {
   hostManager.stop();
   globalShortcut.unregisterAll();
   assistant.stop();
-  computer.dispose();
+  // El router libera también el Computer local (computer) que le pasamos.
+  screenRouter.dispose();
   windowsSpeech.dispose();
   app.quit();
 }

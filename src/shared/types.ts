@@ -250,6 +250,12 @@ export interface Settings {
    * none = nunca. Leer y listar nunca piden permiso en el host.
    */
   handsApprovalHost: HandsApprovalHost;
+  /**
+   * Pantalla que controla Lemo al empezar cada conversación: host = la del host emparejado (si su
+   * pantalla está activada y disponible; si no, este PC); pc = este PC. El modelo puede cambiarla
+   * durante la conversación con la herramienta use_screen cuando el usuario lo pide.
+   */
+  screenDefault: ScreenTarget;
   /** Permitir que Lemo busque en internet (ver webSearchMode). Se aplica desde la próxima conversación. */
   webSearch: boolean;
 }
@@ -393,6 +399,7 @@ export const DEFAULT_SETTINGS: Settings = {
   handsTools: true,
   handsApprovalPc: "all",
   handsApprovalHost: "standard",
+  screenDefault: "host",
   webSearch: false,
 };
 
@@ -422,6 +429,7 @@ export type PublicSettings = Settings & {
 export type StorageTarget = "local" | "host";
 
 export type HandsApprovalPc = "all" | "changes" | "none";
+export type ScreenTarget = "host" | "pc";
 export type HandsApprovalHost = "standard" | "outside" | "none";
 
 /** Archivo que Lemo compartió en el chat (herramienta files, acción share). */
@@ -495,6 +503,13 @@ export type AssistantEvent =
   | { type: "message_done"; text: string }
   /** Lemo pide permiso para controlar mouse/teclado. Responder con respondApproval(id, ...). */
   | { type: "approval_request"; id: string; summary: string }
+  /**
+   * Nueva captura de la pantalla del HOST tomada por Lemo (no se emite para este PC): el chat
+   * muestra una miniatura en vivo mientras trabaja. dataUrl = "data:image/jpeg;base64,…".
+   */
+  | { type: "remote_screen"; dataUrl: string; hostName: string; width: number; height: number }
+  /** Pantalla que controla Lemo ahora (al empezar a usarla y al cambiar con use_screen). */
+  | { type: "screen_target"; target: ScreenTarget; label: string }
   /** Lemo comparte un archivo en su respuesta actual: el chat muestra una tarjeta con «Descargar». */
   | { type: "file_shared"; file: SharedFile }
   /** La conversación se reinició (botón o automáticamente). */

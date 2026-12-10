@@ -1,8 +1,18 @@
 // CLI de Lemo Host: `lemo-host [serve|pair|devices|revoke <id>|info|--help]`.
 import { userInfo } from "node:os";
+import { join } from "node:path";
 import { formatPairCode, generatePairCode, DeviceStore, savePairCode } from "./pairing";
-import { initHost, lanAddresses, readToolsEnabled, setToolsEnabled, type HostContext } from "./setup";
+import {
+  initHost,
+  lanAddresses,
+  readScreenSettings,
+  readToolsEnabled,
+  setScreenEnabled,
+  setToolsEnabled,
+  type HostContext,
+} from "./setup";
 import { startServer } from "./server";
+import { probeDisplay, ScreenController } from "./screen";
 import { countStored, HostStorage } from "./storage";
 import { requireToolsEnabled, startTrashPurge, workspaceDir } from "./tools";
 import { HOST_VERSION, log } from "./util";
@@ -20,6 +30,8 @@ Comandos:
   info             Muestra la configuración y cuántos datos hay guardados.
   tools on|off|status
                    Activa o desactiva que los equipos emparejados usen archivos y comandos.
+  screen on|off|status
+                   Activa o desactiva que los equipos emparejados vean la pantalla y usen el ratón y el teclado.
   --help           Muestra esta ayuda.
 
 Variables de entorno:
@@ -27,7 +39,7 @@ Variables de entorno:
   LEMO_HOST_PORT   Puerto de escucha (por defecto 47821).
 `;
 
-const COMMANDS = ["serve", "pair", "devices", "revoke", "info", "tools"] as const;
+const COMMANDS = ["serve", "pair", "devices", "revoke", "info", "tools", "screen"] as const;
 
 function fmtDate(ms: number): string {
   return new Date(ms).toLocaleString("es-ES", { dateStyle: "short", timeStyle: "short" });
@@ -40,12 +52,17 @@ function fmtTime(ms: number): string {
 async function cmdServe(ctx: HostContext): Promise<void> {
   const storage = await HostStorage.open(ctx.paths, ctx.key);
   const devices = new DeviceStore(ctx.paths);
-  const server = await startServer({ ctx, storage, devices });
+  const screen = new ScreenController({
+    tmpDir: join(ctx.paths.home, "tmp"),
+    readSettings: () => readScreenSettings(ctx.paths),
+  });
+  const server = await startServer({ ctx, storage, devices, screen });
   storage.startPurgeTimer();
   const stopTrashPurge = startTrashPurge(ctx.paths);
   log(`Lemo Host «${ctx.config.hostName}» escuchando en https://0.0.0.0:${ctx.port}.`);
   log(`Huella del certificado: ${ctx.fingerprint}`);
   log(readToolsEnabled(ctx.paths) ? "Herramientas de archivos y comandos: activadas." : "Herramientas de archivos y comandos: desactivadas.");
+  log(readScreenSettings(ctx.paths).enabled ? "Pantalla: activada." : "Pantalla: desactivada.");
 
   const stop = (signal: string): void => {
     log(`Señal ${signal} recibida: parando.`);
@@ -143,9 +160,44 @@ async function cmdTools(ctx: HostContext, action: string | undefined): Promise<n
   }
 }
 
+async function cmdScreen(ctx: HostContext, action: string | undefined): Promise<number> {
+  const user = userInfo().username;
+  switch (action) {
+    case "on": {
+      await setScreenEnabled(ctx.paths, true);
+      console.log(`Los equipos emparejados podrán ver esta pantalla y usar el ratón y el teclado como ${user}.`);
+      const probe = await probeDisplay(readScreenSettings(ctx.paths));
+      if (!probe.available) console.log(`Ahora mismo no se puede usar la pantalla: ${probe.reason}`);
+      return 0;
+    }
+    case "off":
+      await setScreenEnabled(ctx.paths, false);
+      console.log("Pantalla desactivada. Los equipos emparejados ya no podrán verla ni usar el ratón y el teclado.");
+      return 0;
+    case "status": {
+      const settings = readScreenSettings(ctx.paths);
+      const probe = await probeDisplay(settings);
+      console.log(
+        [
+          `Pantalla:             ${settings.enabled ? "activada" : "desactivada"}`,
+          `Pantalla X:           ${settings.display}`,
+          `Autorización X:       ${settings.xauthority}`,
+          `Disponible ahora:     ${probe.available ? `sí (${probe.width}x${probe.height})` : `no: ${probe.reason}`}`,
+        ].join("\n"),
+      );
+      return 0;
+    }
+    default:
+      console.error("Uso: lemo-host screen on|off|status");
+      return 2;
+  }
+}
+
 async function cmdInfo(ctx: HostContext): Promise<void> {
   const counts = await countStored(ctx.paths, ctx.key);
   const devices = new DeviceStore(ctx.paths).list().length;
+  const screen = readScreenSettings(ctx.paths);
+  const probe = await probeDisplay(screen);
   console.log(
     [
       `Nombre del host:      ${ctx.config.hostName}`,
@@ -159,6 +211,7 @@ async function cmdInfo(ctx: HostContext): Promise<void> {
       `Dispositivos:         ${devices}`,
       `Herramientas:         ${readToolsEnabled(ctx.paths) ? "activadas" : "desactivadas"}`,
       `Carpeta de trabajo:   ${workspaceDir()}`,
+      `Pantalla:             ${screen.enabled ? "activada" : "desactivada"} (${screen.display}, ${probe.available ? "disponible" : `no disponible: ${probe.reason}`})`,
     ].join("\n"),
   );
 }
@@ -193,6 +246,8 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     case "tools":
       return cmdTools(ctx, argv[1]);
+    case "screen":
+      return cmdScreen(ctx, argv[1]);
   }
   return 0;
 }

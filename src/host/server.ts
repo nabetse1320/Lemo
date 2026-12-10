@@ -27,6 +27,7 @@ import {
 import { checkPairCode, consumePairCode, createDevice, type DeviceRecord, DeviceStore } from "./pairing";
 import type { HostContext } from "./setup";
 import type { HostStorage, RecordCollection } from "./storage";
+import { parseActionBody, ScreenController, ScreenError, screenErrorStatus } from "./screen";
 import { execContextFor, fsContextFor, hostFlavor, requireToolsEnabled, toolsInfo } from "./tools";
 import { describeError, HOST_VERSION, HostError, isRecord, log, logError, SerialQueue } from "./util";
 
@@ -41,6 +42,7 @@ export interface ServerDeps {
   ctx: HostContext;
   storage: HostStorage;
   devices: DeviceStore;
+  screen: ScreenController;
 }
 
 /** Límite de intentos de emparejamiento por IP: 5 fallos en 10 minutos. */
@@ -84,7 +86,9 @@ type RouteName =
   | "tools_fs"
   | "tools_exec"
   | "download"
-  | "upload";
+  | "upload"
+  | "screen_info"
+  | "screen_action";
 
 interface Route {
   name: RouteName;
@@ -128,6 +132,18 @@ function resolveRoute(path: string): Route | null {
         return { name: "download", pattern: "/v1/tools/download", methods: ["GET"] };
       case "upload":
         return { name: "upload", pattern: "/v1/tools/upload", methods: ["PUT"] };
+      default:
+        return null;
+    }
+  }
+
+  if (rest[0] === "screen") {
+    if (rest.length !== 2) return null;
+    switch (rest[1]) {
+      case "info":
+        return { name: "screen_info", pattern: "/v1/screen/info", methods: ["GET"] };
+      case "action":
+        return { name: "screen_action", pattern: "/v1/screen/action", methods: ["POST"] };
       default:
         return null;
     }
@@ -324,6 +340,19 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         log(`Comando «${cmd}»: código ${out.exitCode ?? "ninguno"}, ${out.durationMs} ms.`);
         return out;
       }
+      case "screen_info":
+        authenticate(deps, req);
+        return deps.screen.info();
+      case "screen_action": {
+        authenticate(deps, req);
+        // Desactivada → 403 antes de leer el cuerpo.
+        deps.screen.assertEnabled();
+        const body = parseActionBody(parseJsonBody(await readBody(req)));
+        const out = await deps.screen.action(body.name, body.input);
+        // Solo el nombre de la acción: nunca el texto escrito ni las coordenadas.
+        log(`Pantalla: ${String(body.name).slice(0, 40)}.`);
+        return out;
+      }
     }
 
     // Rutas de colecciones.
@@ -424,6 +453,9 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       } else if (err instanceof ToolError) {
         status = toolErrorStatus(err.code);
         if (pattern === "/v1/tools/upload" && !req.complete) res.setHeader("Connection", "close");
+        sendJson(req, res, status, { error: err.code, message: err.message });
+      } else if (err instanceof ScreenError) {
+        status = screenErrorStatus(err.code);
         sendJson(req, res, status, { error: err.code, message: err.message });
       } else {
         status = 500;

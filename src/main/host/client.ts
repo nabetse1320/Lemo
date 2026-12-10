@@ -26,6 +26,9 @@ import {
   type PairResponse,
   type PingResponse,
   type PutResponse,
+  type ScreenActionRequest,
+  type ScreenActionResponse,
+  type ScreenInfo,
   type ToolsInfo,
 } from "../../shared/host-protocol";
 import type { HostPairing } from "../auth/types";
@@ -40,6 +43,13 @@ const EXEC_EXTRA_TIMEOUT_MS = 15_000;
 const STREAM_IDLE_MS = 30_000;
 const ERROR_BODY_MAX_BYTES = 64 * 1024;
 const TOOLS_INFO_PATH = "/v1/tools/info";
+const SCREEN_INFO_PATH = "/v1/screen/info";
+const SCREEN_ACTION_PATH = "/v1/screen/action";
+const SCREEN_INFO_TIMEOUT_MS = 3_000;
+const SCREEN_ACTION_TIMEOUT_MS = 30_000;
+/** Margen sobre la duración de hold_key/wait para que el host responda antes de que cortemos nosotros. */
+const SCREEN_HOLD_EXTRA_MS = 15_000;
+const SCREEN_OLD_MESSAGE = "Tu Lemo Host no controla pantallas: actualízalo.";
 
 const CERT_MISMATCH_MESSAGE =
   "El certificado del host no coincide con el que se emparejó. Si reinstalaste el host, olvídalo y vuelve a emparejar.";
@@ -364,6 +374,14 @@ function toHostError(err: unknown, address: string): Error {
   return new HostNetworkError(`No encuentro Lemo Host en ${address}. ¿Está encendido y en la misma red?`);
 }
 
+/** Error de las rutas de pantalla. Un 404 significa que el host es anterior a la pantalla remota. */
+function screenFailure(err: unknown, address: string, signal?: AbortSignal): Error {
+  if (signal?.aborted) return new HostAbortedError(ABORTED_MESSAGE);
+  const e = toHostError(err, address);
+  if (e instanceof HostApiError && e.status === 404) return new HostApiError(SCREEN_OLD_MESSAGE, 404);
+  return e;
+}
+
 /**
  * Error de una herramienta (archivos, comandos, transferencias). Un 404 de una ruta de herramientas
  * que no trae código de herramienta (o de /v1/tools/info) significa que el host es anterior.
@@ -463,6 +481,31 @@ export class HostClient {
       return await this.call<ToolsInfo>("GET", TOOLS_INFO_PATH, undefined, TOOLS_INFO_TIMEOUT_MS);
     } catch (err) {
       throw toolFailure(err, TOOLS_INFO_PATH, this.address);
+    }
+  }
+
+  /** Estado de la pantalla del host (funciona aunque esté desactivada). Como máximo 3 s. */
+  async screenInfo(): Promise<ScreenInfo> {
+    try {
+      return await this.call<ScreenInfo>("GET", SCREEN_INFO_PATH, undefined, SCREEN_INFO_TIMEOUT_MS);
+    } catch (err) {
+      throw screenFailure(err, this.address);
+    }
+  }
+
+  /**
+   * Una acción de computer use sobre la pantalla del host. Timeout de 30 s, o la duración de
+   * hold_key/wait más 15 s. Si se cancela, el host corta la acción al cerrarse la conexión.
+   */
+  async screenAction(req: ScreenActionRequest, signal?: AbortSignal): Promise<ScreenActionResponse> {
+    const seconds = req.name === "hold_key" || req.name === "wait" ? Number(req.input.duration) : NaN;
+    const timeoutMs = Number.isFinite(seconds) && seconds > 0
+      ? seconds * 1000 + SCREEN_HOLD_EXTRA_MS
+      : SCREEN_ACTION_TIMEOUT_MS;
+    try {
+      return await this.call<ScreenActionResponse>("POST", SCREEN_ACTION_PATH, req, timeoutMs, signal);
+    } catch (err) {
+      throw screenFailure(err, this.address, signal);
     }
   }
 

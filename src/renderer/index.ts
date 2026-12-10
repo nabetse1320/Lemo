@@ -216,6 +216,12 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
     case "file_shared":
       chat.showSharedFile(e.file);
       break;
+    case "remote_screen":
+      chat.showRemoteScreen(e.dataUrl, e.hostName, e.width, e.height);
+      break;
+    case "screen_target":
+      chat.showScreenTarget(e.target, e.label);
+      break;
     case "conversation_reset":
       cancelSpeech();
       chat.reset(e.reason);
