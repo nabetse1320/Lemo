@@ -3,6 +3,7 @@
 import {
   app,
   BrowserWindow,
+  dialog,
   globalShortcut,
   ipcMain,
   Menu,
@@ -23,7 +24,9 @@ import {
   WINDOW_SIZE,
   getProvider,
   type AssistantEvent,
+  type DownloadResult,
   type ProviderAuthState,
+  type SharedFile,
   type ProviderId,
   type PublicSettings,
   type SendOptions,
@@ -36,6 +39,8 @@ import {
 } from "../shared/types";
 import { Computer } from "./computer/computer";
 import { AssistantRouter } from "./providers/router";
+import { Hands } from "./hands/hands";
+import { downloadToPc } from "./hands";
 import type { Credentials, IAssistant } from "./providers/types";
 import { SecretStore } from "./auth/secrets";
 import { getChatGPTAccessToken, loginChatGPT, logoutChatGPT } from "./auth/oauth-chatgpt";
@@ -45,6 +50,7 @@ import { SettingsStore } from "./settings";
 import { MemoryStore } from "./memory/store";
 import { SessionStore } from "./sessions/store";
 import { SessionRecorder } from "./sessions/recorder";
+import { HostManager } from "./host/manager";
 import { WindowsSpeech } from "./stt/windows";
 import { transcribeWithOpenAI } from "./stt/openai";
 
@@ -88,8 +94,13 @@ let secrets: SecretStore;
 let memory: MemoryStore;
 let sessions: SessionStore;
 let recorder: SessionRecorder;
+let hostManager: HostManager;
 let computer: Computer;
 let assistant: IAssistant;
+/** Archivos compartidos en el chat durante la sesión de la app (id -> archivo). */
+const sharedFiles = new Map<string, SharedFile>();
+/** Rutas guardadas en este PC con downloadSharedFile: solo se pueden abrir o mostrar estas. */
+const downloadedPaths = new Set<string>();
 let win: BrowserWindow | null = null;
 /** Esquina superior izquierda del personaje, en DIP de pantalla. */
 let charPos: { x: number; y: number } | null = null;
@@ -153,6 +164,15 @@ async function start(): Promise<void> {
   }
   recorder = new SessionRecorder(sessions, () => store.get());
 
+  // Lemo Host: sincroniza conversaciones y memoria con el host emparejado (si lo hay).
+  hostManager = new HostManager({
+    secrets,
+    settings: store,
+    sessions,
+    memory,
+    onStatus: (status) => sendToRenderer(IPC.hostStatus, status),
+  });
+
   computer = new Computer({
     // Antes de tocar mouse/teclado: los clics y el texto llegan a la app de debajo, nunca a Lemo.
     beforeAction: () => {
@@ -165,6 +185,22 @@ async function start(): Promise<void> {
     afterAction: () => undefined,
   });
 
+  // Manos (files y run_command). Siempre piden permiso: requestApproval no depende de requireApproval.
+  // hostManager ya existe aquí, así que las lecturas del host se hacen al usarse.
+  const hands = new Hands({
+    getSettings: () => store.get(),
+    requestApproval,
+    host: {
+      getClient: () => hostManager.getClient(),
+      hostName: () => hostManager.hostName(),
+    },
+    trashLocal: (absPath: string) => shell.trashItem(absPath),
+    shareFile: (file: SharedFile) => {
+      sharedFiles.set(file.id, file);
+      emit({ type: "file_shared", file });
+    },
+  });
+
   assistant = new AssistantRouter({
     getSettings: () => store.get(),
     computer,
@@ -172,6 +208,7 @@ async function start(): Promise<void> {
     requestApproval,
     getCredentials,
     memory,
+    hands,
     getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
     onWorkingChange: (working: boolean) => {
       if (working) return;
@@ -188,6 +225,7 @@ async function start(): Promise<void> {
   createWindow();
   createTray();
   registerHotkeys(store.get());
+  hostManager.start();
 
   // Al cambiar las pantallas se vuelve a ajustar al personaje a las áreas de trabajo actuales.
   screen.on("display-metrics-changed", () => applyLayout(charPos ?? defaultCharPos()));
@@ -583,6 +621,14 @@ function newConversation(): void {
 
 // ---------- Conversaciones guardadas ----------
 
+/** Solo se aceptan rutas que downloadSharedFile devolvió en esta sesión. */
+function parseDownloadedPath(value: unknown): string {
+  if (typeof value !== "string" || !downloadedPaths.has(value)) {
+    throw new Error("Ese archivo no se descargó desde Lemo en esta sesión.");
+  }
+  return value;
+}
+
 function parseSessionId(value: unknown): string {
   if (typeof value !== "string" || value.trim() === "") throw new Error("Id de conversación no válido.");
   return value;
@@ -761,6 +807,7 @@ function registerIpc(): void {
     if (before.hotkey !== after.hotkey || before.stopHotkey !== after.stopHotkey) {
       registerHotkeys(after);
     }
+    hostManager.refresh();
     return toPublic();
   });
 
@@ -869,6 +916,41 @@ function registerIpc(): void {
     assistant.reset("Nueva conversación.");
   });
 
+  // ---------- Lemo Host ----------
+
+  handleIpc(IPC.pairHost, (address, code) => {
+    if (typeof address !== "string" || typeof code !== "string") throw new Error("Datos de emparejamiento no válidos.");
+    if (address.length > 300 || code.length > 64) throw new Error("Datos de emparejamiento no válidos.");
+    bumpActivity();
+    return hostManager.pair(address, code);
+  });
+
+  handleIpc(IPC.unpairHost, () => hostManager.unpair());
+  handleIpc(IPC.getHostStatus, () => hostManager.getStatus());
+  handleIpc(IPC.syncHostNow, () => hostManager.syncNow());
+
+  // Archivos compartidos en el chat: se guardan en este PC con el diálogo del sistema.
+  handleIpc(IPC.downloadSharedFile, async (id): Promise<DownloadResult> => {
+    const file = typeof id === "string" ? sharedFiles.get(id) : undefined;
+    if (!file) throw new Error("Ese archivo ya no está disponible.");
+    const options = { defaultPath: path.join(app.getPath("downloads"), file.name) };
+    const choice = win && !win.isDestroyed()
+      ? await dialog.showSaveDialog(win, options)
+      : await dialog.showSaveDialog(options);
+    if (choice.canceled || !choice.filePath) return { saved: false };
+    await downloadToPc(file, choice.filePath, { getClient: () => hostManager.getClient() });
+    downloadedPaths.add(choice.filePath);
+    return { saved: true, path: choice.filePath };
+  });
+  handleIpc(IPC.openDownloadedFile, async (filePath) => {
+    const target = parseDownloadedPath(filePath);
+    const error = await shell.openPath(target);
+    if (error) throw new Error(`No pude abrir el archivo: ${error}`);
+  });
+  handleIpc(IPC.showDownloadedFile, (filePath) => {
+    shell.showItemInFolder(parseDownloadedPath(filePath));
+  });
+
   // Configuración de voz de Windows: ahí se instalan más voces para leer en voz alta.
   onIpc(IPC.openVoiceSettings, () => {
     if (process.platform === "win32") void shell.openExternal("ms-settings:speech");
@@ -926,6 +1008,7 @@ function quitApp(): void {
   if (quitting) return;
   quitting = true;
   if (idleTimer) clearInterval(idleTimer);
+  hostManager.stop();
   globalShortcut.unregisterAll();
   assistant.stop();
   computer.dispose();

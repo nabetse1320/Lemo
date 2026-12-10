@@ -228,6 +228,28 @@ export interface Settings {
   memory: boolean;
   /** Guardar las conversaciones (sesiones) en este equipo para poder reabrirlas. */
   saveHistory: boolean;
+  /**
+   * Dónde se guardan conversaciones y recuerdos. "local": solo en este equipo (como siempre).
+   * "host": en el Lemo Host emparejado, con copia completa en este equipo; si el host no está
+   * disponible se sigue trabajando con la copia local y se sincroniza al volver.
+   */
+  storageTarget: StorageTarget;
+  /**
+   * Herramientas de archivos y comandos ("manos"). Con un host emparejado actúan en el host por
+   * defecto; en este PC solo si el usuario lo pide, y siempre con aprobación.
+   */
+  handsTools: boolean;
+  /**
+   * Cuándo pide permiso en ESTE PC: all = para todo (también leer y listar); changes = solo para
+   * cambios (escribir, editar, mover, borrar, copiar hacia aquí) y comandos; none = nunca.
+   */
+  handsApprovalPc: HandsApprovalPc;
+  /**
+   * Cuándo pide permiso en el HOST: standard = comandos, borrar/mover y cambios fuera de la
+   * carpeta de trabajo; outside = solo cambios fuera de la carpeta de trabajo (comandos libres);
+   * none = nunca. Leer y listar nunca piden permiso en el host.
+   */
+  handsApprovalHost: HandsApprovalHost;
   /** Permitir que Lemo busque en internet (ver webSearchMode). Se aplica desde la próxima conversación. */
   webSearch: boolean;
 }
@@ -367,6 +389,10 @@ export const DEFAULT_SETTINGS: Settings = {
   requireApproval: true,
   memory: true,
   saveHistory: true,
+  storageTarget: "local",
+  handsTools: true,
+  handsApprovalPc: "all",
+  handsApprovalHost: "standard",
   webSearch: false,
 };
 
@@ -390,6 +416,56 @@ export type PublicSettings = Settings & {
   /** Hay una clave de Tavily guardada (nunca se envía la clave a la UI). */
   tavilyKeySaved: boolean;
 };
+
+// ---------- Lemo Host (almacenamiento en otro equipo) ----------
+
+export type StorageTarget = "local" | "host";
+
+export type HandsApprovalPc = "all" | "changes" | "none";
+export type HandsApprovalHost = "standard" | "outside" | "none";
+
+/** Archivo que Lemo compartió en el chat (herramienta files, acción share). */
+export interface SharedFile {
+  /** Id aleatorio; solo sirve para descargar este archivo durante la sesión de la app. */
+  id: string;
+  name: string;
+  size: number;
+  machine: "host" | "pc";
+  /** Ruta absoluta en ese equipo. */
+  path: string;
+  /** Nombre del host cuando machine es "host". */
+  hostName?: string;
+}
+
+/** Resultado de descargar un archivo compartido. */
+export interface DownloadResult {
+  /** false si el usuario canceló el diálogo de guardar. */
+  saved: boolean;
+  /** Ruta donde quedó guardado en este PC. */
+  path?: string;
+}
+
+/** Estado de la conexión con Lemo Host, para la interfaz. */
+export interface HostStatus {
+  /**
+   * unpaired: no hay host emparejado. paused: emparejado pero storageTarget es "local".
+   * connecting: probando la conexión o sincronizando por primera vez. online: conectado y al día
+   * (o sincronizando). offline: no responde; se trabaja con la copia local. error: responde pero
+   * falló algo (ver message), p. ej. certificado distinto o token revocado.
+   */
+  state: "unpaired" | "paused" | "connecting" | "online" | "offline" | "error";
+  /** Dirección "ip:puerto" o "nombre:puerto" del host emparejado. */
+  address?: string;
+  hostName?: string;
+  /** Huella SHA-256 del certificado fijado ("AB:CD:…"), para comprobarla en el host. */
+  fingerprint?: string;
+  /** Última sincronización completa correcta (ms epoch). */
+  lastSyncAt?: number;
+  /** Cambios locales que aún no llegaron al host. */
+  pending: number;
+  /** Explicación en español (siempre en offline y error). */
+  message?: string;
+}
 
 /** Cambios de ajustes desde la UI. providers se fusiona por proveedor y campo. */
 export type SettingsPatch = Partial<Omit<Settings, "providers">> & {
@@ -419,6 +495,8 @@ export type AssistantEvent =
   | { type: "message_done"; text: string }
   /** Lemo pide permiso para controlar mouse/teclado. Responder con respondApproval(id, ...). */
   | { type: "approval_request"; id: string; summary: string }
+  /** Lemo comparte un archivo en su respuesta actual: el chat muestra una tarjeta con «Descargar». */
+  | { type: "file_shared"; file: SharedFile }
   /** La conversación se reinició (botón o automáticamente). */
   | { type: "conversation_reset"; reason: string }
   /** Nota informativa dentro de la conversación, sin borrarla (p. ej. "Ahora hablas con …"). */
@@ -542,6 +620,30 @@ export interface LemoAPI {
   clearSessions(): Promise<void>;
   onAssistantEvent(cb: (e: AssistantEvent) => void): () => void;
   onWindowEvent(cb: (e: WindowEvent) => void): () => void;
+  /**
+   * Empareja con un Lemo Host. `address`: "192.168.1.176" o "portatil.local:47821" (puerto por
+   * defecto HOST_DEFAULT_PORT). `code`: el código que muestra `lemo-host pair` en el host.
+   * Rechaza con un Error en español (código incorrecto o caducado, host inalcanzable...).
+   * Al emparejar, storageTarget pasa a "host" y se hace la primera sincronización.
+   */
+  pairHost(address: string, code: string): Promise<HostStatus>;
+  /** Olvida el host (revoca el token si responde). storageTarget vuelve a "local". Los datos locales se conservan. */
+  unpairHost(): Promise<HostStatus>;
+  getHostStatus(): Promise<HostStatus>;
+  /** Sincroniza ahora (si storageTarget es "host"). Resuelve con el estado al terminar. */
+  syncHostNow(): Promise<HostStatus>;
+  /**
+   * Descarga a este PC un archivo compartido en el chat: abre el diálogo de guardar (por defecto en
+   * Descargas con su nombre) y lo copia desde el host (por streaming) o desde este PC.
+   * Rechaza con un mensaje en español si falla (host sin conexión, archivo ya no existe…).
+   */
+  downloadSharedFile(id: string): Promise<DownloadResult>;
+  /** Abre un archivo de este PC con su programa predeterminado (solo rutas devueltas por downloadSharedFile). */
+  openDownloadedFile(path: string): Promise<void>;
+  /** Muestra un archivo de este PC en el Explorador (solo rutas devueltas por downloadSharedFile). */
+  showDownloadedFile(path: string): Promise<void>;
+  /** Cambios de estado del host (main -> renderer). */
+  onHostStatus(cb: (s: HostStatus) => void): () => void;
   /** Reinicia el contador de inactividad. Llamar en cada interacción del usuario. */
   notifyActivity(): void;
   /** true = la ventana recibe clics; false = los clics atraviesan las zonas transparentes. */
@@ -592,6 +694,14 @@ export const IPC = {
   clearSessions: "lemo:clear-sessions", // invoke()
   assistantEvent: "lemo:assistant-event", // main -> renderer (AssistantEvent)
   windowEvent: "lemo:window-event", // main -> renderer (WindowEvent)
+  pairHost: "lemo:pair-host", // invoke(address, code) -> HostStatus
+  unpairHost: "lemo:unpair-host", // invoke() -> HostStatus
+  getHostStatus: "lemo:get-host-status", // invoke() -> HostStatus
+  syncHostNow: "lemo:sync-host-now", // invoke() -> HostStatus
+  hostStatus: "lemo:host-status", // main -> renderer (HostStatus)
+  downloadSharedFile: "lemo:download-shared-file", // invoke(id) -> DownloadResult
+  openDownloadedFile: "lemo:open-downloaded-file", // invoke(path)
+  showDownloadedFile: "lemo:show-downloaded-file", // invoke(path)
   activity: "lemo:activity", // send()
   setInteractive: "lemo:set-interactive", // send(boolean)
   moveCharacterTo: "lemo:move-character-to", // send(screenX, screenY, live)

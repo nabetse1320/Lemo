@@ -15,6 +15,22 @@ export interface ChatGPTSession {
   account?: string;
 }
 
+/** Emparejamiento con un Lemo Host: con esto se conecta y se autentica (token Bearer). */
+export interface HostPairing {
+  /** IP o nombre del host, sin puerto ni corchetes. */
+  address: string;
+  port: number;
+  hostId: string;
+  hostName: string;
+  deviceId: string;
+  /** Token de este equipo (Bearer). Nunca se muestra ni se registra. */
+  token: string;
+  /** Certificado del host (PEM), fijado al emparejar. */
+  certPem: string;
+  /** Huella SHA-256 del certificado ("AB:CD:…"), para comprobarla. */
+  fingerprint256: string;
+}
+
 export interface SecretsData {
   apiKeys: Partial<Record<ProviderId, string>>;
   /** Proveedores cuya clave se obtuvo por OAuth (OpenRouter). */
@@ -26,6 +42,8 @@ export interface SecretsData {
   chatgpt?: ChatGPTSession;
   /** Claves de buscadores web (Tavily) para los proveedores sin búsqueda propia. */
   searchKeys?: { tavily?: string };
+  /** Emparejamiento con Lemo Host (storageTarget "host"). Ausente = no emparejado. */
+  host?: HostPairing;
 }
 
 export interface ISecretStore {

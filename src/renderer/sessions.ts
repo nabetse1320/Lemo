@@ -1,4 +1,4 @@
-import type { Session, SessionList, SessionSummary } from "../shared/types";
+import type { HostStatus, Session, SessionList, SessionSummary } from "../shared/types";
 
 /** Vista de conversaciones guardadas dentro del panel de chat: lista, búsqueda y borrado. */
 
@@ -64,6 +64,9 @@ export class SessionsPanel {
   /** True tras el primer clic en "Borrar todo", mientras dura la confirmación. */
   private clearArmed = false;
   private clearTimer: number | null = null;
+  /** Dónde se guardan las conversaciones (Lemo Host), para la línea bajo el título. */
+  private readonly hostLine: HTMLParagraphElement;
+  private hostStatus: HostStatus | null = null;
 
   constructor(hooks: SessionsHooks) {
     this.hooks = hooks;
@@ -78,6 +81,13 @@ export class SessionsPanel {
     header.append(back, make("span", "settings-title", "Conversaciones"));
 
     const body = make("div", "sessions-body");
+
+    this.hostLine = make("p", "hint sessions-host");
+    this.hostLine.hidden = true;
+    window.lemo.onHostStatus((s) => {
+      this.hostStatus = s;
+      this.renderHostLine();
+    });
 
     const newBtn = make("button", "btn btn-primary sessions-new interactive", "+ Nueva conversación");
     newBtn.type = "button";
@@ -103,7 +113,7 @@ export class SessionsPanel {
     const footer = make("div", "sessions-footer");
     footer.append(this.clearBtn);
 
-    body.append(newBtn, this.searchInput, this.listEl, this.statusEl, footer);
+    body.append(this.hostLine, newBtn, this.searchInput, this.listEl, this.statusEl, footer);
     this.el.append(header, body);
   }
 
@@ -112,6 +122,7 @@ export class SessionsPanel {
     this.el.hidden = false;
     this.searchInput.value = "";
     this.setStatus("", false);
+    void this.refreshHostLine();
     try {
       this.apply(await window.lemo.listSessions());
     } catch (err) {
@@ -122,6 +133,27 @@ export class SessionsPanel {
   hide(): void {
     this.el.hidden = true;
     this.disarmClear();
+  }
+
+  // ---------- Dónde se guardan ----------
+
+  private async refreshHostLine(): Promise<void> {
+    try {
+      this.hostStatus = await window.lemo.getHostStatus();
+      this.renderHostLine();
+    } catch {
+      // Sin estado: la línea no se muestra.
+    }
+  }
+
+  /** Solo con un host emparejado y usado: en línea, o avisa si está sin conexión. */
+  private renderHostLine(): void {
+    const s = this.hostStatus;
+    let text = "";
+    if (s?.state === "online") text = `En tu host (${s.hostName || s.address || "host"})`;
+    else if (s?.state === "offline" || s?.state === "error") text = "En este PC · host sin conexión";
+    this.hostLine.textContent = text;
+    this.hostLine.hidden = text === "";
   }
 
   // ---------- Datos ----------

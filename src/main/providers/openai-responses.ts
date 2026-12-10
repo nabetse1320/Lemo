@@ -11,6 +11,13 @@ import {
   memoryPromptSection,
 } from "../memory/tool";
 import { WEB_SEARCH_PROMPT, searchLabel } from "../search/tavily";
+import { FILES_TOOL_NAME, COMMAND_TOOL_NAME } from "../hands/types";
+import {
+  COMMAND_TOOL_DESCRIPTION,
+  COMMAND_TOOL_PARAMETERS,
+  FILES_TOOL_DESCRIPTION,
+  FILES_TOOL_PARAMETERS,
+} from "../hands/tool";
 import {
   COMPUTER_TOOL_DESCRIPTION,
   COMPUTER_TOOL_PARAMETERS,
@@ -53,6 +60,12 @@ export class ResponsesAssistant implements IAssistant {
   private memorySection = "";
   /** Búsqueda web de la conversación (fijada al empezar, como la memoria). */
   private webSearchActive = false;
+  /** Manos de la conversación (fijadas al empezar, como la memoria). */
+  private handsActive = false;
+  /** Sección de manos del prompt de sistema; se calcula una vez por conversación. */
+  private handsSection = "";
+  /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
+  private handsPending = false;
   private client: OpenAI | null = null;
   private clientKey = "";
   private abort: AbortController | null = null;
@@ -113,6 +126,13 @@ export class ResponsesAssistant implements IAssistant {
       if (history.length === 0) {
         this.memorySection = settings.memory ? memoryPromptSection(this.deps.memory.list()) : "";
         this.webSearchActive = this.webSearchFor(settings);
+        this.handsActive = this.deps.hands.isEnabled();
+        this.handsSection = "";
+        this.handsPending = this.handsActive;
+      }
+      if (this.handsPending) {
+        this.handsSection = await this.deps.hands.promptSection();
+        this.handsPending = false;
       }
       history.push({ role: "user", content: [{ type: "input_text", text }] });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
@@ -157,6 +177,9 @@ export class ResponsesAssistant implements IAssistant {
     this.items = [];
     this.memorySection = "";
     this.webSearchActive = false;
+    this.handsActive = false;
+    this.handsSection = "";
+    this.handsPending = false;
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
@@ -175,6 +198,10 @@ export class ResponsesAssistant implements IAssistant {
     );
     this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list()) : "";
     this.webSearchActive = this.webSearchFor(this.deps.getSettings());
+    // La sección de manos se calcula en la siguiente petición (es asíncrona).
+    this.handsActive = this.deps.hands.isEnabled();
+    this.handsSection = "";
+    this.handsPending = this.handsActive;
   }
 
   // ---------------------------------------------------------------------------
@@ -300,6 +327,25 @@ export class ResponsesAssistant implements IAssistant {
         strict: false,
       });
     }
+    // Manos: files y run_command, con o sin visión, según las fijadas al empezar la conversación.
+    if (this.handsActive) {
+      tools.push(
+        {
+          type: "function",
+          name: FILES_TOOL_NAME,
+          description: FILES_TOOL_DESCRIPTION,
+          parameters: FILES_TOOL_PARAMETERS,
+          strict: false,
+        },
+        {
+          type: "function",
+          name: COMMAND_TOOL_NAME,
+          description: COMMAND_TOOL_DESCRIPTION,
+          parameters: COMMAND_TOOL_PARAMETERS,
+          strict: false,
+        },
+      );
+    }
     // Búsqueda web nativa de OpenAI: herramienta "web_search" del propio proveedor.
     if (this.webSearchActive) {
       tools.push({ type: "web_search" });
@@ -307,6 +353,7 @@ export class ResponsesAssistant implements IAssistant {
     const instructions =
       genericSystemPrompt(vision) +
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
+      (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
 
     // No se envían max_output_tokens, temperature, top_p, truncation, metadata, user ni previous_response_id

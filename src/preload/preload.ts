@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
-import { IPC, type AssistantEvent, type LemoAPI, type WindowEvent } from "../shared/types";
+import { IPC, type AssistantEvent, type HostStatus, type LemoAPI, type WindowEvent } from "../shared/types";
 
 const api: LemoAPI = {
   sendMessage: (text, options) => ipcRenderer.send(IPC.sendMessage, text, options),
@@ -36,6 +36,18 @@ const api: LemoAPI = {
     const h = (_e: IpcRendererEvent, ev: WindowEvent) => cb(ev);
     ipcRenderer.on(IPC.windowEvent, h);
     return () => ipcRenderer.removeListener(IPC.windowEvent, h);
+  },
+  pairHost: (address, code) => ipcRenderer.invoke(IPC.pairHost, address, code),
+  unpairHost: () => ipcRenderer.invoke(IPC.unpairHost),
+  getHostStatus: () => ipcRenderer.invoke(IPC.getHostStatus),
+  syncHostNow: () => ipcRenderer.invoke(IPC.syncHostNow),
+  downloadSharedFile: (id) => ipcRenderer.invoke(IPC.downloadSharedFile, id),
+  openDownloadedFile: (path) => ipcRenderer.invoke(IPC.openDownloadedFile, path),
+  showDownloadedFile: (path) => ipcRenderer.invoke(IPC.showDownloadedFile, path),
+  onHostStatus: (cb) => {
+    const h = (_e: IpcRendererEvent, s: HostStatus) => cb(s);
+    ipcRenderer.on(IPC.hostStatus, h);
+    return () => ipcRenderer.removeListener(IPC.hostStatus, h);
   },
   notifyActivity: () => ipcRenderer.send(IPC.activity),
   setInteractive: (interactive) => ipcRenderer.send(IPC.setInteractive, interactive),

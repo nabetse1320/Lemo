@@ -189,6 +189,21 @@ function applyKey(s: Settings, key: string, value: unknown, strict: boolean): vo
     case "saveHistory":
       s.saveHistory = parseBool(key, value);
       break;
+    case "handsApprovalPc":
+      if (value !== "all" && value !== "changes" && value !== "none") throw new Error("Ajuste no válido: handsApprovalPc");
+      s.handsApprovalPc = value;
+      break;
+    case "handsApprovalHost":
+      if (value !== "standard" && value !== "outside" && value !== "none") throw new Error("Ajuste no válido: handsApprovalHost");
+      s.handsApprovalHost = value;
+      break;
+    case "handsTools":
+      s.handsTools = parseBool(key, value);
+      break;
+    case "storageTarget":
+      if (value !== "local" && value !== "host") throw new Error("Ajuste no válido: storageTarget");
+      s.storageTarget = value;
+      break;
     case "webSearch":
       s.webSearch = parseBool(key, value);
       break;
@@ -325,6 +340,10 @@ export class SettingsStore {
       requireApproval: s.requireApproval,
       memory: s.memory,
       saveHistory: s.saveHistory,
+      storageTarget: s.storageTarget,
+      handsTools: s.handsTools,
+      handsApprovalPc: s.handsApprovalPc,
+      handsApprovalHost: s.handsApprovalHost,
       webSearch: s.webSearch,
     };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });

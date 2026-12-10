@@ -2,6 +2,7 @@
 import type { AssistantEvent, ProviderId, SessionTurn, Settings } from "../../shared/types";
 import type { IComputer } from "../computer/types";
 import type { IMemory } from "../memory/types";
+import type { IHands } from "../hands/types";
 
 /** Credenciales resueltas para una petición. */
 export interface Credentials {
@@ -40,6 +41,15 @@ export interface EngineDeps {
    * WEB_SEARCH_PROMPT al prompt de sistema cuando la búsqueda queda activa.
    */
   getSearchKey: () => string | undefined;
+  /**
+   * Manos de Lemo: herramientas `files` y `run_command` (ver hands/types.ts, contrato del módulo).
+   * Los motores, al empezar cada conversación (y en loadHistory), fijan si están activas con
+   * hands.isEnabled() y, si lo están, toman hands.promptSection() una vez para el prompt de sistema
+   * (no se recalcula durante la conversación, para no invalidar la caché). Las ofrecen con o sin
+   * visión y ejecutan sus llamadas con hands.run. No pasan por la aprobación de computer use ni
+   * cuentan para sus fallos.
+   */
+  hands: IHands;
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */

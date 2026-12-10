@@ -3,7 +3,7 @@ import { SettingsPanel } from "./settings";
 import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
-import type { PublicSettings, Session } from "../shared/types";
+import type { PublicSettings, Session, SharedFile } from "../shared/types";
 import { computePanelPlacement, getLayout } from "./layout";
 import type { NoticeAction, VoiceUi } from "./dictation";
 import type { CallUi } from "./call";
@@ -95,6 +95,42 @@ function iconButton(symbol: string, label: string): HTMLButtonElement {
   return btn;
 }
 
+/** Tamaño en español: 512 B, 1,5 KB, 3 MB, 2 GB. */
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  const digits = value < 10 ? 1 : 0;
+  const formatted = new Intl.NumberFormat("es", { maximumFractionDigits: digits }).format(value);
+  return `${formatted} ${units[unit]}`;
+}
+
+/** Icono de documento (SVG creado con DOM, sin innerHTML). */
+function fileIcon(): HTMLElement {
+  const NS = "http://www.w3.org/2000/svg";
+  const wrap = make("span", "file-card-icon");
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z M14 3v5h5");
+  svg.append(path);
+  wrap.append(svg);
+  return wrap;
+}
+
+/** Quita el prefijo que añade Electron a los errores de invoke. */
+function cleanErrorText(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const text = raw.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "").trim();
+  return text || "No se pudo completar la acción.";
+}
+
 export class ChatPanel implements VoiceUi, CallUi {
   readonly el: HTMLElement;
   private readonly hooks: ChatHooks;
@@ -105,6 +141,8 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly statusText: HTMLElement;
   private readonly approvalEl: HTMLElement;
   private readonly approvalText: HTMLElement;
+  /** Detalles de la aprobación (líneas 2 y siguientes del resumen): comando, rutas… */
+  private readonly approvalDetail: HTMLPreElement;
   private readonly input: HTMLTextAreaElement;
   private readonly sendBtn: HTMLButtonElement;
   private readonly stopBtn: HTMLButtonElement;
@@ -133,6 +171,10 @@ export class ChatPanel implements VoiceUi, CallUi {
   private lastPlacement = "";
   /** La conversación sigue al último mensaje mientras el usuario no suba a leer mensajes anteriores. */
   private stickToBottom = true;
+  /** Hasta cuándo un desplazamiento cuenta como hecho por el usuario (rueda, teclado, táctil). */
+  private userScrollUntil = 0;
+  /** El usuario arrastra la barra de desplazamiento o el contenido con el puntero. */
+  private pointerScrolling = false;
   private frame = 0;
 
   constructor(parent: HTMLElement, hooks: ChatHooks) {
@@ -196,13 +238,15 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.approvalEl = make("div", "approval");
     this.approvalEl.hidden = true;
     this.approvalText = make("p", "approval-text");
+    this.approvalDetail = make("pre", "approval-detail interactive");
+    this.approvalDetail.hidden = true;
     const approvalActions = make("div", "approval-actions");
     const denyBtn = make("button", "btn btn-ghost interactive", "No");
     denyBtn.type = "button";
     const allowBtn = make("button", "btn btn-primary interactive", "Permitir");
     allowBtn.type = "button";
     approvalActions.append(denyBtn, allowBtn);
-    this.approvalEl.append(this.approvalText, approvalActions);
+    this.approvalEl.append(this.approvalText, this.approvalDetail, approvalActions);
 
     const row = make("div", "input-row");
     this.input = make("textarea", "input interactive");
@@ -255,12 +299,32 @@ export class ChatPanel implements VoiceUi, CallUi {
     new ResizeObserver(() => this.scheduleUpdate()).observe(this.el);
 
     // Pegado al final: tras cualquier cambio de tamaño de la lista (panel recolocado, línea de
-    // estado, entrada que crece) o de su contenido (texto en streaming), vuelve al último mensaje.
+    // estado, barra de llamada, entrada que crece) o de su contenido (texto en streaming), vuelve al
+    // último mensaje. Solo el usuario lo despega: el evento "scroll" llega un fotograma tarde y, si
+    // entre medias cambió el tamaño, parecería que subió a leer aunque no tocara nada.
+    const markUserScroll = (): void => {
+      this.userScrollUntil = performance.now() + 500;
+    };
+    this.list.addEventListener("wheel", markUserScroll, { passive: true });
+    this.list.addEventListener("touchmove", markUserScroll, { passive: true });
+    this.list.addEventListener("keydown", (e) => {
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) markUserScroll();
+    });
+    this.list.addEventListener("pointerdown", () => {
+      this.pointerScrolling = true;
+    });
+    window.addEventListener("pointerup", () => {
+      this.pointerScrolling = false;
+    });
+    window.addEventListener("pointercancel", () => {
+      this.pointerScrolling = false;
+    });
     this.list.addEventListener(
       "scroll",
       () => {
         const gap = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight;
-        this.stickToBottom = gap < 32;
+        if (gap < 32) this.stickToBottom = true;
+        else if (this.pointerScrolling || performance.now() < this.userScrollUntil) this.stickToBottom = false;
       },
       { passive: true },
     );
@@ -424,6 +488,91 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.keepAtEnd();
   }
 
+  /**
+   * Tarjeta de archivo compartido dentro de la respuesta en curso. Va en un contenedor hermano del
+   * texto (.msg-files), así que sobrevive al streaming y a message_done.
+   */
+  showSharedFile(file: SharedFile): void {
+    this.ensureOpen(false);
+    if (!this.streamBody) {
+      this.streamBody = this.appendMessage("lemo");
+      this.streamBody.classList.add("streaming");
+      this.streamText = "";
+    }
+    const msg = this.streamBody.parentElement;
+    if (!msg) return;
+    let files = msg.querySelector<HTMLElement>(":scope > .msg-files");
+    if (!files) {
+      files = make("div", "msg-files");
+      msg.append(files);
+    }
+    files.append(this.fileCard(file));
+    this.keepAtEnd();
+  }
+
+  private fileCard(file: SharedFile): HTMLElement {
+    const card = make("div", "file-card");
+    const origin = file.machine === "host" ? `en ${file.hostName || "antix"}` : "en este PC";
+    const text = make("div", "file-card-text");
+    text.append(
+      make("span", "file-card-name", file.name),
+      make("span", "file-card-meta", `${formatFileSize(file.size)} · ${origin}`),
+    );
+    const actions = make("div", "file-card-actions");
+    const errorEl = make("p", "file-card-error");
+    errorEl.setAttribute("aria-live", "polite");
+    const downloadBtn = make("button", "btn btn-primary interactive", "Descargar");
+    downloadBtn.type = "button";
+    downloadBtn.addEventListener("click", () => void this.downloadFile(file, actions, errorEl));
+    actions.append(downloadBtn);
+    card.append(fileIcon(), text, actions, errorEl);
+    return card;
+  }
+
+  /** Descarga con diálogo de guardar; al terminar cambia las acciones por Abrir / Mostrar en carpeta. */
+  private async downloadFile(file: SharedFile, actions: HTMLElement, errorEl: HTMLElement): Promise<void> {
+    const btn = actions.querySelector("button");
+    errorEl.textContent = "";
+    if (btn) {
+      btn.textContent = "Descargando…";
+      btn.disabled = true;
+    }
+    const restore = (): void => {
+      if (!btn) return;
+      btn.textContent = "Descargar";
+      btn.disabled = false;
+    };
+    try {
+      const result = await window.lemo.downloadSharedFile(file.id);
+      if (!result.saved || !result.path) {
+        restore();
+        return;
+      }
+      const path = result.path;
+      const openBtn = make("button", "link-btn interactive", "Abrir");
+      openBtn.type = "button";
+      openBtn.addEventListener("click", () => this.runFileAction(() => window.lemo.openDownloadedFile(path), errorEl));
+      const showBtn = make("button", "link-btn interactive", "Mostrar en carpeta");
+      showBtn.type = "button";
+      showBtn.addEventListener("click", () =>
+        this.runFileAction(() => window.lemo.showDownloadedFile(path), errorEl),
+      );
+      actions.replaceChildren(make("span", "file-card-saved", "Guardado"), openBtn, showBtn);
+    } catch (err) {
+      errorEl.textContent = cleanErrorText(err);
+      restore();
+    }
+  }
+
+  private async runFileAction(action: () => Promise<void>, errorEl: HTMLElement): Promise<void> {
+    errorEl.textContent = "";
+    try {
+      await action();
+    } catch (err) {
+      errorEl.textContent = cleanErrorText(err);
+    }
+  }
+
   showError(message: string): void {
     this.ensureOpen(false);
     this.streamBody = null;
@@ -471,11 +620,18 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.updateActive(s);
   }
 
-  /** Muestra la tarjeta de aprobación para controlar mouse y teclado. */
+  /**
+   * Muestra la tarjeta de aprobación. La primera línea del resumen es la frase; las siguientes
+   * (comando, rutas…) van en un bloque monoespaciado. Un resumen de una línea se ve igual que antes.
+   */
   showApproval(id: string, summary: string): void {
     this.closeOverlays();
     this.approvalId = id;
-    this.approvalText.textContent = summary;
+    const [first = "", ...rest] = summary.split("\n");
+    const detail = rest.join("\n").replace(/\s+$/, "");
+    this.approvalText.textContent = first;
+    this.approvalDetail.textContent = detail;
+    this.approvalDetail.hidden = detail === "";
     this.approvalEl.hidden = false;
     this.ensureOpen(false);
     this.scrollToEnd();

@@ -10,6 +10,7 @@ import {
   type SessionSummary,
   type SessionTurn,
 } from "../../shared/types";
+import { TOMBSTONE_TTL_MS, wins, type IndexEntry } from "../../shared/host-protocol";
 
 /** Máximo de conversaciones guardadas; al superarlo se borran las más antiguas. */
 export const MAX_SESSIONS = 200;
@@ -21,6 +22,8 @@ const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 const INVALID_ID_MESSAGE = "Id de conversación no válido.";
 const NO_CIPHER_MESSAGE = "No hay cifrado disponible en este equipo, así que no guardo la conversación.";
+/** Lápidas de borrados (solo ids y fechas, sin contenido). No empieza por id válido, así que load() lo ignora. */
+const TOMBSTONES_FILE = "_tombstones.json";
 
 type Raw = Record<string, unknown>;
 
@@ -101,6 +104,10 @@ function summaryOf(s: Session): SessionSummary {
 
 export class SessionStore {
   private sessions = new Map<string, Session>();
+  /** Borrados recientes: id -> deletedAt. Se usan para que el borrado llegue al host. */
+  private tombstones = new Map<string, number>();
+  /** Avisos de cambios locales (no de los que llegan por sincronización). */
+  private listeners: Array<() => void> = [];
   /** Cola de escrituras y borrados: se ejecutan uno a uno, en orden. */
   private queue: Promise<void> = Promise.resolve();
 
@@ -118,17 +125,19 @@ export class SessionStore {
    */
   async load(): Promise<void> {
     this.sessions.clear();
+    let changed = this.loadTombstones();
+
     let names: string[];
     try {
       names = fs.readdirSync(this.dir());
     } catch (err) {
-      if (isNotFound(err)) return;
-      throw err;
+      if (!isNotFound(err)) throw err;
+      names = [];
     }
 
     const reEncrypt: Session[] = [];
     for (const name of names) {
-      if (!name.endsWith(".json")) continue;
+      if (name === TOMBSTONES_FILE || !name.endsWith(".json")) continue;
       const id = name.slice(0, -".json".length);
       if (!ID_PATTERN.test(id)) continue;
       const read = await this.readFile(id);
@@ -136,6 +145,21 @@ export class SessionStore {
       this.sessions.set(id, read.session);
       if (read.reEncrypt) reEncrypt.push(read.session);
     }
+
+    // Si una conversación y su lápida coexisten, gana la más reciente (misma regla que el host).
+    for (const [id, deletedAt] of [...this.tombstones]) {
+      const live = this.sessions.get(id);
+      if (!live) continue;
+      changed = true;
+      if (live.updatedAt > deletedAt) {
+        this.tombstones.delete(id);
+      } else {
+        fs.rmSync(this.fileFor(id), { force: true });
+        this.sessions.delete(id);
+      }
+    }
+    if (changed) this.saveTombstonesQuietly();
+
     // Cifrada con una clave antigua: se vuelve a guardar (mejor esfuerzo).
     for (const session of reEncrypt) {
       await this.enqueue(() => this.writeFile(session)).catch(() => undefined);
@@ -161,7 +185,9 @@ export class SessionStore {
     return this.enqueue(async () => {
       await this.writeFile(clean);
       this.sessions.set(clean.id, clean);
+      if (this.tombstones.delete(clean.id)) this.saveTombstones();
       await this.prune();
+      this.notify();
     });
   }
 
@@ -172,30 +198,167 @@ export class SessionStore {
       if (!this.sessions.has(id)) return;
       fs.rmSync(this.fileFor(id), { force: true });
       this.sessions.delete(id);
+      this.tombstones.set(id, Date.now());
+      this.saveTombstones();
+      this.notify();
     });
   }
 
   /** Borra todas las conversaciones que se cargaron o se crearon. */
   clear(): Promise<void> {
     return this.enqueue(async () => {
+      if (this.sessions.size === 0) return;
+      const now = Date.now();
       for (const id of [...this.sessions.keys()]) {
         fs.rmSync(this.fileFor(id), { force: true });
         this.sessions.delete(id);
+        this.tombstones.set(id, now);
       }
+      this.saveTombstones();
+      this.notify();
     });
   }
 
-  /** Borra las más antiguas (por updatedAt) que superen MAX_SESSIONS. Se llama dentro de la cola. */
+  // ---------- Sincronización con Lemo Host ----------
+
+  /**
+   * Índice para sincronizar: las conversaciones (id y updatedAt) y los borrados recientes
+   * (id y deletedAt). Las lápidas más antiguas que TOMBSTONE_TTL_MS no se incluyen.
+   */
+  index(): IndexEntry[] {
+    const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+    const out: IndexEntry[] = [];
+    for (const s of this.sessions.values()) out.push({ id: s.id, updatedAt: s.updatedAt });
+    for (const [id, deletedAt] of this.tombstones) {
+      if (deletedAt >= cutoff) out.push({ id, deletedAt });
+    }
+    return out;
+  }
+
+  /**
+   * Aplica una conversación que llegó del host. Solo se escribe si gana sobre lo local (una lápida
+   * más reciente la impide). No avisa de cambios locales.
+   */
+  applyRemote(value: Session): Promise<void> {
+    return this.enqueue(async () => {
+      const clean = sanitizeSession(value);
+      if (!clean) {
+        console.warn("Una conversación recibida del host no es válida; la ignoro.");
+        return;
+      }
+      if (!wins({ id: clean.id, updatedAt: clean.updatedAt }, this.entryOf(clean.id))) return;
+      await this.writeFile(clean);
+      this.sessions.set(clean.id, clean);
+      if (this.tombstones.delete(clean.id)) this.saveTombstones();
+      await this.prune();
+    });
+  }
+
+  /**
+   * Aplica un borrado que llegó del host: quita la conversación si lo local no es más reciente y
+   * guarda la lápida. No avisa de cambios locales.
+   */
+  applyRemoteDelete(id: string, deletedAt: number): Promise<void> {
+    return this.enqueue(async () => {
+      if (!ID_PATTERN.test(id) || !Number.isFinite(deletedAt)) return;
+      const live = this.sessions.get(id);
+      if (live && live.updatedAt > deletedAt) return; // se editó después del borrado: vuelve
+
+      let changed = false;
+      if (live) {
+        fs.rmSync(this.fileFor(id), { force: true });
+        this.sessions.delete(id);
+        changed = true;
+      }
+      const current = this.tombstones.get(id);
+      const fresh = deletedAt >= Date.now() - TOMBSTONE_TTL_MS;
+      if (fresh && (current === undefined || deletedAt > current)) {
+        this.tombstones.set(id, deletedAt);
+        changed = true;
+      }
+      if (changed) this.saveTombstones();
+    });
+  }
+
+  /** Avisa después de cada cambio local (guardar, borrar, vaciar). No se llama con los cambios del host. */
+  onChange(cb: () => void): void {
+    this.listeners.push(cb);
+  }
+
+  private notify(): void {
+    for (const cb of this.listeners) {
+      try {
+        cb();
+      } catch {
+        // Un oyente que falla no debe romper el almacén.
+      }
+    }
+  }
+
+  /** Entrada actual de un id (conversación viva o lápida), o undefined. */
+  private entryOf(id: string): IndexEntry | undefined {
+    const live = this.sessions.get(id);
+    if (live) return { id, updatedAt: live.updatedAt };
+    const deletedAt = this.tombstones.get(id);
+    return deletedAt === undefined ? undefined : { id, deletedAt };
+  }
+
+  /** Carga las lápidas (sin las caducadas). Devuelve true si el archivo debe reescribirse. */
+  private loadTombstones(): boolean {
+    this.tombstones.clear();
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(path.join(this.dir(), TOMBSTONES_FILE), "utf8").replace(/^﻿/, ""));
+    } catch (err) {
+      if (!isNotFound(err)) console.error("No pude leer las lápidas de conversaciones; las ignoro.");
+      return false;
+    }
+    if (!Array.isArray(raw)) return false;
+    const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+    for (const item of raw) {
+      if (!isRecord(item)) continue;
+      const { id, deletedAt } = item;
+      if (typeof id !== "string" || !ID_PATTERN.test(id)) continue;
+      if (typeof deletedAt !== "number" || !Number.isFinite(deletedAt) || deletedAt < cutoff) continue;
+      this.tombstones.set(id, deletedAt);
+    }
+    return this.tombstones.size !== raw.length;
+  }
+
+  private saveTombstones(): void {
+    const list = [...this.tombstones].map(([id, deletedAt]) => ({ id, deletedAt }));
+    fs.mkdirSync(this.dir(), { recursive: true });
+    const file = path.join(this.dir(), TOMBSTONES_FILE);
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(list), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, file);
+  }
+
+  private saveTombstonesQuietly(): void {
+    try {
+      this.saveTombstones();
+    } catch {
+      console.error("No pude guardar las lápidas de conversaciones.");
+    }
+  }
+
+  /**
+   * Borra las más antiguas (por updatedAt) que superen MAX_SESSIONS. Se llama dentro de la cola.
+   * Cada una deja lápida, así no vuelve a bajar del host y el límite se propaga igual en todos los equipos.
+   */
   private async prune(): Promise<void> {
     const excess = this.sessions.size - MAX_SESSIONS;
     if (excess <= 0) return;
     const oldest = [...this.sessions.values()]
       .sort((a, b) => a.updatedAt - b.updatedAt)
       .slice(0, excess);
+    const now = Date.now();
     for (const s of oldest) {
       fs.rmSync(this.fileFor(s.id), { force: true });
       this.sessions.delete(s.id);
+      this.tombstones.set(s.id, now);
     }
+    this.saveTombstones();
   }
 
   /** Ejecuta fn después de las operaciones anteriores. Un fallo no bloquea las siguientes. */

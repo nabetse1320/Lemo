@@ -46,6 +46,17 @@ await Promise.all([
     platform: "browser",
     format: "iife",
   }),
+  // Lemo Host: servicio sin interfaz para Node (sin Electron). Todo va dentro del bundle salvo builtins.
+  build({
+    entryPoints: ["src/host/main.ts"],
+    outfile: "dist/host/lemo-host.js",
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node20",
+    banner: { js: "#!/usr/bin/env node" },
+    logLevel: "info",
+  }),
   // Worker de Whisper (transformers.js). Usa la variante de onnxruntime-web que lee sus .wasm de wasmPaths.
   build({
     ...common,

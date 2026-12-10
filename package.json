@@ -14,7 +14,8 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.19.0",
     "@huggingface/transformers": "^4.3.2",
-    "openai": "^7.71.0"
+    "openai": "^7.71.0",
+    "selfsigned": "^5.5.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

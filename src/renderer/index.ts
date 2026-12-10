@@ -1,4 +1,4 @@
-import type { AssistantEvent, CharacterState, PublicSettings, WindowEvent } from "../shared/types";
+import type { AssistantEvent, CharacterState, HostStatus, PublicSettings, WindowEvent } from "../shared/types";
 import { CallController } from "./call";
 import { Character } from "./character";
 import { ChatPanel } from "./chat";
@@ -142,6 +142,47 @@ document.documentElement.addEventListener("mouseleave", () => {
   window.lemo.setInteractive(false);
 });
 
+// ---------- Lemo Host: avisos de cambio de estado ----------
+
+// Solo avisa en las transiciones (no en cada actualización). Con host "paused" o "unpaired" no hay avisos
+// porque el destino de guardado no es el host.
+let hostPrev: HostStatus["state"] | null = null;
+/** El host estuvo caído (offline o error) y aún no ha vuelto: al reconectar se avisa. */
+let hostWasDown = false;
+
+function onHostStatusChange(s: HostStatus): void {
+  const prev = hostPrev;
+  hostPrev = s.state;
+  if (prev === s.state) return;
+
+  switch (s.state) {
+    case "paused":
+    case "unpaired":
+      hostWasDown = false;
+      return;
+    case "offline":
+      hostWasDown = true;
+      if (prev === "online") {
+        chat.showNotice("No encuentro tu host: guardo en este PC y sincronizaré cuando vuelva.");
+      }
+      return;
+    case "error":
+      hostWasDown = true;
+      chat.showNotice(s.message || "Hay un problema con tu host.");
+      return;
+    case "online":
+      if (hostWasDown) {
+        hostWasDown = false;
+        chat.showNotice("Host conectado de nuevo: todo sincronizado.");
+      }
+      return;
+    default:
+      return;
+  }
+}
+
+window.lemo.onHostStatus(onHostStatusChange);
+
 // ---------- Eventos de main ----------
 
 window.lemo.onAssistantEvent((e: AssistantEvent) => {
@@ -171,6 +212,9 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
     case "approval_request":
       chat.showApproval(e.id, e.summary);
       call.onApprovalRequested();
+      break;
+    case "file_shared":
+      chat.showSharedFile(e.file);
       break;
     case "conversation_reset":
       cancelSpeech();

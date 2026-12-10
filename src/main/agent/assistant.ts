@@ -12,6 +12,13 @@ import {
   runMemoryCall,
 } from "../memory/tool";
 import { WEB_SEARCH_PROMPT, searchLabel } from "../search/tavily";
+import { COMMAND_TOOL_NAME, FILES_TOOL_NAME, HANDS_TOOL_NAMES } from "../hands/types";
+import {
+  COMMAND_TOOL_DESCRIPTION,
+  COMMAND_TOOL_PARAMETERS,
+  FILES_TOOL_DESCRIPTION,
+  FILES_TOOL_PARAMETERS,
+} from "../hands/tool";
 import { normalizeTurns } from "../sessions/turns";
 import { SYSTEM_PROMPT } from "./prompt";
 
@@ -45,6 +52,12 @@ export class Assistant implements IAssistant {
   private memorySection = "";
   /** Búsqueda web de la conversación (fijada al empezar, como la memoria). */
   private webSearchActive = false;
+  /** Manos de la conversación (fijadas al empezar, como la memoria). */
+  private handsActive = false;
+  /** Sección de manos del prompt de sistema; se calcula una vez por conversación. */
+  private handsSection = "";
+  /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
+  private handsPending = false;
   /**
    * Contenedor del entorno de ejecución que Anthropic crea para las herramientas de servidor
    * (búsqueda/lectura web). Se reenvía en las peticiones siguientes de la misma conversación.
@@ -108,6 +121,13 @@ export class Assistant implements IAssistant {
       if (history.length === 0) {
         this.memorySection = settings.memory ? memoryPromptSection(this.deps.memory.list()) : "";
         this.webSearchActive = this.webSearchFor(settings);
+        this.handsActive = this.deps.hands.isEnabled();
+        this.handsSection = "";
+        this.handsPending = this.handsActive;
+      }
+      if (this.handsPending) {
+        this.handsSection = await this.deps.hands.promptSection();
+        this.handsPending = false;
       }
       history.push({ role: "user", content: text });
       this.setState("thinking");
@@ -154,6 +174,9 @@ export class Assistant implements IAssistant {
     this.messages = [];
     this.memorySection = "";
     this.webSearchActive = false;
+    this.handsActive = false;
+    this.handsSection = "";
+    this.handsPending = false;
     this.containerId = undefined;
     this.deps.emit({ type: "conversation_reset", reason });
   }
@@ -167,6 +190,10 @@ export class Assistant implements IAssistant {
     );
     this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list()) : "";
     this.webSearchActive = this.webSearchFor(this.deps.getSettings());
+    // La sección de manos se calcula en la siguiente petición (es asíncrona).
+    this.handsActive = this.deps.hands.isEnabled();
+    this.handsSection = "";
+    this.handsPending = this.handsActive;
     this.containerId = undefined;
   }
 
@@ -280,6 +307,7 @@ export class Assistant implements IAssistant {
     const system =
       SYSTEM_PROMPT +
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
+      (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     // Los tools personalizados no llevan toolset_name. cache_control va en la última herramienta.
     const memoryTool: BetaTool = {
@@ -290,6 +318,13 @@ export class Assistant implements IAssistant {
     // Herramientas fijas durante toda la conversación (según lo fijado al empezarla).
     const tools: BetaToolUnion[] = [{ type: "computer_toolset_20260801" }];
     if (this.memorySection) tools.push(memoryTool);
+    // Manos: files y run_command, con o sin visión (el modelo sin visión también las usa).
+    if (this.handsActive) {
+      tools.push(
+        { name: FILES_TOOL_NAME, description: FILES_TOOL_DESCRIPTION, input_schema: FILES_TOOL_PARAMETERS },
+        { name: COMMAND_TOOL_NAME, description: COMMAND_TOOL_DESCRIPTION, input_schema: COMMAND_TOOL_PARAMETERS },
+      );
+    }
     if (this.webSearchActive) {
       // Herramientas de servidor: Anthropic las ejecuta; sus resultados llegan como bloques en el mensaje.
       tools.push(
@@ -370,14 +405,22 @@ export class Assistant implements IAssistant {
 
     for (const block of toolUses) {
       const input: Record<string, unknown> = isRecord(block.input) ? block.input : {};
-      // Herramienta personalizada (memoria): no es una acción de computer use.
-      const custom = block.name === MEMORY_TOOL_NAME && !block.toolset_name;
+      // Herramientas personalizadas (memoria y manos): no son acciones de computer use.
+      const handsCall = HANDS_TOOL_NAMES.has(block.name) && !block.toolset_name;
+      const custom = handsCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let content: ToolOutput;
       let isError = false;
 
       if (signal.aborted) {
         content = STOPPED_BY_USER;
         isError = true;
+      } else if (handsCall) {
+        // Sin aprobación de computer use, sin captura y sin contar como fallo.
+        this.deps.emit({ type: "action", label: this.deps.hands.describe(block.name, input) });
+        this.setState("working");
+        const result = await this.deps.hands.run(block.name, input, signal);
+        content = result.text;
+        isError = result.isError;
       } else if (custom) {
         // Sin aprobación, sin estado "trabajando" y sin bloquear por fallos de acciones previas.
         const result = await runMemoryCall(this.deps.memory, input, this.deps.getSettings().memory);

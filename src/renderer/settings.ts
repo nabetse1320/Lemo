@@ -1,6 +1,9 @@
 import { PROVIDERS, VOICE_LIMITS, WHISPER_MODELS, defaultProviderConfigs, getProvider, webSearchMode } from "../shared/types";
 import type {
   Effort,
+  HandsApprovalHost,
+  HandsApprovalPc,
+  HostStatus,
   MemoryItem,
   ModelInfo,
   ProviderAuthState,
@@ -9,9 +12,11 @@ import type {
   ProviderInfo,
   PublicSettings,
   SettingsPatch,
+  StorageTarget,
   SttEngine,
   WhisperModel,
 } from "../shared/types";
+import { HOST_DEFAULT_PORT, normalizePairCode } from "../shared/host-protocol";
 import { isProviderReady } from "./providers";
 import { cancelSpeech, isSpanishVoice, isSpeaking, listVoices, onVoicesChanged, speak } from "./voice";
 import { createRecognizer, hasWebGpu, prepareWhisper, whisperModelStatus, type Recognizer } from "./stt";
@@ -234,6 +239,34 @@ function checkbox(input: HTMLInputElement, text: string): HTMLLabelElement {
   return label;
 }
 
+/** Grupo de radios con texto (una opción por fila). Devuelve el contenedor y los inputs por valor. */
+function choiceGroup<T extends string>(
+  name: string,
+  options: ReadonlyArray<readonly [T, string]>,
+): { el: HTMLDivElement; inputs: Map<T, HTMLInputElement> } {
+  const el = make("div", "hands-choices");
+  el.setAttribute("role", "radiogroup");
+  const inputs = new Map<T, HTMLInputElement>();
+  for (const [value, text] of options) {
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = name;
+    const label = make("label", "check");
+    label.append(input, make("span", "", text));
+    el.append(label);
+    inputs.set(value, input);
+  }
+  return { el, inputs };
+}
+
+/** Valor del radio marcado en un grupo (o el de respaldo si ninguno lo está). */
+function checkedChoice<T extends string>(inputs: Map<T, HTMLInputElement>, fallback: T): T {
+  for (const [value, input] of inputs) {
+    if (input.checked) return value;
+  }
+  return fallback;
+}
+
 function field(label: string, forId: string, ...content: Node[]): HTMLDivElement {
   const wrap = make("div", "field");
   const text = make("label", "field-label", label);
@@ -299,6 +332,44 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Mensaje de un error de IPC, sin el prefijo que Electron añade ("Error invoking remote method…"). */
+function hostErrorText(err: unknown): string {
+  return errorText(err).replace(/^Error invoking remote method '[^']*':\s*(Error:\s*)?/, "");
+}
+
+const HOST_CLOCK_MS = 30_000;
+const HOST_FORGET_MS = 4000;
+const HOST_FINGERPRINT_CHARS = 23;
+const HOST_DATE_FMT = new Intl.DateTimeFormat("es", {
+  day: "numeric",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+/** Tiempo relativo en español: "hace unos segundos", "hace 3 min", "hace 2 h" o la fecha. */
+function formatRelative(ms: number, now: number): string {
+  const diff = Math.max(0, now - ms);
+  if (diff < 45_000) return "hace unos segundos";
+  const mins = Math.max(1, Math.floor(diff / 60_000));
+  if (mins < 60) return `hace ${mins} min`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `hace ${hours} h`;
+  return HOST_DATE_FMT.format(new Date(ms));
+}
+
+/** Tarjeta con radio (mismo estilo que el motor de reconocimiento de voz). */
+function storageCard(input: HTMLInputElement, title: string, hint: string): HTMLLabelElement {
+  input.type = "radio";
+  input.name = "lemo-storage";
+  const text = make("span", "stt-card-text");
+  text.append(make("span", "stt-card-title", title), make("span", "stt-card-hint", hint));
+  const card = make("label", "stt-card interactive");
+  card.append(input, text);
+  return card;
+}
+
 function copyConfigs(src: Readonly<Record<ProviderId, ProviderConfig>>): Record<ProviderId, ProviderConfig> {
   const out = defaultProviderConfigs();
   for (const p of PROVIDERS) out[p.id] = { ...src[p.id] };
@@ -357,6 +428,17 @@ export class SettingsPanel {
   private readonly stopHotkeyInput: HTMLInputElement;
   private readonly idleInput: HTMLInputElement;
   private readonly approvalInput: HTMLInputElement;
+  private readonly handsInput: HTMLInputElement;
+  /** Dónde actúan las manos: depende de si hay un host emparejado. */
+  private readonly handsHostEl: HTMLParagraphElement;
+  /** Subgrupo "Permisos": un grupo de radios para este PC y otro para el host. */
+  private readonly handsPermsEl: HTMLDivElement;
+  private readonly handsPcInputs: Map<HandsApprovalPc, HTMLInputElement>;
+  private readonly handsHostInputs: Map<HandsApprovalHost, HTMLInputElement>;
+  private readonly handsPcTitle: HTMLElement;
+  private readonly handsHostTitle: HTMLElement;
+  private readonly handsPcWarn: HTMLElement;
+  private readonly handsHostWarn: HTMLElement;
   private readonly historyInput: HTMLInputElement;
   private readonly saveBtn: HTMLButtonElement;
   private readonly statusEl: HTMLElement;
@@ -391,6 +473,32 @@ export class SettingsPanel {
   /** True tras el primer clic en "Borrar todo", mientras dura la confirmación. */
   private clearArmed = false;
   private clearTimer: number | null = null;
+
+  // Dónde se guardan (Lemo Host)
+  private readonly storageLocalInput: HTMLInputElement;
+  private readonly storageHostInput: HTMLInputElement;
+  private readonly storageUnpairedHint: HTMLElement;
+  private readonly hostUnpairedBlock: HTMLDivElement;
+  private readonly hostAddressInput: HTMLInputElement;
+  private readonly hostCodeInput: HTMLInputElement;
+  private readonly hostPairBtn: HTMLButtonElement;
+  private readonly hostPairError: HTMLElement;
+  private readonly hostPairedBlock: HTMLDivElement;
+  private readonly hostDot: HTMLSpanElement;
+  private readonly hostStatusText: HTMLSpanElement;
+  private readonly hostDetailsEl: HTMLDivElement;
+  private readonly hostSyncBtn: HTMLButtonElement;
+  private readonly hostForgetBtn: HTMLButtonElement;
+  private readonly hostActionError: HTMLElement;
+  private hostStatus: HostStatus = { state: "unpaired", pending: 0 };
+  /** Emparejando en curso (botón "Emparejando…"). */
+  private pairBusy = false;
+  /** Sincronizando o olvidando el host en curso. */
+  private hostBusy = false;
+  private forgetArmed = false;
+  private forgetTimer: number | null = null;
+  /** Refresca el tiempo relativo de "Última sincronización" mientras Ajustes está visible. */
+  private hostClock: number | null = null;
 
   // Internet
   private readonly webSearchInput: HTMLInputElement;
@@ -530,6 +638,45 @@ export class SettingsPanel {
     this.approvalInput = document.createElement("input");
     this.approvalInput.id = "lemo-approval";
     const approvalRow = checkbox(this.approvalInput, "Pedir permiso antes de usar mouse y teclado");
+    this.handsInput = document.createElement("input");
+    this.handsInput.id = "lemo-hands";
+    const handsRow = checkbox(this.handsInput, "Archivos y comandos");
+    const handsNote = make(
+      "p",
+      "hint",
+      "Lemo puede leer y escribir archivos y ejecutar comandos. Con un host emparejado lo hace allí; en este PC solo si se lo pides, y siempre con tu permiso.",
+    );
+    this.handsHostEl = make("p", "hint hands-host");
+    this.handsInput.addEventListener("change", () => this.renderHandsPerms());
+    const pcChoices = choiceGroup<HandsApprovalPc>("lemo-hands-pc", [
+      ["all", "Pedir permiso para todo"],
+      ["changes", "Solo para cambios y comandos (leer es libre)"],
+      ["none", "No pedir permiso"],
+    ]);
+    const hostChoices = choiceGroup<HandsApprovalHost>("lemo-hands-host", [
+      ["standard", "Comandos, borrar/mover y cambios fuera de ~/lemo"],
+      ["outside", "Solo cambios fuera de ~/lemo (comandos libres)"],
+      ["none", "No pedir permiso"],
+    ]);
+    this.handsPcInputs = pcChoices.inputs;
+    this.handsHostInputs = hostChoices.inputs;
+    for (const input of [...this.handsPcInputs.values(), ...this.handsHostInputs.values()]) {
+      input.addEventListener("change", () => this.renderHandsPerms());
+    }
+    this.handsPcTitle = make("p", "field-label", "En este PC");
+    this.handsHostTitle = make("p", "field-label", "En el host");
+    this.handsPcWarn = make("p", "warn", "Lemo actuará sin preguntarte.");
+    this.handsHostWarn = make("p", "warn", "Lemo actuará sin preguntarte.");
+    this.handsPermsEl = make("div", "hands-perms");
+    this.handsPermsEl.append(
+      make("p", "hands-perms-title", "Permisos"),
+      this.handsPcTitle,
+      pcChoices.el,
+      this.handsPcWarn,
+      this.handsHostTitle,
+      hostChoices.el,
+      this.handsHostWarn,
+    );
     this.historyInput = document.createElement("input");
     this.historyInput.id = "lemo-history";
     const historyRow = checkbox(this.historyInput, "Guardar mis conversaciones en este equipo");
@@ -593,8 +740,85 @@ export class SettingsPanel {
       make("p", "hint", "Se aplica desde la próxima conversación."),
     );
 
+    // Dónde se guardan: radio (el "host" exige un host emparejado) y bloque de emparejamiento o de estado.
+    this.storageLocalInput = document.createElement("input");
+    this.storageLocalInput.id = "lemo-storage-local";
+    this.storageHostInput = document.createElement("input");
+    this.storageHostInput.id = "lemo-storage-host";
+    const storageOptions = make("div", "stt-options storage-options");
+    storageOptions.setAttribute("role", "radiogroup");
+    storageOptions.setAttribute("aria-label", "Dónde se guardan las conversaciones y los recuerdos");
+    storageOptions.append(
+      storageCard(this.storageLocalInput, "En este PC", "Conversaciones y recuerdos se guardan solo aquí."),
+      storageCard(
+        this.storageHostInput,
+        "En el host",
+        "Se guardan en tu Lemo Host y aquí queda una copia; si el host no responde, sigo trabajando con la copia y sincronizo al volver.",
+      ),
+    );
+    this.storageUnpairedHint = make("p", "hint", "Primero empareja un host.");
+
+    this.hostAddressInput = textInput("lemo-host-address", "text");
+    this.hostAddressInput.placeholder = "192.168.1.176";
+    this.hostAddressInput.addEventListener("input", () => this.renderHost());
+    this.hostAddressInput.addEventListener("keydown", (e) => this.onPairKeydown(e));
+    const addressHint = make("p", "hint", `Puerto ${HOST_DEFAULT_PORT} por defecto`);
+    this.hostCodeInput = textInput("lemo-host-code", "text");
+    this.hostCodeInput.placeholder = "XXXX-XXXX";
+    this.hostCodeInput.maxLength = 12;
+    this.hostCodeInput.classList.add("pair-code");
+    this.hostCodeInput.addEventListener("input", () => this.onCodeInput());
+    this.hostCodeInput.addEventListener("keydown", (e) => this.onPairKeydown(e));
+    this.hostPairBtn = make("button", "btn btn-primary interactive", "Emparejar");
+    this.hostPairBtn.type = "button";
+    this.hostPairBtn.addEventListener("click", () => void this.pairHost());
+    const pairRow = make("div", "auth-actions");
+    pairRow.append(this.hostPairBtn);
+    const pairHelp = make(
+      "p",
+      "hint",
+      "En el equipo host ejecuta «lemo-host pair» y copia aquí el código y una de las direcciones que muestra.",
+    );
+    this.hostPairError = make("p", "save-status");
+    this.hostPairError.setAttribute("aria-live", "polite");
+    this.hostUnpairedBlock = block([
+      field("Dirección del host", this.hostAddressInput.id, this.hostAddressInput, addressHint),
+      field("Código", this.hostCodeInput.id, this.hostCodeInput),
+      pairRow,
+      pairHelp,
+      this.hostPairError,
+    ]);
+
+    this.hostDot = make("span", "host-dot");
+    this.hostDot.setAttribute("aria-hidden", "true");
+    this.hostStatusText = make("span", "host-status-text");
+    this.hostStatusText.setAttribute("role", "status");
+    const statusRow = make("div", "host-status");
+    statusRow.append(this.hostDot, this.hostStatusText);
+    this.hostDetailsEl = make("div", "host-details");
+    this.hostSyncBtn = make("button", "btn interactive", "Sincronizar ahora");
+    this.hostSyncBtn.type = "button";
+    this.hostSyncBtn.addEventListener("click", () => void this.syncNow());
+    this.hostForgetBtn = make("button", "link-btn danger interactive", "Olvidar host");
+    this.hostForgetBtn.type = "button";
+    this.hostForgetBtn.addEventListener("click", () => this.onForgetClick());
+    const hostActions = make("div", "auth-actions");
+    hostActions.append(this.hostSyncBtn, this.hostForgetBtn);
+    this.hostActionError = make("p", "save-status");
+    this.hostActionError.setAttribute("aria-live", "polite");
+    this.hostPairedBlock = block([statusRow, this.hostDetailsEl, hostActions, this.hostActionError]);
+
+    const storageSection = section(
+      "Dónde se guardan",
+      storageOptions,
+      this.storageUnpairedHint,
+      this.hostUnpairedBlock,
+      this.hostPairedBlock,
+    );
+
     const memoryPanel = this.panel(
       "memory",
+      storageSection,
       memoryRow,
       memoryNote,
       memoryHeader,
@@ -662,6 +886,10 @@ export class SettingsPanel {
       field("Atajo para detener", this.stopHotkeyInput.id, this.stopHotkeyInput),
       field("Esconderse tras (minutos, 0 = nunca)", this.idleInput.id, this.idleInput),
       approvalRow,
+      handsRow,
+      handsNote,
+      this.handsHostEl,
+      this.handsPermsEl,
     );
 
     // Pie fijo: estado a la izquierda, Guardar a la derecha.
@@ -679,6 +907,9 @@ export class SettingsPanel {
     body.append(aiPanel, memoryPanel, internetPanel, voicePanel, generalPanel);
     form.append(body, footer);
     this.el.append(header, tabBar, form);
+    // Suscripción única: el bloque de Lemo Host se mantiene al día mientras Ajustes está visible.
+    window.lemo.onHostStatus((s) => this.onHostStatus(s));
+    this.renderHost();
     this.selectTab(this.tab, false);
   }
 
@@ -762,12 +993,16 @@ export class SettingsPanel {
       this.setStatus(`No se pudieron cargar los ajustes: ${errorText(err)}`, true);
     }
     void this.loadMemories();
+    void this.refreshHost();
+    this.startHostClock();
   }
 
   hide(): void {
     this.el.hidden = true;
     this.closeMenu();
     this.disarmClear();
+    this.disarmForget();
+    this.stopHostClock();
     this.stopPreview();
     this.stopMicTest();
   }
@@ -1006,9 +1241,15 @@ export class SettingsPanel {
     this.renderVoiceValues();
     this.renderVoiceDim();
     this.approvalInput.checked = s.requireApproval;
+    this.handsInput.checked = s.handsTools;
+    for (const [value, input] of this.handsPcInputs) input.checked = value === s.handsApprovalPc;
+    for (const [value, input] of this.handsHostInputs) input.checked = value === s.handsApprovalHost;
     this.historyInput.checked = s.saveHistory;
     this.memoryInput.checked = s.memory;
     this.webSearchInput.checked = s.webSearch;
+    this.storageLocalInput.checked = s.storageTarget !== "host";
+    this.storageHostInput.checked = s.storageTarget === "host";
+    this.renderHost();
     for (const [id, input] of this.stt.radios) input.checked = id === s.sttEngine;
     this.stt.whisperModel.value = s.whisperModel;
     this.renderStt();
@@ -1662,6 +1903,241 @@ export class SettingsPanel {
     this.renderSearchStatus();
   }
 
+  // ---------- Lemo Host ----------
+
+  /** Estado en vivo desde main. Si el host ya no está emparejado, la radio vuelve a "En este PC". */
+  private onHostStatus(s: HostStatus): void {
+    this.hostStatus = s;
+    if (s.state === "unpaired") this.setStorageRadio("local");
+    this.renderHost();
+  }
+
+  /** Pide el estado actual (al abrir Ajustes). */
+  private async refreshHost(): Promise<void> {
+    try {
+      this.hostStatus = await window.lemo.getHostStatus();
+      this.renderHost();
+    } catch {
+      // Sin estado nuevo: se mantiene el último conocido.
+    }
+  }
+
+  /**
+   * Marca el destino sin pasar por el formulario: no ensucia "Cambios sin guardar" porque main ya
+   * guardó storageTarget al emparejar o al olvidar el host.
+   */
+  private setStorageRadio(target: StorageTarget): void {
+    this.storageHostInput.checked = target === "host";
+    this.storageLocalInput.checked = target === "local";
+    if (this.state) this.state = { ...this.state, storageTarget: target };
+  }
+
+  /** Línea bajo "Archivos y comandos" y nombre del host en "Permisos", según haya host emparejado. */
+  private renderHandsHost(): void {
+    const s = this.hostStatus;
+    const paired = s.state !== "unpaired";
+    const name = s.hostName || s.address || "tu host";
+    this.handsHostEl.textContent = paired
+      ? `Actúa en ${name} por defecto. Para activar sus manos, en el host: lemo-host tools on`
+      : "Sin host: solo en este PC, con permiso cada vez.";
+    this.handsHostTitle.textContent = paired ? `En ${name}` : "En el host";
+    this.renderHandsPerms();
+  }
+
+  /**
+   * Subgrupo "Permisos": se atenúa sin "Archivos y comandos"; los permisos del host no aplican sin
+   * host. Avisa cuando se elige "No pedir permiso" (solo si esa parte está activa).
+   */
+  private renderHandsPerms(): void {
+    const on = this.handsInput.checked;
+    const paired = this.hostStatus.state !== "unpaired";
+    for (const input of this.handsPcInputs.values()) input.disabled = !on;
+    for (const input of this.handsHostInputs.values()) input.disabled = !on || !paired;
+    this.handsPermsEl.classList.toggle("is-off", !on);
+    this.handsPcWarn.hidden = !(on && this.handsPcInputs.get("none")?.checked === true);
+    this.handsHostWarn.hidden = !(on && paired && this.handsHostInputs.get("none")?.checked === true);
+  }
+
+  /** Pinta el bloque de Lemo Host: emparejar (sin host) o estado y acciones (con host). */
+  private renderHost(): void {
+    this.renderHandsHost();
+    const s = this.hostStatus;
+    const unpaired = s.state === "unpaired";
+    this.storageHostInput.disabled = unpaired;
+    this.storageUnpairedHint.hidden = !unpaired;
+    this.hostUnpairedBlock.hidden = !unpaired;
+    this.hostPairedBlock.hidden = unpaired;
+
+    this.hostPairBtn.disabled =
+      this.pairBusy || !this.hostAddressInput.value.trim() || !normalizePairCode(this.hostCodeInput.value);
+    this.hostPairBtn.textContent = this.pairBusy ? "Emparejando…" : "Emparejar";
+
+    if (!unpaired) this.renderPaired(s);
+  }
+
+  private renderPaired(s: HostStatus): void {
+    const name = s.hostName || s.address || "tu host";
+    let text: string;
+    switch (s.state) {
+      case "online":
+        text = `Conectado a ${name}`;
+        break;
+      case "connecting":
+        text = "Conectando…";
+        break;
+      case "paused":
+        text = `Emparejado con ${name} (no se usa: guardando solo en este PC)`;
+        break;
+      case "offline":
+        text = `Sin conexión con ${name}: guardando en este PC`;
+        break;
+      default:
+        text = s.message || "Error con el host.";
+        break;
+    }
+    this.hostDot.className = `host-dot ${s.state}`;
+    this.hostStatusText.textContent = text;
+    this.hostStatusText.classList.toggle("error", s.state === "error");
+
+    const lines: HTMLElement[] = [];
+    if (s.address) lines.push(make("p", "hint host-detail", `Dirección: ${s.address}`));
+    if (s.fingerprint) {
+      const fp = make("p", "hint host-detail", `Huella: ${s.fingerprint.slice(0, HOST_FINGERPRINT_CHARS)}…`);
+      fp.title = s.fingerprint;
+      lines.push(fp);
+    }
+    const sync =
+      s.lastSyncAt === undefined
+        ? "todavía no"
+        : formatRelative(s.lastSyncAt, Date.now());
+    lines.push(make("p", "hint host-detail", `Última sincronización: ${sync}`));
+    if (s.pending > 0) {
+      lines.push(make("p", "hint host-detail", `${s.pending} ${s.pending === 1 ? "cambio pendiente" : "cambios pendientes"}`));
+    }
+    if (s.state === "offline" && s.message) lines.push(make("p", "hint host-detail", s.message));
+    this.hostDetailsEl.replaceChildren(...lines);
+
+    this.hostSyncBtn.textContent = this.hostBusy ? "Sincronizando…" : "Sincronizar ahora";
+    this.hostSyncBtn.disabled = this.hostBusy || s.state === "connecting" || s.state === "paused";
+    this.hostForgetBtn.disabled = this.hostBusy;
+  }
+
+  private startHostClock(): void {
+    this.stopHostClock();
+    this.hostClock = window.setInterval(() => {
+      if (!this.el.hidden) this.renderHost();
+    }, HOST_CLOCK_MS);
+  }
+
+  private stopHostClock(): void {
+    if (this.hostClock !== null) window.clearInterval(this.hostClock);
+    this.hostClock = null;
+  }
+
+  /** Código en mayúsculas mientras se escribe, con el cursor en su sitio. */
+  private onCodeInput(): void {
+    const el = this.hostCodeInput;
+    const upper = el.value.toUpperCase();
+    if (upper !== el.value) {
+      const pos = el.selectionStart;
+      el.value = upper;
+      if (pos !== null) el.setSelectionRange(pos, pos);
+    }
+    this.renderHost();
+  }
+
+  /** Enter en los campos de emparejamiento empareja (y no envía el formulario de Guardar). */
+  private onPairKeydown(e: KeyboardEvent): void {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    void this.pairHost();
+  }
+
+  private async pairHost(): Promise<void> {
+    const address = this.hostAddressInput.value.trim();
+    const code = normalizePairCode(this.hostCodeInput.value);
+    if (this.pairBusy || !address || !code) return;
+    this.pairBusy = true;
+    this.setPairError("", false);
+    this.renderHost();
+    try {
+      const status = await window.lemo.pairHost(address, code);
+      this.hostCodeInput.value = "";
+      this.hostStatus = status;
+      this.setStorageRadio("host");
+    } catch (err) {
+      this.setPairError(hostErrorText(err), true);
+    } finally {
+      this.pairBusy = false;
+      this.renderHost();
+    }
+  }
+
+  private async syncNow(): Promise<void> {
+    if (this.hostBusy) return;
+    this.hostBusy = true;
+    this.setHostError("", false);
+    this.renderHost();
+    try {
+      this.hostStatus = await window.lemo.syncHostNow();
+    } catch (err) {
+      this.setHostError(hostErrorText(err), true);
+    } finally {
+      this.hostBusy = false;
+      this.renderHost();
+    }
+  }
+
+  /** Primer clic: pide confirmación. Segundo clic dentro de la ventana: olvida el host. */
+  private onForgetClick(): void {
+    if (!this.forgetArmed) {
+      this.armForget();
+      return;
+    }
+    this.disarmForget();
+    void this.forgetHost();
+  }
+
+  private armForget(): void {
+    this.forgetArmed = true;
+    this.hostForgetBtn.textContent = "¿Seguro? Pulsa otra vez";
+    this.hostForgetBtn.classList.add("armed");
+    this.forgetTimer = window.setTimeout(() => this.disarmForget(), HOST_FORGET_MS);
+  }
+
+  private disarmForget(): void {
+    if (this.forgetTimer !== null) window.clearTimeout(this.forgetTimer);
+    this.forgetTimer = null;
+    this.forgetArmed = false;
+    this.hostForgetBtn.textContent = "Olvidar host";
+    this.hostForgetBtn.classList.remove("armed");
+  }
+
+  private async forgetHost(): Promise<void> {
+    this.hostBusy = true;
+    this.setHostError("", false);
+    this.renderHost();
+    try {
+      this.hostStatus = await window.lemo.unpairHost();
+      this.setStorageRadio("local");
+    } catch (err) {
+      this.setHostError(hostErrorText(err), true);
+    } finally {
+      this.hostBusy = false;
+      this.renderHost();
+    }
+  }
+
+  private setPairError(text: string, isError: boolean): void {
+    this.hostPairError.textContent = text;
+    this.hostPairError.classList.toggle("error", isError);
+  }
+
+  private setHostError(text: string, isError: boolean): void {
+    this.hostActionError.textContent = text;
+    this.hostActionError.classList.toggle("error", isError);
+  }
+
   // ---------- Guardar ----------
 
   private async save(): Promise<void> {
@@ -1706,9 +2182,14 @@ export class SettingsPanel {
       voiceRate: roundTenth(parseFloat(this.voiceRateInput.value)),
       voicePitch: roundTenth(parseFloat(this.voicePitchInput.value)),
       requireApproval: this.approvalInput.checked,
+      handsTools: this.handsInput.checked,
+      handsApprovalPc: checkedChoice(this.handsPcInputs, "all"),
+      handsApprovalHost: checkedChoice(this.handsHostInputs, "standard"),
       memory: this.memoryInput.checked,
       saveHistory: this.historyInput.checked,
       webSearch: this.webSearchInput.checked,
+      // Sin host emparejado la radio "host" está deshabilitada: se guarda "local".
+      storageTarget: this.storageHostInput.checked && !this.storageHostInput.disabled ? "host" : "local",
       sttEngine: this.sttEngine(),
       whisperModel: this.stt.whisperModel.value as WhisperModel,
     };

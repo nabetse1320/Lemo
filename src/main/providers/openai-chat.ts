@@ -10,6 +10,13 @@ import {
   MEMORY_TOOL_PARAMETERS,
   memoryPromptSection,
 } from "../memory/tool";
+import { FILES_TOOL_NAME, COMMAND_TOOL_NAME } from "../hands/types";
+import {
+  COMMAND_TOOL_DESCRIPTION,
+  COMMAND_TOOL_PARAMETERS,
+  FILES_TOOL_DESCRIPTION,
+  FILES_TOOL_PARAMETERS,
+} from "../hands/tool";
 import {
   WEB_SEARCH_PROMPT,
   WEB_SEARCH_TOOL_DESCRIPTION,
@@ -70,6 +77,12 @@ export class ChatAssistant implements IAssistant {
   private memorySection = "";
   /** Búsqueda web de la conversación (fijada al empezar, como la memoria). */
   private webSearchActive = false;
+  /** Manos de la conversación (fijadas al empezar, como la memoria). */
+  private handsActive = false;
+  /** Sección de manos del prompt de sistema; se calcula una vez por conversación. */
+  private handsSection = "";
+  /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
+  private handsPending = false;
   private client: OpenAI | null = null;
   private clientSig = "";
   private abort: AbortController | null = null;
@@ -133,6 +146,13 @@ export class ChatAssistant implements IAssistant {
       if (history.length === 0) {
         this.memorySection = settings.memory ? memoryPromptSection(this.deps.memory.list()) : "";
         this.webSearchActive = this.webSearchFor(settings);
+        this.handsActive = this.deps.hands.isEnabled();
+        this.handsSection = "";
+        this.handsPending = this.handsActive;
+      }
+      if (this.handsPending) {
+        this.handsSection = await this.deps.hands.promptSection();
+        this.handsPending = false;
       }
       history.push({ role: "user", content: text });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
@@ -177,6 +197,9 @@ export class ChatAssistant implements IAssistant {
     this.messages = [];
     this.memorySection = "";
     this.webSearchActive = false;
+    this.handsActive = false;
+    this.handsSection = "";
+    this.handsPending = false;
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
@@ -189,6 +212,10 @@ export class ChatAssistant implements IAssistant {
     );
     this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list()) : "";
     this.webSearchActive = this.webSearchFor(this.deps.getSettings());
+    // La sección de manos se calcula en la siguiente petición (es asíncrona).
+    this.handsActive = this.deps.hands.isEnabled();
+    this.handsSection = "";
+    this.handsPending = this.handsActive;
   }
 
   // ---------------------------------------------------------------------------
@@ -302,6 +329,7 @@ export class ChatAssistant implements IAssistant {
     const system =
       genericSystemPrompt(vision) +
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
+      (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
     const chatTools: ChatTool[] = [];
@@ -325,6 +353,23 @@ export class ChatAssistant implements IAssistant {
           parameters: MEMORY_TOOL_PARAMETERS,
         },
       });
+    }
+    // Manos: files y run_command, con o sin visión, según las fijadas al empezar la conversación.
+    if (this.handsActive) {
+      chatTools.push(
+        {
+          type: "function",
+          function: { name: FILES_TOOL_NAME, description: FILES_TOOL_DESCRIPTION, parameters: FILES_TOOL_PARAMETERS },
+        },
+        {
+          type: "function",
+          function: {
+            name: COMMAND_TOOL_NAME,
+            description: COMMAND_TOOL_DESCRIPTION,
+            parameters: COMMAND_TOOL_PARAMETERS,
+          },
+        },
+      );
     }
     // Búsqueda web: con herramienta nativa (OpenRouter) va como complemento; con Tavily, como función propia.
     let webPlugins: OpenRouterWebExtra | undefined;

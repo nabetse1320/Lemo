@@ -4,6 +4,7 @@ import type { Effort, EffortStyle, ProviderId, Settings } from "../../shared/typ
 import { getProvider } from "../../shared/types";
 import type { ToolOutput } from "../computer/types";
 import { READ_ONLY_ACTIONS } from "../computer/types";
+import { HANDS_TOOL_NAMES } from "../hands/types";
 import { MEMORY_TOOL_NAME, parseMemoryArgs, runMemoryCall } from "../memory/tool";
 import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
 import type { EngineDeps } from "./types";
@@ -292,7 +293,7 @@ export function resolveBaseUrl(provider: ProviderId, settings: Settings): string
 export const STOPPED_BY_USER = "Detenido por el usuario.";
 export const NOT_EXECUTED = "No ejecutado.";
 const UNKNOWN_TOOL = "Herramienta desconocida.";
-const INVALID_ARGS = "Error: argumentos no válidos";
+export const INVALID_ARGS = "Error: argumentos no válidos";
 const EARLIER_FAILED = "No ejecutado: una acción anterior falló.";
 const DENIED =
   "El usuario no dio permiso para controlar el mouse y el teclado. Pregúntale qué prefiere o explícale cómo hacerlo él mismo.";
@@ -388,6 +389,20 @@ export async function runComputerCalls(
       results.push({ id: call.id, text: memoryResult.text, isError: memoryResult.isError });
       continue;
     }
+    // Manos (files, run_command): no son acciones de pantalla. Sin aprobación de computer use, sin
+    // "trabajando", sin captura y sin contar como fallo. La parada ya se comprobó al empezar el bucle.
+    if (HANDS_TOOL_NAMES.has(call.name)) {
+      const input = parseObjectArgs(call.argumentsJson);
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: deps.hands.describe(call.name, input) });
+      deps.emit({ type: "state", state: "working" });
+      const handsResult = await deps.hands.run(call.name, input, signal);
+      results.push({ id: call.id, text: handsResult.text, isError: handsResult.isError });
+      continue;
+    }
     if (call.name !== "computer") {
       results.push({ id: call.id, text: UNKNOWN_TOOL, isError: true });
       failed = true;
@@ -462,6 +477,17 @@ export async function runComputerCalls(
   }
 
   return { results, images };
+}
+
+/** Argumentos JSON de una llamada como objeto. null si no son un objeto válido. */
+export function parseObjectArgs(argumentsJson: string): Record<string, unknown> | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(argumentsJson);
+  } catch {
+    return null;
+  }
+  return isRecord(value) ? value : null;
 }
 
 function parseCall(argumentsJson: string): { action: string; params: Record<string, unknown> } | null {

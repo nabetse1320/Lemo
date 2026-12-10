@@ -41,6 +41,22 @@ function sanitize(value: unknown): SecretsData {
     if (typeof tavily === "string" && tavily !== "") out.searchKeys = { tavily };
   }
   if (typeof value.hostId === "string" && value.hostId !== "") out.hostId = value.hostId;
+  const h = value.host;
+  if (isRecord(h)) {
+    const { address, port, hostId, hostName, deviceId, token, certPem, fingerprint256 } = h;
+    if (
+      typeof address === "string" && address !== "" &&
+      typeof port === "number" && Number.isInteger(port) && port > 0 && port < 65536 &&
+      typeof hostId === "string" && hostId !== "" &&
+      typeof hostName === "string" &&
+      typeof deviceId === "string" && deviceId !== "" &&
+      typeof token === "string" && token !== "" &&
+      typeof certPem === "string" && certPem !== "" &&
+      typeof fingerprint256 === "string" && fingerprint256 !== ""
+    ) {
+      out.host = { address, port, hostId, hostName, deviceId, token, certPem, fingerprint256 };
+    }
+  }
   if (typeof value.chatgptClientId === "string" && value.chatgptClientId !== "") {
     out.chatgptClientId = value.chatgptClientId;
   }

@@ -1,0 +1,214 @@
+// Configuración, clave de cifrado y certificado TLS de Lemo Host. Todo vive en la carpeta de datos.
+import { X509Certificate, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { hostname, networkInterfaces } from "node:os";
+import { join } from "node:path";
+import { generate } from "selfsigned";
+import { HOST_DEFAULT_PORT } from "../shared/host-protocol";
+import { dataHome, ensureDir, isRecord, isNotFound, log, writeFileAtomic } from "./util";
+
+export interface HostConfig {
+  hostId: string;
+  hostName: string;
+  port: number;
+  /** Herramientas de archivos y comandos activadas («lemo-host tools on»). Por defecto, no. */
+  tools: boolean;
+}
+
+export interface HostPaths {
+  home: string;
+  config: string;
+  key: string;
+  tlsDir: string;
+  keyPem: string;
+  certPem: string;
+  pairCode: string;
+  devices: string;
+  dataDir: string;
+  sessionsDir: string;
+  memories: string;
+}
+
+export interface HostContext {
+  paths: HostPaths;
+  config: HostConfig;
+  /** Puerto efectivo (LEMO_HOST_PORT si está definido; si no, el de config.json). */
+  port: number;
+  /** Clave de 32 bytes para cifrar los datos en reposo. */
+  key: Buffer;
+  tls: { key: string; cert: string };
+  /** Huella SHA-256 del certificado, formato "AB:CD:…". */
+  fingerprint: string;
+}
+
+export function hostPaths(home: string = dataHome()): HostPaths {
+  const dataDir = join(home, "data");
+  return {
+    home,
+    config: join(home, "config.json"),
+    key: join(home, "key.bin"),
+    tlsDir: join(home, "tls"),
+    keyPem: join(home, "tls", "key.pem"),
+    certPem: join(home, "tls", "cert.pem"),
+    pairCode: join(home, "pair-code.json"),
+    devices: join(home, "devices.json"),
+    dataDir,
+    sessionsDir: join(dataDir, "sessions"),
+    memories: join(dataDir, "memories.json"),
+  };
+}
+
+/** Puerto de escucha: LEMO_HOST_PORT tiene prioridad sobre config.json. */
+export function effectivePort(configPort: number): number {
+  const raw = process.env.LEMO_HOST_PORT?.trim();
+  if (!raw) return configPort;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error("LEMO_HOST_PORT debe ser un número de puerto entre 1 y 65535.");
+  }
+  return n;
+}
+
+/** Direcciones IPv4 de la red local (no internas). */
+export function lanAddresses(): string[] {
+  const out = new Set<string>();
+  for (const list of Object.values(networkInterfaces())) {
+    for (const a of list ?? []) {
+      const fam = a.family as unknown;
+      if ((fam === "IPv4" || fam === 4) && !a.internal) out.add(a.address);
+    }
+  }
+  return [...out];
+}
+
+function readOptional(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (err) {
+    if (isNotFound(err)) return undefined;
+    throw err;
+  }
+}
+
+function loadConfig(path: string): HostConfig | undefined {
+  const text = readOptional(path);
+  if (text === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.hostId !== "string" ||
+    typeof parsed.hostName !== "string" ||
+    typeof parsed.port !== "number"
+  ) {
+    throw new Error("config.json no es válido. Revísalo a mano: no se regenera para no perder el id del host.");
+  }
+  return { hostId: parsed.hostId, hostName: parsed.hostName, port: parsed.port, tools: parsed.tools === true };
+}
+
+/** Certificado autofirmado (10 años) con SAN: nombre del equipo, localhost, 127.0.0.1 y las IP locales. */
+export async function generateTls(hostName: string): Promise<{ key: string; cert: string }> {
+  const now = Date.now();
+  const notBefore = new Date(now - 24 * 60 * 60 * 1000); // margen por si el reloj del cliente va desfasado
+  const notAfter = new Date(now);
+  notAfter.setFullYear(notAfter.getFullYear() + 10);
+
+  // Nada de comas ni signos del DN en el nombre común.
+  const cn = hostName.replace(/[,=+<>#;"\\\r\n]/g, " ").trim() || "lemo-host";
+
+  const altNames: Array<{ type: 2; value: string } | { type: 7; ip: string }> = [
+    { type: 2, value: "localhost" },
+    { type: 7, ip: "127.0.0.1" },
+  ];
+  if (/^[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})*$/.test(hostName)) {
+    altNames.push({ type: 2, value: hostName });
+  }
+  for (const ip of lanAddresses()) altNames.push({ type: 7, ip });
+
+  const result = await generate([{ name: "commonName", value: `Lemo Host ${cn}` }], {
+    keyType: "ec",
+    curve: "P-256",
+    algorithm: "sha256",
+    notBeforeDate: notBefore,
+    notAfterDate: notAfter,
+    extensions: [
+      { name: "basicConstraints", cA: false, critical: true },
+      { name: "keyUsage", digitalSignature: true, critical: true },
+      { name: "extKeyUsage", serverAuth: true, clientAuth: true },
+      { name: "subjectAltName", altNames },
+    ],
+  });
+  return { key: result.private, cert: result.cert };
+}
+
+/** Prepara la carpeta de datos (config, clave y certificado) si falta algo. Es idempotente. */
+export async function initHost(home: string = dataHome()): Promise<HostContext> {
+  const paths = hostPaths(home);
+  ensureDir(paths.home);
+  ensureDir(paths.tlsDir);
+  ensureDir(paths.dataDir);
+
+  let config = loadConfig(paths.config);
+  if (!config) {
+    config = { hostId: randomUUID(), hostName: hostname() || "lemo-host", port: HOST_DEFAULT_PORT, tools: false };
+    await writeFileAtomic(paths.config, JSON.stringify(config, null, 2) + "\n");
+    log(`Configuración creada para «${config.hostName}».`);
+  }
+
+  let key: Buffer;
+  if (existsSync(paths.key)) {
+    key = readFileSync(paths.key);
+    if (key.length !== 32) {
+      throw new Error("La clave de cifrado (key.bin) no es válida. No se pueden leer los datos guardados.");
+    }
+  } else {
+    key = randomBytes(32);
+    await writeFileAtomic(paths.key, key);
+    log("Clave de cifrado creada.");
+  }
+
+  let keyPem = readOptional(paths.keyPem);
+  let certPem = readOptional(paths.certPem);
+  if (keyPem === undefined || certPem === undefined) {
+    const created = await generateTls(config.hostName);
+    await writeFileAtomic(paths.keyPem, created.key);
+    await writeFileAtomic(paths.certPem, created.cert);
+    keyPem = created.key;
+    certPem = created.cert;
+    log("Certificado TLS generado.");
+  }
+
+  return {
+    paths,
+    config,
+    port: effectivePort(config.port),
+    key,
+    tls: { key: keyPem, cert: certPem },
+    fingerprint: new X509Certificate(certPem).fingerprint256,
+  };
+}
+
+/** Lee `tools` de config.json en cada llamada (el servidor no hace falta reiniciarlo). Sin fichero o no válido → false. */
+export function readToolsEnabled(paths: HostPaths): boolean {
+  try {
+    const text = readOptional(paths.config);
+    if (text === undefined) return false;
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) && parsed.tools === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Cambia `tools` en config.json conservando el resto de campos. */
+export async function setToolsEnabled(paths: HostPaths, enabled: boolean): Promise<void> {
+  const text = readOptional(paths.config);
+  const parsed: unknown = text === undefined ? undefined : JSON.parse(text);
+  if (!isRecord(parsed)) throw new Error("config.json no es válido.");
+  parsed.tools = enabled;
+  await writeFileAtomic(paths.config, JSON.stringify(parsed, null, 2) + "\n");
+}
