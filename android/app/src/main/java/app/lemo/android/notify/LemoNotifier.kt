@@ -57,7 +57,7 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
     fun onEvent(live: LiveEvent) {
         when (val event = live.event) {
             is AgentEvent.Notification ->
-                if (!repo.isForeground && isRecent(live.at, System.currentTimeMillis())) {
+                if (!repo.isForeground && isRecent(live.at, repo.hostNow())) {
                     showNotice(live.sessionId, event)
                 }
             is AgentEvent.ApprovalRequest ->

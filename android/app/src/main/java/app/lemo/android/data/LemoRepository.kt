@@ -109,6 +109,17 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     /** La app está en primer plano (true) o en segundo plano (false). */
     val isForeground: Boolean get() = foreground
+
+    /**
+     * Diferencia entre el reloj del portátil y el del móvil (ms), medida con la cabecera Date de la
+     * conexión de eventos. Los «at» de los eventos son del reloj del portátil: para saber si un aviso
+     * es reciente hay que compararlos con hostNow(), no con el reloj del móvil (pueden ir desfasados).
+     */
+    @Volatile
+    private var hostClockOffsetMs = 0L
+
+    /** Hora actual según el reloj del portátil (estimada). */
+    fun hostNow(): Long = System.currentTimeMillis() + hostClockOffsetMs
     private var running = false
     private var source: EventSource? = null
     private var retryJob: Job? = null
@@ -312,6 +323,7 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         override fun onOpen(eventSource: EventSource, response: Response) {
             if (gen != generation) return
             attempt = 0
+            response.headers.getDate("Date")?.let { hostClockOffsetMs = it.time - System.currentTimeMillis() }
             _link.value = LinkState.Live
             if (addressCheckPending) {
                 addressCheckPending = false
