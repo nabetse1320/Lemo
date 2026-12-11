@@ -10,6 +10,7 @@ import type {
   BrainStatus,
   BrainErrorCode,
   ScheduledTask,
+  TaskRunsResponse,
   TasksResponse,
 } from "../../shared/host-protocol";
 
@@ -73,6 +74,10 @@ export interface IBrain {
   tasksDelete(id: string): Promise<void>;
   /** Ejecuta ahora sin cambiar el horario. Devuelve la conversación de la tarea; 409 busy si ya corre. */
   tasksRun(id: string): Promise<{ sessionId: string }>;
+  /** Historial de ejecuciones de una tarea (404 not_found si la tarea no existe). */
+  tasksRuns(id: string): TaskRunsResponse;
+  /** Bytes JPEG de una captura de una ejecución (404 not_found si no existe). */
+  tasksShot(id: string, runId: string, n: number): Promise<Buffer>;
   /** Detiene todo (al parar el servicio). */
   dispose(): void;
 }

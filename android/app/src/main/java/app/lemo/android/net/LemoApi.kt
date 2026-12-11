@@ -10,9 +10,18 @@ import app.lemo.android.protocol.PairRequest
 import app.lemo.android.protocol.PairResponse
 import app.lemo.android.protocol.PingResponse
 import app.lemo.android.protocol.SessionDetail
+import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionSummary
+import app.lemo.android.protocol.TaskPatch
+import app.lemo.android.protocol.TaskRun
+import app.lemo.android.protocol.TaskRunStarted
+import app.lemo.android.protocol.TaskRunsResponse
+import app.lemo.android.protocol.TasksResponse
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.ConnectException
+import java.net.URLEncoder
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -112,6 +121,75 @@ object LemoApi {
         execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/approval").post(payload.toRequestBody(jsonType)))
     }
 
+    // ---------- Tareas programadas e historial ----------
+
+    suspend fun listTasks(c: LemoConnection): TasksResponse =
+        decode(c, Request.Builder().get().url(c.baseUrl + "/v1/tasks"), TasksResponse.serializer())
+
+    /** Pausa o activa una tarea (PATCH). Devuelve la tarea ya actualizada. */
+    suspend fun setTaskEnabled(c: LemoConnection, id: String, enabled: Boolean): ScheduledTask {
+        val request = Request.Builder()
+            .url(taskUrl(c, id))
+            .patch(TaskPatch(enabled = enabled).toJson().toRequestBody(jsonType))
+        return decode(c, request, ScheduledTask.serializer())
+    }
+
+    suspend fun deleteTask(c: LemoConnection, id: String) {
+        execute(c, Request.Builder().url(taskUrl(c, id)).delete())
+    }
+
+    /** Ejecuta la tarea ya, sin cambiar su horario. Devuelve la conversación donde queda. */
+    suspend fun runTask(c: LemoConnection, id: String): String {
+        val request = Request.Builder().url(taskUrl(c, id) + "/run").post("{}".toRequestBody(jsonType))
+        return decode(c, request, TaskRunStarted.serializer()).sessionId
+    }
+
+    suspend fun taskRuns(c: LemoConnection, id: String): List<TaskRun> =
+        decode(
+            c,
+            Request.Builder().get().url(taskUrl(c, id) + "/runs"),
+            TaskRunsResponse.serializer(),
+        ).items
+
+    /** Captura JPEG de una ejecución. Máximo MAX_SHOT_BYTES; si es mayor, error. */
+    suspend fun taskShot(c: LemoConnection, id: String, runId: String, n: Int): ByteArray {
+        val url = taskUrl(c, id) + "/runs/" + pathSegment(runId) + "/shots/$n"
+        return fetchBytes(c, Request.Builder().get().url(url).header("Accept", "image/jpeg"), MAX_SHOT_BYTES)
+    }
+
+    private fun taskUrl(c: LemoConnection, id: String): String = c.baseUrl + "/v1/tasks/" + pathSegment(id)
+
+    /** Codifica un segmento de ruta (el id no puede romper la URL). */
+    private fun pathSegment(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    /** Como execute(), pero devuelve bytes y corta si el cuerpo supera `maxBytes`. */
+    private suspend fun fetchBytes(c: LemoConnection, builder: Request.Builder, maxBytes: Long): ByteArray =
+        withContext(Dispatchers.IO) {
+            c.token?.let { builder.header("Authorization", "Bearer $it") }
+            try {
+                c.client.newCall(builder.build()).execute().use { response ->
+                    if (!response.isSuccessful) throw httpError(response.code, response.body?.string().orEmpty())
+                    val body = response.body ?: throw LemoException("El portátil no envió la imagen.")
+                    if (body.contentLength() > maxBytes) throw LemoException(TOO_BIG)
+                    body.byteStream().use { readCapped(it, maxBytes) }
+                }
+            } catch (e: IOException) {
+                throw networkError(e)
+            }
+        }
+
+    private fun readCapped(input: InputStream, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (out.size().toLong() + read > maxBytes) throw LemoException(TOO_BIG)
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
     /** Ejecuta la petición con Bearer (si hay token) y devuelve el cuerpo si fue 2xx. */
     private suspend fun execute(c: LemoConnection, builder: Request.Builder): String =
         withContext(Dispatchers.IO) {
@@ -141,6 +219,11 @@ object LemoApi {
         }
     }
 }
+
+/** Tamaño máximo de una captura de tarea (JPEG). */
+private const val MAX_SHOT_BYTES = 2L * 1024 * 1024
+
+private const val TOO_BIG = "La captura es demasiado grande."
 
 /** Convierte una respuesta de error HTTP en LemoException con el mensaje del host. */
 internal fun httpError(status: Int, body: String): LemoException {

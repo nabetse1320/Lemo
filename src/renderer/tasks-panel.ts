@@ -1,8 +1,14 @@
 // Pestaña «Tareas» de Ajustes: las tareas programadas que ejecuta el portátil (Lemo Host). Se crean
 // hablando con Lemo; aquí se ven, se pausan, se ejecutan al momento o se borran.
-import type { ScheduledTask, TaskSchedule, TasksResponse } from "../shared/host-protocol";
+import type { ScheduledTask, TaskRun, TaskSchedule, TasksResponse } from "../shared/host-protocol";
 
 const REFRESH_MS = 20_000;
+/** Con el historial abierto y una ejecución en curso, se refresca más a menudo. */
+const REFRESH_RUNNING_MS = 5_000;
+/** Ejecuciones visibles antes de «Ver más». */
+const RUNS_PREVIEW = 5;
+/** Capturas en memoria (data URL); las imágenes no cambian, así que no caducan. */
+const SHOT_CACHE_MAX = 60;
 const DELETE_ARM_MS = 4_000;
 const WEEKDAYS_PLURAL = ["domingos", "lunes", "martes", "miércoles", "jueves", "viernes", "sábados"];
 const WEEKDAYS_SHORT = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"];
@@ -67,6 +73,29 @@ function whenText(ms: number): string {
   return `${WEEKDAYS_SHORT[d.getDay()]} ${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${time}`;
 }
 
+function durationText(ms: number): string {
+  const s = Math.max(1, Math.round(ms / 1000));
+  if (s < 60) return `${s} s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min`;
+  return `${Math.floor(m / 60)} h ${m % 60 ? `${m % 60} min` : ""}`.trim();
+}
+
+const RUN_STATUS: Record<TaskRun["status"], string> = {
+  running: "En curso",
+  ok: "Bien",
+  error: "Falló",
+  skipped: "No se hizo",
+};
+
+interface ShotRef {
+  taskId: string;
+  runId: string;
+  n: number;
+  label: string;
+  at: number;
+}
+
 export class TasksPanel {
   readonly el: HTMLElement;
   private readonly listEl: HTMLElement;
@@ -82,8 +111,16 @@ export class TasksPanel {
   private armedDelete: string | null = null;
   private armTimer: number | null = null;
   private seq = 0;
+  /** Tareas con el historial desplegado, y sus ejecuciones ya cargadas. */
+  private readonly openHistory = new Set<string>();
+  private readonly showAllRuns = new Set<string>();
+  private readonly runs = new Map<string, TaskRun[] | "loading" | { error: string }>();
+  private readonly shotCache = new Map<string, Promise<string>>();
+  private viewer: { el: HTMLElement; shots: ShotRef[]; index: number; onKey: (e: KeyboardEvent) => void } | null = null;
 
-  constructor(private readonly hooks: { goToStorage: () => void }) {
+  constructor(
+    private readonly hooks: { goToStorage: () => void; openSession: (id: string) => void },
+  ) {
     this.el = make("div", "tasks-panel");
     this.introEl = make("div", "tasks-intro");
     this.introEl.append(
@@ -127,14 +164,27 @@ export class TasksPanel {
   show(): void {
     this.visible = true;
     void this.refresh();
-    if (this.timer === null) this.timer = window.setInterval(() => void this.refresh(), REFRESH_MS);
+    this.schedule();
   }
 
   hide(): void {
     this.visible = false;
-    if (this.timer !== null) window.clearInterval(this.timer);
+    if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
     this.disarm();
+    this.closeViewer();
+  }
+
+  /** Próximo refresco: cada 20 s, o cada 5 s si hay una ejecución en curso a la vista. */
+  private schedule(): void {
+    if (this.timer !== null) window.clearTimeout(this.timer);
+    this.timer = null;
+    if (!this.visible) return;
+    const running = (this.data?.items ?? []).some((t) => t.running && this.openHistory.has(t.id));
+    this.timer = window.setTimeout(() => {
+      this.timer = null;
+      void this.refresh().finally(() => this.schedule());
+    }, running ? REFRESH_RUNNING_MS : REFRESH_MS);
   }
 
   private async refresh(): Promise<void> {
@@ -146,6 +196,11 @@ export class TasksPanel {
       this.data = data;
       this.loaded = true;
       this.setStatus("", false);
+      const ids = new Set(data.items.map((t) => t.id));
+      for (const id of [...this.openHistory]) {
+        if (ids.has(id)) void this.loadRuns(id);
+        else this.openHistory.delete(id);
+      }
     } catch (err) {
       if (seq !== this.seq) return;
       this.loaded = true;
@@ -238,10 +293,237 @@ export class TasksPanel {
     del.type = "button";
     del.disabled = busy;
     del.addEventListener("click", () => this.onDelete(t));
-    actions.append(run, del);
+    const open = this.openHistory.has(t.id);
+    const hist = make("button", `btn btn-small btn-ghost task-history-btn interactive${open ? " is-open" : ""}`, "Historial");
+    hist.type = "button";
+    hist.setAttribute("aria-expanded", String(open));
+    hist.addEventListener("click", () => this.toggleHistory(t.id));
+    actions.append(run, del, hist);
     nodes.push(actions);
+    if (open) nodes.push(this.history(t));
     card.append(...nodes);
     return card;
+  }
+
+  // ---------- Historial ----------
+
+  private toggleHistory(id: string): void {
+    if (this.openHistory.has(id)) {
+      this.openHistory.delete(id);
+      this.showAllRuns.delete(id);
+    } else {
+      this.openHistory.add(id);
+      if (!this.runs.has(id)) this.runs.set(id, "loading");
+      void this.loadRuns(id);
+    }
+    this.render();
+    this.schedule();
+  }
+
+  private async loadRuns(id: string): Promise<void> {
+    try {
+      const res = await window.lemo.taskRuns(id);
+      this.runs.set(id, res.items);
+    } catch (err) {
+      // Si ya había datos, se conservan: un fallo puntual no vacía el historial.
+      if (!Array.isArray(this.runs.get(id))) this.runs.set(id, { error: errorText(err) });
+    }
+    if (this.openHistory.has(id)) this.render();
+  }
+
+  private history(t: ScheduledTask): HTMLElement {
+    const box = make("div", "task-history");
+    const data = this.runs.get(t.id);
+    if (data === undefined || data === "loading") {
+      box.append(make("p", "hint", "Cargando el historial…"));
+      return box;
+    }
+    if (!Array.isArray(data)) {
+      box.append(make("p", "hint is-bad", data.error));
+      return box;
+    }
+    if (data.length === 0) {
+      box.append(make("p", "hint", "Aún no se ha ejecutado. Pulsa «Ejecutar ahora» para probarla."));
+      return box;
+    }
+    const all = this.showAllRuns.has(t.id);
+    const visible = all ? data : data.slice(0, RUNS_PREVIEW);
+    const list = make("ol", "run-list");
+    list.setAttribute("aria-label", `Ejecuciones de «${t.title}»`);
+    for (const r of visible) list.append(this.runItem(t, r));
+    box.append(list);
+    if (!all && data.length > RUNS_PREVIEW) {
+      const more = make("button", "btn btn-small btn-ghost run-more interactive", `Ver las ${data.length} ejecuciones`);
+      more.type = "button";
+      more.addEventListener("click", () => {
+        this.showAllRuns.add(t.id);
+        this.render();
+      });
+      box.append(more);
+    }
+    return box;
+  }
+
+  private runItem(t: ScheduledTask, r: TaskRun): HTMLElement {
+    const li = make("li", `run is-${r.status}`);
+    const head = make("p", "run-head");
+    const dot = make("span", "run-dot");
+    dot.setAttribute("aria-hidden", "true");
+    const status = make("span", "run-status", RUN_STATUS[r.status]);
+    const bits = [whenText(r.startedAt)];
+    if (r.trigger === "manual") bits.push("a mano");
+    if (r.endedAt !== null && r.status !== "skipped") bits.push(durationText(r.endedAt - r.startedAt));
+    if (r.notified) bits.push("te avisó");
+    head.append(dot, status, make("span", "run-when", ` · ${bits.join(" · ")}`));
+    li.append(head);
+
+    if (r.summary) {
+      const sum = make("p", "run-summary", r.summary);
+      sum.title = r.summary;
+      li.append(sum);
+    } else if (r.status === "running") {
+      li.append(make("p", "run-summary", r.actions.at(-1) ? `${r.actions.at(-1)}…` : "Empezando…"));
+    }
+
+    if (r.shots.length > 0) {
+      const strip = make("div", "run-shots");
+      const refs: ShotRef[] = r.shots.map((sh) => ({ taskId: t.id, runId: r.id, n: sh.n, label: sh.label, at: sh.at }));
+      refs.forEach((ref, i) => {
+        const btn = make("button", "run-shot interactive");
+        btn.type = "button";
+        btn.title = ref.label || "Ver captura";
+        btn.setAttribute("aria-label", `Ver captura ${i + 1} de ${refs.length}${ref.label ? `: ${ref.label}` : ""}`);
+        const img = make("img");
+        img.alt = "";
+        img.decoding = "async";
+        btn.append(img);
+        void this.shot(ref).then(
+          (url) => {
+            img.src = url;
+            btn.classList.add("is-loaded");
+          },
+          () => btn.classList.add("is-broken"),
+        );
+        btn.addEventListener("click", () => this.openViewer(refs, i));
+        strip.append(btn);
+      });
+      li.append(strip);
+    }
+
+    const foot = make("div", "run-foot");
+    if (r.actions.length > 0) {
+      const steps = make("details", "run-steps");
+      const summary = make("summary", "interactive", r.actions.length === 1 ? "1 paso" : `${r.actions.length} pasos`);
+      const ol = make("ol");
+      for (const a of r.actions) ol.append(make("li", "", a));
+      steps.append(summary, ol);
+      foot.append(steps);
+    }
+    if (r.sessionId) {
+      const id = r.sessionId;
+      const link = make("button", "link-btn interactive", "Abrir conversación");
+      link.type = "button";
+      link.addEventListener("click", () => this.hooks.openSession(id));
+      foot.append(link);
+    }
+    if (foot.childElementCount > 0) li.append(foot);
+    return li;
+  }
+
+  private shot(ref: ShotRef): Promise<string> {
+    const key = `${ref.taskId}/${ref.runId}/${ref.n}`;
+    let p = this.shotCache.get(key);
+    if (!p) {
+      p = window.lemo.taskShot(ref.taskId, ref.runId, ref.n);
+      p.catch(() => this.shotCache.delete(key));
+      this.shotCache.set(key, p);
+      while (this.shotCache.size > SHOT_CACHE_MAX) {
+        const oldest = this.shotCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.shotCache.delete(oldest);
+      }
+    }
+    return p;
+  }
+
+  // ---------- Visor de capturas ----------
+
+  private openViewer(shots: ShotRef[], index: number): void {
+    this.closeViewer();
+    const el = make("div", "shot-viewer interactive");
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-label", "Captura de la ejecución");
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") this.closeViewer();
+      else if (e.key === "ArrowLeft") this.stepViewer(-1);
+      else if (e.key === "ArrowRight") this.stepViewer(1);
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    el.addEventListener("click", (e) => {
+      if (e.target === el) this.closeViewer();
+    });
+    document.addEventListener("keydown", onKey, true);
+    this.viewer = { el, shots, index, onKey };
+    // Dentro de la tarjeta de Lemo (la ventana es transparente alrededor).
+    (this.el.closest(".chat-panel") ?? document.body).append(el);
+    this.paintViewer();
+  }
+
+  private stepViewer(delta: number): void {
+    if (!this.viewer) return;
+    const next = this.viewer.index + delta;
+    if (next < 0 || next >= this.viewer.shots.length) return;
+    this.viewer.index = next;
+    this.paintViewer();
+  }
+
+  private paintViewer(): void {
+    const v = this.viewer;
+    if (!v) return;
+    const ref = v.shots[v.index];
+    if (!ref) return;
+    const frame = make("div", "shot-frame");
+    const img = make("img");
+    img.alt = ref.label || "Captura";
+    frame.append(img);
+    void this.shot(ref).then(
+      (url) => {
+        if (this.viewer === v && v.shots[v.index] === ref) img.src = url;
+      },
+      () => frame.replaceChildren(make("p", "hint", "No se pudo cargar la captura.")),
+    );
+    const bar = make("div", "shot-bar");
+    const prev = make("button", "btn btn-small btn-ghost interactive", "‹");
+    prev.type = "button";
+    prev.setAttribute("aria-label", "Anterior");
+    prev.disabled = v.index === 0;
+    prev.addEventListener("click", () => this.stepViewer(-1));
+    const next = make("button", "btn btn-small btn-ghost interactive", "›");
+    next.type = "button";
+    next.setAttribute("aria-label", "Siguiente");
+    next.disabled = v.index === v.shots.length - 1;
+    next.addEventListener("click", () => this.stepViewer(1));
+    const caption = make("p", "shot-caption");
+    caption.append(
+      make("span", "shot-label", ref.label || "Captura"),
+      make("span", "shot-meta", ` · ${whenText(ref.at)} · ${v.index + 1}/${v.shots.length}`),
+    );
+    const close = make("button", "btn btn-small interactive", "Cerrar");
+    close.type = "button";
+    close.addEventListener("click", () => this.closeViewer());
+    bar.append(prev, caption, next, close);
+    v.el.replaceChildren(frame, bar);
+    close.focus();
+  }
+
+  private closeViewer(): void {
+    if (!this.viewer) return;
+    document.removeEventListener("keydown", this.viewer.onKey, true);
+    this.viewer.el.remove();
+    this.viewer = null;
   }
 
   private async setEnabled(t: ScheduledTask, enabled: boolean): Promise<void> {
@@ -254,7 +536,10 @@ export class TasksPanel {
   private async runNow(t: ScheduledTask): Promise<void> {
     await this.mutate(t.id, async () => {
       await window.lemo.runTask(t.id);
-      this.setStatus(`Ejecutando «${t.title}». El resultado queda en su conversación.`, false);
+      this.setStatus(`Ejecutando «${t.title}». Míralo en su historial.`, false);
+      // Se despliega el historial para ver la ejecución en curso (con sus capturas al momento).
+      this.openHistory.add(t.id);
+      void this.loadRuns(t.id).finally(() => this.schedule());
     });
   }
 
@@ -272,6 +557,8 @@ export class TasksPanel {
     this.disarm();
     void this.mutate(t.id, async () => {
       await window.lemo.deleteTask(t.id);
+      this.openHistory.delete(t.id);
+      this.runs.delete(t.id);
       this.setStatus(`«${t.title}» borrada. Su conversación se conserva.`, false);
     });
   }

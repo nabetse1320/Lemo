@@ -1,6 +1,6 @@
 // Contrato compartido entre main, preload y renderer. No importar electron aquí.
 
-import type { BrainStatus, PairCodeResponse, ScheduledTask, TaskPatch, TasksResponse } from "./host-protocol";
+import type { BrainStatus, PairCodeResponse, ScheduledTask, TaskPatch, TaskRunsResponse, TasksResponse } from "./host-protocol";
 
 export type CharacterState =
   | "idle" // reposo, respirando/parpadeando
@@ -745,6 +745,10 @@ export interface LemoAPI {
   deleteTask(id: string): Promise<void>;
   /** Ejecuta una tarea ahora, sin cambiar su horario. Devuelve la conversación donde corre. */
   runTask(id: string): Promise<{ sessionId: string }>;
+  /** Historial de ejecuciones de una tarea (más reciente primero). Rechaza si no hay host o la tarea no existe. */
+  taskRuns(id: string): Promise<TaskRunsResponse>;
+  /** Captura JPEG de una ejecución como data URL («data:image/jpeg;base64,…», máx. 2 MB). */
+  taskShot(id: string, runId: string, n: number): Promise<string>;
   /**
    * Descarga a este PC un archivo compartido en el chat: abre el diálogo de guardar (por defecto en
    * Descargas con su nombre) y lo copia desde el host (por streaming) o desde este PC.
@@ -845,6 +849,8 @@ export const IPC = {
   tasksUpdate: "lemo:tasks-update", // invoke(id, patch) -> ScheduledTask
   tasksDelete: "lemo:tasks-delete", // invoke(id)
   tasksRun: "lemo:tasks-run", // invoke(id) -> { sessionId }
+  tasksRuns: "lemo:tasks-runs", // invoke(id) -> TaskRunsResponse
+  tasksShot: "lemo:tasks-shot", // invoke(id, runId, n) -> string (data URL JPEG)
   downloadSharedFile: "lemo:download-shared-file", // invoke(id) -> DownloadResult
   openDownloadedFile: "lemo:open-downloaded-file", // invoke(path)
   showDownloadedFile: "lemo:show-downloaded-file", // invoke(path)

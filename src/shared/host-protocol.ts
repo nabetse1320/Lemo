@@ -711,3 +711,52 @@ export interface TaskCreate {
 }
 
 export type TaskPatch = Partial<TaskCreate>;
+
+// ---------- Historial de ejecuciones (fase 6) ----------
+// El host guarda las últimas MAX_TASK_RUNS ejecuciones de cada tarea (también las omitidas o que no
+// pudieron empezar) en ~/.lemo-host/task-runs/<taskId>.json, y hasta MAX_RUN_SHOTS capturas por
+// ejecución (JPEG de la vista previa remote_screen que emite el navegador o la pantalla durante esa
+// ejecución) en ~/.lemo-host/task-runs/<taskId>/<runId>-<n>.jpg. Si hay más, se conservan la primera y
+// las últimas. Borrar la tarea borra su historial. Cada cambio publica tasks_changed.
+//   GET /v1/tasks/:id/runs                  → TaskRunsResponse (más reciente primero)
+//   GET /v1/tasks/:id/runs/:runId/shots/:n  → 200 image/jpeg (n = TaskRunShot.n); 404 si no existe
+export const MAX_TASK_RUNS = 20;
+export const MAX_RUN_SHOTS = 8;
+
+export interface TaskRunShot {
+  /** Índice estable dentro de la ejecución (0, 1, 2…; puede tener huecos si se descartaron). */
+  n: number;
+  /** Epoch ms (reloj del host). */
+  at: number;
+  /** Lo que estaba haciendo Lemo (última etiqueta de acción antes de la captura), p. ej. «Abriendo example.com». */
+  label: string;
+  width: number;
+  height: number;
+}
+
+export interface TaskRun {
+  id: string;
+  taskId: string;
+  /** scheduled = por horario; manual = «Ejecutar ahora». */
+  trigger: "scheduled" | "manual";
+  startedAt: number;
+  /** null mientras se ejecuta. */
+  endedAt: number | null;
+  status: "running" | "ok" | "error" | "skipped";
+  /**
+   * Resumen en español (máx. 400 caracteres): el inicio de la respuesta final si fue bien, o el
+   * motivo si falló o se omitió.
+   */
+  summary: string;
+  /** true si se envió un aviso al móvil en esta ejecución. */
+  notified: boolean;
+  /** Conversación donde quedó (null si no llegó a empezar). */
+  sessionId: string | null;
+  /** Acciones que hizo (etiquetas, en orden; máx. 30, se conservan las últimas). */
+  actions: string[];
+  shots: TaskRunShot[];
+}
+
+export interface TaskRunsResponse {
+  items: TaskRun[];
+}

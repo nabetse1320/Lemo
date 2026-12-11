@@ -22,9 +22,12 @@ import app.lemo.android.protocol.LemoJson
 import app.lemo.android.protocol.PairLink
 import app.lemo.android.protocol.PairRequest
 import app.lemo.android.protocol.ReconnectBackoff
+import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.SessionSummary
 import app.lemo.android.protocol.SharedFile
+import app.lemo.android.protocol.TaskRun
+import app.lemo.android.protocol.TasksResponse
 import app.lemo.android.protocol.isIpv4
 import app.lemo.android.protocol.normalizeFingerprint
 import app.lemo.android.protocol.normalizePairCode
@@ -84,6 +87,15 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
     private val appContext = context.applicationContext
     private val store = SecureStore(appContext)
     private val downloader = FileDownloader(appContext)
+
+    /**
+     * Capturas de tareas ya descargadas (JPEG crudo, no decodificado: pesa mucho menos). Las menos
+     * usadas recientemente salen primero. Clave "taskId/runId/n". Se vacía al emparejar o desemparejar.
+     */
+    private val shotCache = object : LinkedHashMap<String, ByteArray>(SHOT_CACHE_SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
+            size > SHOT_CACHE_SIZE
+    }
 
     private val _config = MutableStateFlow(loadConfig())
 
@@ -223,6 +235,7 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         stopEvents()
         store.put(CONFIG_KEY, LemoJson.encodeToString(HostConfig.serializer(), config))
         cursor.reset()
+        clearShotCache()
         _config.value = config
         startEvents()
         config
@@ -259,6 +272,36 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
     /** Descarga un archivo compartido a Descargas (o a la carpeta privada en Android 8-9). */
     suspend fun download(file: SharedFile, onProgress: (Float) -> Unit): SavedFile =
         authed { downloader.download(it, file, onProgress) }
+
+    // ---------- Tareas programadas ----------
+
+    suspend fun listTasks(): TasksResponse = authed { LemoApi.listTasks(it) }
+
+    suspend fun setTaskEnabled(id: String, enabled: Boolean): ScheduledTask =
+        authed { LemoApi.setTaskEnabled(it, id, enabled) }
+
+    suspend fun deleteTask(id: String) = authed { LemoApi.deleteTask(it, id) }
+
+    /** Ejecuta la tarea ya (sin cambiar su horario). Devuelve la conversación donde queda. 409 = ocupado. */
+    suspend fun runTask(id: String): String = authed { LemoApi.runTask(it, id) }
+
+    suspend fun taskRuns(id: String): List<TaskRun> = authed { LemoApi.taskRuns(it, id) }
+
+    /**
+     * Captura JPEG de una ejecución. Pasa por la caché LRU: una captura ya descargada no vuelve a
+     * pedirse. La decodificación a imagen la hace quien la muestra (fuera del hilo principal).
+     */
+    suspend fun taskShot(taskId: String, runId: String, n: Int): ByteArray {
+        val key = "$taskId/$runId/$n"
+        synchronized(shotCache) { shotCache[key] }?.let { return it }
+        val bytes = authed { LemoApi.taskShot(it, taskId, runId, n) }
+        synchronized(shotCache) { shotCache[key] = bytes }
+        return bytes
+    }
+
+    private fun clearShotCache() {
+        synchronized(shotCache) { shotCache.clear() }
+    }
 
     // ---------- Flujo de eventos (SSE) ----------
 
@@ -494,6 +537,7 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         store.remove(CONFIG_KEY)
         cursor.reset()
         clientCache = null
+        clearShotCache()
         _config.value = null
     }
 
@@ -528,6 +572,9 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         const val NOT_REACHABLE =
             "No llego al portátil. Comprueba que estás en la misma red o que Tailscale está activo en el móvil."
         const val FINGERPRINT_MISMATCH = "La huella no coincide: ese código no es de tu portátil."
+
+        /** Capturas de tareas guardadas en memoria (cada una es un JPEG, ver taskShot). */
+        const val SHOT_CACHE_SIZE = 24
     }
 }
 

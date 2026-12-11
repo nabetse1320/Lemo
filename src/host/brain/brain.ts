@@ -13,6 +13,7 @@ import {
   type BrainSettingsPatch,
   type BrainStatus,
   type ScheduledTask,
+  type TaskRunsResponse,
   type TasksResponse,
 } from "../../shared/host-protocol";
 import {
@@ -42,6 +43,7 @@ import { SerialQueue, log as defaultLog } from "../util";
 import { hostTimeZone, localClock, localDateTime } from "../tasks/schedule";
 import type { TaskRunner, TaskRunOutcome, TaskRunStart, TaskScheduler } from "../tasks/scheduler";
 import { TaskStore } from "../tasks/store";
+import { TaskRunLog } from "../tasks/runs";
 import {
   BrainConfigStore,
   canAuthenticate,
@@ -175,6 +177,8 @@ export class Brain implements IBrain, TaskRunner {
   readonly events = new AgentEvents();
   /** Tareas programadas (tasks.json). El planificador lo usa directamente. */
   readonly taskStore: TaskStore;
+  /** Historial de ejecuciones de las tareas (task-runs/). El planificador lo usa directamente. */
+  readonly taskRuns: TaskRunLog;
   private readonly config: BrainConfigStore;
   private readonly memory: HostMemory;
   private readonly client: HostClient;
@@ -200,6 +204,12 @@ export class Brain implements IBrain, TaskRunner {
     this.taskStore = new TaskStore(join(opts.paths.home, "tasks.json"), this.log);
     this.taskStore.load();
     this.taskStore.subscribe(() => this.events.publish("", { type: "tasks_changed" }));
+    this.taskRuns = new TaskRunLog(join(opts.paths.home, "task-runs"), this.log, {
+      onChange: () => this.events.publish("", { type: "tasks_changed" }),
+    });
+    this.taskRuns.load();
+    // Acciones y capturas de las ejecuciones: se leen del mismo flujo de eventos que ven los clientes.
+    this.events.subscribe(undefined, undefined, (env) => this.taskRuns.observe(env.sessionId, env.event));
     this.tasksTool = new HostTasks(this.localTasksBackend());
     this.memory = new HostMemory(opts.storage.collection("memories"));
     // Bucle local: las manos y la pantalla del host usan las rutas HTTPS del propio servicio.
@@ -371,8 +381,21 @@ export class Brain implements IBrain, TaskRunner {
     return this.taskStore.update(id, raw);
   }
 
-  tasksDelete(id: string): Promise<void> {
-    return this.taskStore.remove(id);
+  async tasksDelete(id: string): Promise<void> {
+    await this.taskStore.remove(id);
+    this.taskRuns.forget(id);
+  }
+
+  /** Historial de ejecuciones de una tarea, más reciente primero. 404 si la tarea no existe. */
+  tasksRuns(id: string): TaskRunsResponse {
+    this.taskStore.find(id);
+    return { items: this.taskRuns.list(id) };
+  }
+
+  /** Bytes JPEG de una captura de una ejecución. 404 si la tarea, la ejecución o la captura no existen. */
+  async tasksShot(id: string, runId: string, n: number): Promise<Buffer> {
+    this.taskStore.find(id);
+    return this.taskRuns.readShot(id, runId, n);
   }
 
   async tasksRun(id: string): Promise<{ sessionId: string }> {

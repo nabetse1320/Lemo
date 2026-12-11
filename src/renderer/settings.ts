@@ -37,6 +37,8 @@ export interface SettingsHooks {
   onClose(): void;
   /** Se guardaron ajustes o cambió el estado de acceso (OAuth, claves). */
   onSaved(settings: PublicSettings): void;
+  /** Abrir una conversación guardada (p. ej. la de una tarea programada). */
+  onOpenSession(id: string): void;
 }
 
 /** Motores de reconocimiento de voz, con su descripción para elegir. */
@@ -1093,7 +1095,10 @@ export class SettingsPanel {
     this.saveBtn.type = "submit";
     footer.append(statusGroup, this.saveBtn);
 
-    this.tasks = new TasksPanel({ goToStorage: () => this.selectTab("memory", false) });
+    this.tasks = new TasksPanel({
+      goToStorage: () => this.selectTab("memory", false),
+      openSession: (id) => this.hooks.onOpenSession(id),
+    });
     const tasksPanel = this.panel("tasks", this.tasks.el);
     body.append(aiPanel, memoryPanel, tasksPanel, internetPanel, voicePanel, generalPanel);
     form.append(body, footer);

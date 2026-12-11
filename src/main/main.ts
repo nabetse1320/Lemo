@@ -62,6 +62,7 @@ import type {
   ScheduledTask,
   TaskCreate,
   TaskPatch,
+  TaskRunsResponse,
   TasksResponse,
 } from "../shared/host-protocol";
 
@@ -1422,6 +1423,16 @@ function registerIpc(): void {
     const client = requireBrainClient();
     bumpActivity();
     return client.runTask(id);
+  });
+  handleIpc(IPC.tasksRuns, (id: unknown): Promise<TaskRunsResponse> => {
+    if (typeof id !== "string" || id === "") throw new Error("Tarea no válida.");
+    return requireBrainClient().taskRuns(id);
+  });
+  handleIpc(IPC.tasksShot, (id: unknown, runId: unknown, n: unknown): Promise<string> => {
+    if (typeof id !== "string" || id === "") throw new Error("Tarea no válida.");
+    if (typeof runId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(runId)) throw new Error("Ejecución no válida.");
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0) throw new Error("Captura no válida.");
+    return requireBrainClient().taskShot(id, runId, n);
   });
 
   // Código para emparejar un móvil. Se comprueba la huella fijada antes de mostrarlo.

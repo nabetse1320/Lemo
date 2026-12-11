@@ -355,6 +355,15 @@ export class ChatPanel implements VoiceUi, CallUi {
         this.updateActive(s);
         this.hooks.onSettingsSaved(s);
       },
+      onOpenSession: (id) => {
+        void window.lemo.openSession(id).then(
+          (session) => {
+            this.hideSettings();
+            this.loadSession(session);
+          },
+          (err: unknown) => this.showNotice(`No se pudo abrir la conversación: ${cleanErrorText(err)}`),
+        );
+      },
     });
 
     this.sessions = new SessionsPanel({

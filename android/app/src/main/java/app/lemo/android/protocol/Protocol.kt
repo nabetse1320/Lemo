@@ -166,3 +166,103 @@ data class SharedFile(
     val path: String,
     val hostName: String? = null,
 )
+
+// ---------- Tareas programadas y avisos (fase 5) ----------
+
+/**
+ * Horario de una tarea. Es una sola clase con campos opcionales (no una jerarquía) para que un tipo
+ * nuevo del host no rompa la lista: `kind` es once, daily, interval… y lo demás depende de él.
+ * - once: `at` = "YYYY-MM-DDTHH:MM" (hora local del portátil).
+ * - daily: `time` = "HH:MM"; `days` opcional (0 = domingo … 6 = sábado).
+ * - interval: `minutes`.
+ */
+@Serializable
+data class TaskSchedule(
+    val kind: String = "",
+    val at: String? = null,
+    val time: String? = null,
+    val days: List<Int>? = null,
+    val minutes: Int? = null,
+)
+
+/** Tarea programada (GET /v1/tasks). Los estados van como texto para tolerar valores nuevos. */
+@Serializable
+data class ScheduledTask(
+    val id: String,
+    val title: String = "",
+    val prompt: String = "",
+    val schedule: TaskSchedule = TaskSchedule(),
+    /** "auto" (solo si hay algo que contar) o "always". */
+    val notify: String = "auto",
+    val enabled: Boolean = true,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    /** Próxima ejecución (epoch ms) o null si está en pausa o ya se hizo. */
+    val nextRunAt: Long? = null,
+    val lastRunAt: Long? = null,
+    /** "ok", "error", "skipped" o null. */
+    val lastStatus: String? = null,
+    /** Motivo en español si lastStatus es error o skipped. */
+    val lastError: String? = null,
+    /** Conversación de la tarea (null hasta la primera ejecución). */
+    val sessionId: String? = null,
+    val running: Boolean = false,
+)
+
+/** Respuesta de GET /v1/tasks. `timeZone` (IANA) y `now` ("YYYY-MM-DDTHH:MM") son la hora del portátil. */
+@Serializable
+data class TasksResponse(
+    val items: List<ScheduledTask> = emptyList(),
+    val timeZone: String = "",
+    val now: String = "",
+    val weekday: Int = 0,
+)
+
+/** Cuerpo de PATCH /v1/tasks/:id. Solo se envía lo que está puesto (un null no se escribe). */
+@Serializable
+data class TaskPatch(val enabled: Boolean? = null) {
+    fun toJson(): String = LemoJson.encodeToString(serializer(), this)
+}
+
+/** Respuesta de POST /v1/tasks/:id/run: la conversación donde queda la ejecución. */
+@Serializable
+data class TaskRunStarted(val sessionId: String = "")
+
+// ---------- Historial de ejecuciones (fase 6) ----------
+
+/** Captura de una ejecución. Se pide con GET /v1/tasks/:id/runs/:runId/shots/:n (image/jpeg). */
+@Serializable
+data class TaskRunShot(
+    /** Índice estable dentro de la ejecución; puede tener huecos. */
+    val n: Int,
+    val at: Long = 0L,
+    /** Lo que estaba haciendo Lemo, p. ej. «Abriendo example.com». */
+    val label: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+)
+
+/** Una ejecución de una tarea. `status` es "running" mientras se ejecuta. */
+@Serializable
+data class TaskRun(
+    val id: String,
+    val taskId: String = "",
+    /** "scheduled" (por horario) o "manual" (Ejecutar ahora). */
+    val trigger: String = "scheduled",
+    val startedAt: Long = 0L,
+    /** null mientras se ejecuta. */
+    val endedAt: Long? = null,
+    /** "running", "ok", "error" o "skipped". */
+    val status: String = "",
+    /** Resumen en español (máx. 400 caracteres). */
+    val summary: String = "",
+    /** true si se envió un aviso al móvil en esta ejecución. */
+    val notified: Boolean = false,
+    val sessionId: String? = null,
+    val actions: List<String> = emptyList(),
+    val shots: List<TaskRunShot> = emptyList(),
+)
+
+/** Respuesta de GET /v1/tasks/:id/runs (más reciente primero). */
+@Serializable
+data class TaskRunsResponse(val items: List<TaskRun> = emptyList())

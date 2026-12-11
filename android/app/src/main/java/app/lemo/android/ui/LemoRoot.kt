@@ -44,6 +44,8 @@ fun LemoRoot(vm: AppViewModel) {
                 Screen.Pairing -> PairingScreen(vm)
                 Screen.Sessions -> SessionsScreen(vm)
                 Screen.Chat -> ChatScreen(vm)
+                Screen.Tasks -> TasksScreen(vm)
+                Screen.TaskDetail -> TaskDetailScreen(vm)
             }
         }
         SnackbarHost(

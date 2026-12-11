@@ -78,7 +78,7 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            .setContentIntent(openAppIntent(sessionId))
+            .setContentIntent(if (event.taskId.isNotEmpty()) openTaskIntent(event.taskId) else openAppIntent(sessionId))
             .build()
         post(TAG_NOTICE + event.id, NOTICE_ID, notification)
     }
@@ -119,6 +119,19 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
         return PendingIntent.getActivity(
             app,
             sessionId.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /** Abre la app en el detalle de la tarea (aviso de una tarea programada). */
+    private fun openTaskIntent(taskId: String): PendingIntent {
+        val intent = Intent(app, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_OPEN_TASK, taskId)
+        }
+        return PendingIntent.getActivity(
+            app,
+            "task:$taskId".hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )

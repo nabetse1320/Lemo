@@ -202,6 +202,11 @@ fun SessionsScreen(vm: AppViewModel) {
                         }
                     }
 
+                    // Tareas programadas del portátil (lista, historial y capturas).
+                    item(key = "tasks") {
+                        TasksEntry(onClick = vm::openTasks)
+                    }
+
                     if (ui.items.isNotEmpty()) {
                         item(key = "heading") {
                             Text(

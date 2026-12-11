@@ -12,6 +12,35 @@ const DEFAULT_HOST_NAME = "Lemo Host";
 const PC_UNAVAILABLE_TEXT = "Ahora trabajo desde el portátil: no puedo usar tu PC desde aquí.";
 const NO_HOST_SCREEN_TEXT = "no hay un Lemo Host emparejado.";
 
+
+/**
+ * Etiqueta en español cuando no hay pantalla del PC que la describa (cerebro del portátil): sale en el
+ * chat y en el historial de las tareas. Sin coordenadas ni texto tecleado.
+ */
+const HOST_ONLY_LABELS: Record<string, string> = {
+  screenshot: "Mirando la pantalla",
+  zoom: "Haciendo zoom",
+  left_click: "Haciendo clic",
+  right_click: "Haciendo clic derecho",
+  middle_click: "Haciendo clic central",
+  double_click: "Haciendo doble clic",
+  triple_click: "Haciendo triple clic",
+  left_click_drag: "Arrastrando el mouse",
+  mouse_move: "Moviendo el mouse",
+  left_mouse_down: "Manteniendo presionado el botón izquierdo",
+  left_mouse_up: "Soltando el botón izquierdo",
+  cursor_position: "Consultando la posición del cursor",
+  scroll: "Desplazando la pantalla",
+  type: "Escribiendo",
+  key: "Pulsando teclas",
+  hold_key: "Manteniendo una tecla",
+  wait: "Esperando",
+};
+
+function hostOnlyLabel(name: string): string {
+  return HOST_ONLY_LABELS[name] ?? `Acción: ${name}`;
+}
+
 export class ScreenRouter implements IScreenRouter {
   private tgt: ScreenTarget = "pc";
   /** Último estado de la pantalla del host (reset o use_screen). */
@@ -204,7 +233,7 @@ export class ScreenRouter implements IScreenRouter {
       this.remote = new RemoteComputer({
         client,
         hostName: this.hostName(),
-        describeLocal: (name, input) => (this.pcOk ? this.deps.local.describe(name, input) : name),
+        describeLocal: (name, input) => (this.pcOk ? this.deps.local.describe(name, input) : hostOnlyLabel(name)),
         onImage: (shot) => this.onHostShot(shot),
       });
       this.remoteClient = client;

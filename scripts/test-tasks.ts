@@ -1,10 +1,17 @@
 // Pruebas de las tareas programadas (horarios, validación, almacén, planificador y textos de la
 // herramienta). No forman parte del paquete: las ejecuta scripts/test-tasks.mjs (npm no lo usa).
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ScheduledTask, TaskSchedule, TasksResponse } from "../src/shared/host-protocol";
+import {
+  MAX_RUN_SHOTS,
+  MAX_TASK_RUNS,
+  type ScheduledTask,
+  type TaskSchedule,
+  type TasksResponse,
+} from "../src/shared/host-protocol";
+import { MAX_SHOT_BYTES, TaskRunLog, decodeShot, normalizeSummary } from "../src/host/tasks/runs";
 import { BrainError } from "../src/host/brain/types";
 import { computeNextRunAt, localStamp, parseLocalStamp } from "../src/host/tasks/schedule";
 import { parseTaskCreate, parseTaskPatch } from "../src/host/tasks/validate";
@@ -506,6 +513,255 @@ await test("herramienta: cabecera con la hora del host y lista; errores sin back
   const ok = await runTasksTool("notify_user", { title: "T", text: "hola" }, { notify: (t, x) => sent.push([t, x]) });
   assert.equal(ok.text, "Aviso enviado al móvil.");
   assert.deepEqual(sent, [["T", "hola"]]);
+});
+
+// ---------- Historial de ejecuciones ----------
+
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+const shotUrl = (bytes: Buffer = JPEG): string => `data:image/jpeg;base64,${bytes.toString("base64")}`;
+const screen = (dataUrl: string = shotUrl()): { type: string; [k: string]: unknown } => ({
+  type: "remote_screen",
+  dataUrl,
+  hostName: "host",
+  width: 800,
+  height: 600,
+});
+
+function runLog(dir: string, clock: { now: () => number }): TaskRunLog {
+  let runSeq = 0;
+  return new TaskRunLog(join(dir, "task-runs"), () => undefined, { now: clock.now, newId: () => `run${++runSeq}` });
+}
+
+async function expectNotFound(p: Promise<unknown>): Promise<void> {
+  let caught: unknown = null;
+  try {
+    await p;
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof BrainError, `se esperaba BrainError, llegó ${String(caught)}`);
+  assert.equal(caught.status, 404);
+}
+
+await test("historial: inicio y fin, resumen compacto, lista más reciente primero y persistencia", async () => {
+  const dir = tempDir();
+  try {
+    const clock = fakeClock(NOW);
+    const log = runLog(dir, clock);
+    const first = log.begin("task1", "scheduled", "s1");
+    assert.equal(log.list("task1")[0].status, "running");
+    clock.set(NOW + 5_000);
+    log.finish("task1", first, { status: "ok", summary: "  Hola\n\n   mundo  ", notified: true });
+    const second = log.begin("task1", "manual", "s2");
+    log.finish("task1", second, { status: "error", summary: "Falló", notified: true });
+    await log.flush();
+
+    const runs = log.list("task1");
+    assert.equal(runs.length, 2);
+    assert.equal(runs[0].id, second, "más reciente primero");
+    assert.equal(runs[1].summary, "Hola mundo");
+    assert.equal(runs[1].notified, true);
+    assert.equal(runs[1].endedAt, NOW + 5_000);
+    assert.equal(runs[1].trigger, "scheduled");
+
+    const file = join(dir, "task-runs", "task1.json");
+    if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
+    const again = runLog(dir, clock);
+    again.load();
+    assert.equal(again.list("task1").length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("historial: resumen de 400 caracteres como máximo", () => {
+  assert.equal(normalizeSummary("a".repeat(900)).length, 400);
+  assert.equal(normalizeSummary("   "), "He terminado la tarea.");
+});
+
+await test("historial: al pasar de MAX_TASK_RUNS descarta las más antiguas y sus capturas", async () => {
+  const dir = tempDir();
+  try {
+    const clock = fakeClock(NOW);
+    const log = runLog(dir, clock);
+    const ids: string[] = [];
+    for (let i = 0; i < MAX_TASK_RUNS + 2; i++) {
+      const id = log.begin("task1", "scheduled", "s1");
+      ids.push(id);
+      log.observe("s1", screen());
+      clock.set(clock.now() + 2_000);
+      log.finish("task1", id, { status: "ok", summary: `Ejecución ${i}`, notified: false });
+    }
+    await log.flush();
+    const runs = log.list("task1");
+    assert.equal(runs.length, MAX_TASK_RUNS);
+    assert.equal(runs[0].id, ids[ids.length - 1]);
+    const shotDir = join(dir, "task-runs", "task1");
+    assert.equal(readdirSync(shotDir).length, MAX_TASK_RUNS, "solo quedan las capturas de las ejecuciones conservadas");
+    assert.equal(existsSync(join(shotDir, `${ids[0]}-0.jpg`)), false);
+    assert.equal(existsSync(join(shotDir, `${ids[ids.length - 1]}-0.jpg`)), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("historial: como mucho MAX_RUN_SHOTS capturas, se conservan la primera y las últimas", async () => {
+  const dir = tempDir();
+  try {
+    const clock = fakeClock(NOW);
+    const log = runLog(dir, clock);
+    const id = log.begin("task1", "manual", "s1");
+    for (let k = 0; k < 12; k++) {
+      clock.set(NOW + k * 2_000);
+      log.observe("s1", screen());
+    }
+    log.finish("task1", id, { status: "ok", summary: "listo", notified: false });
+    await log.flush();
+    const run = log.list("task1")[0];
+    assert.equal(run.shots.length, MAX_RUN_SHOTS);
+    assert.deepEqual(run.shots.map((s) => s.n), [0, 5, 6, 7, 8, 9, 10, 11]);
+    assert.equal(readdirSync(join(dir, "task-runs", "task1")).length, MAX_RUN_SHOTS);
+    const bytes = await log.readShot("task1", id, 11);
+    assert.deepEqual(bytes, JPEG);
+    await expectNotFound(log.readShot("task1", id, 1));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("historial: capturas con poco intervalo se retrasan y la última se guarda al terminar; etiquetas de acción", async () => {
+  const dir = tempDir();
+  try {
+    const clock = fakeClock(NOW);
+    const log = runLog(dir, clock);
+    const id = log.begin("task1", "scheduled", "s1");
+    log.observe("s1", { type: "action", label: "Abriendo A" });
+    log.observe("s1", screen());
+    clock.set(NOW + 500);
+    log.observe("s1", { type: "action", label: "Escribiendo" });
+    log.observe("s1", screen());
+    clock.set(NOW + 600);
+    log.finish("task1", id, { status: "ok", summary: "ok", notified: false });
+    await log.flush();
+    const run = log.list("task1")[0];
+    assert.deepEqual(run.shots.map((s) => s.label), ["Abriendo A", "Escribiendo"]);
+    assert.deepEqual(run.actions, ["Abriendo A", "Escribiendo"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("historial: ids no válidos no tocan el disco y las capturas no se leen fuera de la carpeta", async () => {
+  const dir = tempDir();
+  try {
+    const clock = fakeClock(NOW);
+    const log = runLog(dir, clock);
+    assert.equal(log.begin("../evil", "scheduled", "s1"), "");
+    assert.equal(log.list("../evil").length, 0);
+    log.finish("../evil", "run1", { status: "ok", summary: "x", notified: false });
+    log.forget("../evil");
+    await expectNotFound(log.readShot("../evil", "run1", 0));
+    await expectNotFound(log.readShot("task1", "../../x", 0));
+    await log.flush();
+    assert.equal(existsSync(join(dir, "task-runs")), false, "nada escrito");
+    assert.equal(decodeShot("data:image/png;base64," + JPEG.toString("base64")), null);
+    assert.equal(decodeShot(shotUrl(Buffer.from([1, 2, 3]))), null, "no empieza como JPEG");
+    assert.equal(decodeShot(shotUrl(Buffer.alloc(MAX_SHOT_BYTES + 1, 0xff))), null, "más de 2 MB");
+    assert.deepEqual(decodeShot(shotUrl()), JPEG);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("historial: una ejecución que seguía en curso al reiniciar queda como fallida", async () => {
+  const dir = tempDir();
+  try {
+    const clock = fakeClock(NOW);
+    const log = runLog(dir, clock);
+    const id = log.begin("task1", "scheduled", "s1");
+    await log.flush();
+    const reloaded = runLog(dir, clock);
+    reloaded.load();
+    const run = reloaded.list("task1")[0];
+    assert.equal(run.id, id);
+    assert.equal(run.status, "error");
+    assert.equal(run.summary, "Se interrumpió (el portátil o Lemo Host se reinició).");
+    assert.ok(run.endedAt !== null);
+    await reloaded.flush();
+    const onDisk = JSON.parse(readFileSync(join(dir, "task-runs", "task1.json"), "utf8"));
+    assert.equal(onDisk.runs[0].status, "error", "se guarda el cambio");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("historial: borrar la tarea borra su historial y sus capturas", async () => {
+  const dir = tempDir();
+  try {
+    const clock = fakeClock(NOW);
+    const log = runLog(dir, clock);
+    const id = log.begin("task1", "scheduled", "s1");
+    log.observe("s1", screen());
+    log.finish("task1", id, { status: "ok", summary: "ok", notified: false });
+    await log.flush();
+    assert.equal(existsSync(join(dir, "task-runs", "task1.json")), true);
+    log.forget("task1");
+    await log.flush();
+    assert.equal(existsSync(join(dir, "task-runs", "task1.json")), false);
+    assert.equal(existsSync(join(dir, "task-runs", "task1")), false);
+    assert.equal(log.list("task1").length, 0);
+    // Una ejecución que terminaba después del borrado no recrea nada.
+    log.finish("task1", id, { status: "ok", summary: "tarde", notified: false });
+    await log.flush();
+    assert.equal(existsSync(join(dir, "task-runs", "task1.json")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("planificador: registra ejecuciones programadas y omisiones con notified", async () => {
+  const dir = tempDir();
+  try {
+    const clock = fakeClock(NOW);
+    const store = new TaskStore(join(dir, "tasks.json"), () => undefined, { now: clock.now, newId });
+    const runner = new FakeRunner();
+    const runs = runLog(dir, clock);
+    const scheduler = new TaskScheduler({ store, runner, log: () => undefined, now: clock.now, runs });
+    const task = await store.create({
+      title: "Resumen",
+      prompt: "Haz algo",
+      schedule: { kind: "daily", time: "07:00" },
+      notify: "always",
+    });
+
+    clock.set(at(2026, 12, 11, 7, 0, 5));
+    scheduler.tick();
+    await flush();
+    const started = runs.list(task.id)[0];
+    assert.equal(started.status, "running");
+    assert.equal(started.trigger, "scheduled");
+    assert.ok(started.sessionId !== null);
+
+    runner.starts[0].resolve({ ok: true, reply: "Listo\n  hoy", notified: false });
+    await flush();
+    const done = runs.list(task.id)[0];
+    assert.equal(done.status, "ok");
+    assert.equal(done.summary, "Listo hoy");
+    assert.equal(done.notified, true, "con «siempre» se avisa aunque la IA no avisara");
+
+    runner.configured = false;
+    clock.set(at(2026, 12, 12, 7, 0, 5));
+    scheduler.tick();
+    await flush();
+    const skipped = runs.list(task.id)[0];
+    assert.equal(skipped.status, "error");
+    assert.equal(skipped.notified, true);
+    assert.equal(skipped.startedAt, skipped.endedAt);
+    assert.match(skipped.summary, /no tiene una IA conectada/);
+    assert.equal(runs.list(task.id).length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------- Resultado ----------

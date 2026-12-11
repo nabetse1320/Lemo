@@ -2447,6 +2447,306 @@ select {
   color: var(--warn);
 }
 
+/* ---------- Historial de una tarea ---------- */
+
+.task-history-btn {
+  margin-left: auto;
+}
+
+.task-history-btn::after {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 0 2px 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 0.15s ease;
+}
+
+.task-history-btn.is-open::after {
+  margin-bottom: -1px;
+  transform: rotate(-135deg);
+}
+
+.task-history {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--card-border);
+}
+
+.task-history .hint {
+  margin: 0;
+}
+
+.task-history .hint.is-bad {
+  color: var(--warn);
+}
+
+.run-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Línea de tiempo: un punto por ejecución unido por una raya fina. */
+.run {
+  position: relative;
+  padding: 0 0 12px 16px;
+}
+
+.run::before {
+  content: "";
+  position: absolute;
+  left: 3.5px;
+  top: 12px;
+  bottom: 0;
+  width: 1px;
+  background: var(--card-border);
+}
+
+.run:last-child {
+  padding-bottom: 2px;
+}
+
+.run:last-child::before {
+  display: none;
+}
+
+.run-dot {
+  position: absolute;
+  left: 0;
+  top: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.run.is-ok .run-dot {
+  background: #2e9e5b;
+}
+
+.run.is-error .run-dot {
+  background: var(--danger);
+}
+
+.run.is-skipped .run-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+}
+
+.run.is-running .run-dot {
+  background: var(--accent);
+  animation: run-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes run-pulse {
+  50% {
+    box-shadow: 0 0 0 4px rgba(70, 194, 255, 0.25);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .run.is-running .run-dot {
+    animation: none;
+  }
+}
+
+.run-head {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.run-status {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.run.is-error .run-status {
+  color: var(--danger);
+}
+
+.run.is-running .run-status {
+  color: var(--accent-deep);
+}
+
+.run-summary {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.run-shots {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.run-shot {
+  flex: none;
+  width: 88px;
+  height: 50px;
+  padding: 0;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--card-border);
+  cursor: zoom-in;
+}
+
+.run-shot:not(.is-loaded):not(.is-broken) {
+  animation: shot-wait 1.2s ease-in-out infinite;
+}
+
+@keyframes shot-wait {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.run-shot.is-broken {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.run-shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+}
+
+.run-shot:hover,
+.run-shot:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.run-foot {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.run-steps summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.run-steps ol {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+}
+
+.run-steps[open] {
+  flex-basis: 100%;
+}
+
+.run-foot:has(.run-steps[open]) {
+  flex-wrap: wrap;
+}
+
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--link);
+  font: inherit;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.run-more {
+  margin-top: 4px;
+}
+
+/* Visor de capturas a pantalla completa dentro de la ventana de Lemo. */
+.shot-viewer {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  border-radius: inherit;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: rgba(8, 12, 18, 0.88);
+}
+
+.shot-frame {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.shot-frame img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 8px;
+  box-shadow: 0 6px 30px rgba(0, 0, 0, 0.5);
+}
+
+.shot-frame .hint {
+  color: #c9d4e2;
+}
+
+.shot-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #e8f0fa;
+}
+
+.shot-bar .btn-ghost {
+  color: #e8f0fa;
+  font-size: 18px;
+  line-height: 1;
+  min-width: 32px;
+}
+
+.shot-caption {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 12.5px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shot-label {
+  font-weight: 600;
+}
+
+.shot-meta {
+  color: #9fb0c4;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Interruptor (checkbox con aspecto de switch). */
 .switch {
   position: relative;

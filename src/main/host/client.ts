@@ -41,6 +41,7 @@ import {
   TASKS_PATH,
   type TaskCreate,
   type TaskPatch,
+  type TaskRunsResponse,
   type TasksResponse,
   type ToolsInfo,
   type VncInfo,
@@ -137,6 +138,8 @@ export class HostAbortedError extends HostError {
 interface RawResponse {
   status: number;
   body: string;
+  /** Cuerpo tal cual (para las capturas JPEG). */
+  bytes?: Buffer;
   /** Certificado del host (DER), capturado al recibir la respuesta. Solo en el primer contacto. */
   peerRaw: Buffer | undefined;
 }
@@ -299,9 +302,11 @@ async function send(opts: SendOptions): Promise<RawResponse> {
           chunks.push(chunk);
         });
         res.on("end", () => {
+          const bytes = Buffer.concat(chunks);
           finish(null, {
             status: res.statusCode ?? 0,
-            body: Buffer.concat(chunks).toString("utf8"),
+            body: bytes.toString("utf8"),
+            bytes,
             peerRaw,
           });
         });
@@ -438,6 +443,9 @@ function brainFailure(err: unknown, address: string, signal?: AbortSignal): Erro
   if (e instanceof HostApiError && e.status === 404) return new HostApiError(BRAIN_OLD_MESSAGE, 404);
   return e;
 }
+
+/** Tamaño máximo de una captura de ejecución que acepta el cliente (2 MB). */
+const TASK_SHOT_MAX_BYTES = 2 * 1024 * 1024;
 
 /**
  * Error de las rutas de tareas programadas. Un 404 sin código «not_found» (una tarea que no existe) significa
@@ -835,6 +843,40 @@ export class HostClient {
   async runTask(id: string): Promise<{ sessionId: string }> {
     try {
       return await this.call<{ sessionId: string }>("POST", `${TASKS_PATH}/${encodeURIComponent(id)}/run`, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw tasksFailure(err, this.address);
+    }
+  }
+
+  /** Historial de ejecuciones de una tarea (más reciente primero). */
+  async taskRuns(id: string): Promise<TaskRunsResponse> {
+    try {
+      return await this.call<TaskRunsResponse>("GET", `${TASKS_PATH}/${encodeURIComponent(id)}/runs`, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw tasksFailure(err, this.address);
+    }
+  }
+
+  /** Captura JPEG de una ejecución, como data URL (máx. 2 MB). */
+  async taskShot(id: string, runId: string, n: number): Promise<string> {
+    if (!Number.isInteger(n) || n < 0 || n > 9999) throw new Error("Captura no válida.");
+    const path = `${TASKS_PATH}/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/shots/${n}`;
+    try {
+      const headers: Record<string, string> = { accept: "image/jpeg" };
+      if (this.pairing.token !== "") headers.authorization = `Bearer ${this.pairing.token}`;
+      const res = await send({
+        host: this.pairing.address,
+        port: this.pairing.port,
+        method: "GET",
+        path,
+        headers,
+        timeoutMs: BRAIN_TIMEOUT_MS,
+        pin: this.pinned,
+      });
+      if (res.status < 200 || res.status >= 300) parseResponse<unknown>(res, this.address);
+      const bytes = res.bytes ?? Buffer.alloc(0);
+      if (bytes.length === 0 || bytes.length > TASK_SHOT_MAX_BYTES) throw new HostApiError("Captura no válida.", res.status);
+      return `data:image/jpeg;base64,${bytes.toString("base64")}`;
     } catch (err) {
       throw tasksFailure(err, this.address);
     }

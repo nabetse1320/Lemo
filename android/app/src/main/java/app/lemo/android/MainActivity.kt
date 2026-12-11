@@ -20,6 +20,9 @@ class MainActivity : ComponentActivity() {
     /** Conversaciones a abrir desde un aviso (EXTRA_OPEN_SESSION); la interfaz las consume. */
     private val sessionLinks = Channel<String>(Channel.UNLIMITED)
 
+    /** Tareas a abrir desde un aviso de tarea (EXTRA_OPEN_TASK); la interfaz las consume. */
+    private val taskLinks = Channel<String>(Channel.UNLIMITED)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -27,6 +30,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             queueLink(intent)
             queueSession(intent)
+            queueTask(intent)
         }
         setContent {
             LemoTheme {
@@ -36,6 +40,9 @@ class MainActivity : ComponentActivity() {
                 }
                 LaunchedEffect(Unit) {
                     for (sessionId in sessionLinks) vm.openFromNotification(sessionId)
+                }
+                LaunchedEffect(Unit) {
+                    for (taskId in taskLinks) vm.openTaskFromNotification(taskId)
                 }
                 LemoRoot(vm)
             }
@@ -48,6 +55,14 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         queueLink(intent)
         queueSession(intent)
+        queueTask(intent)
+    }
+
+    /** Un aviso de tarea pide abrir su detalle. Se quita el extra para no volver a abrirlo al reprocesar. */
+    private fun queueTask(intent: Intent?) {
+        val taskId = intent?.getStringExtra(EXTRA_OPEN_TASK)?.takeIf { it.isNotEmpty() } ?: return
+        intent.removeExtra(EXTRA_OPEN_TASK)
+        taskLinks.trySend(taskId)
     }
 
     private fun queueLink(intent: Intent?) {
@@ -65,5 +80,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** Id de la conversación a abrir (lo pone el aviso de LemoNotifier). */
         const val EXTRA_OPEN_SESSION = "app.lemo.android.OPEN_SESSION"
+
+        /** Id de la tarea cuyo detalle se abre (lo pone el aviso de una tarea en LemoNotifier). */
+        const val EXTRA_OPEN_TASK = "app.lemo.android.OPEN_TASK"
     }
 }

@@ -152,7 +152,9 @@ type RouteName =
   | "agent_events"
   | "tasks"
   | "task"
-  | "task_run";
+  | "task_run"
+  | "task_runs"
+  | "task_shot";
 
 interface Route {
   name: RouteName;
@@ -160,6 +162,9 @@ interface Route {
   methods: string[];
   collection?: HostCollection;
   id?: string;
+  /** Solo task_shot: id de la ejecución y n de la captura (texto de la ruta). */
+  runId?: string;
+  shot?: string;
 }
 
 /** Resuelve la ruta; null = no existe. */
@@ -273,6 +278,19 @@ function resolveRoute(path: string): Route | null {
     if (rest.length === 2) return { name: "task", pattern: "/v1/tasks/:id", methods: ["PATCH", "DELETE"], id: rest[1] };
     if (rest.length === 3 && rest[2] === "run") {
       return { name: "task_run", pattern: "/v1/tasks/:id/run", methods: ["POST"], id: rest[1] };
+    }
+    if (rest.length === 3 && rest[2] === "runs") {
+      return { name: "task_runs", pattern: "/v1/tasks/:id/runs", methods: ["GET"], id: rest[1] };
+    }
+    if (rest.length === 6 && rest[2] === "runs" && rest[4] === "shots") {
+      return {
+        name: "task_shot",
+        pattern: "/v1/tasks/:id/runs/:runId/shots/:n",
+        methods: ["GET"],
+        id: rest[1],
+        runId: rest[3],
+        shot: rest[5],
+      };
     }
     return null;
   }
@@ -760,6 +778,9 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       case "task_run":
         authenticate(deps, req);
         return deps.brain.tasksRun(taskRouteId(route));
+      case "task_runs":
+        authenticate(deps, req);
+        return deps.brain.tasksRuns(taskRouteId(route));
     }
 
     // Rutas de colecciones.
@@ -816,6 +837,25 @@ export function startServer(deps: ServerDeps): Promise<Server> {
     });
     log(`Descarga: ${abs} (${size} bytes).`);
     await pipeline(stream, res).catch(() => undefined);
+    return 200;
+  }
+
+  /** Captura JPEG de una ejecución de tarea (bytes crudos; la URL cambia con cada captura, así que es inmutable). */
+  async function handleTaskShot(deps: ServerDeps, req: IncomingMessage, res: ServerResponse, route: Route): Promise<number> {
+    authenticate(deps, req);
+    const id = taskRouteId(route);
+    const runId = route.runId ?? "";
+    const n = route.shot ?? "";
+    if (!ID_PATTERN.test(runId) || !/^\d{1,4}$/.test(n)) {
+      throw new BrainError("not_found", 404, "No encontré esa captura.");
+    }
+    const bytes = await deps.brain.tasksShot(id, runId, Number(n));
+    res.writeHead(200, {
+      "Content-Type": "image/jpeg",
+      "Content-Length": String(bytes.length),
+      "Cache-Control": "private, max-age=86400",
+    });
+    res.end(bytes);
     return 200;
   }
 
@@ -1020,6 +1060,8 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       }
       if (route.name === "download") {
         status = await handleDownload(deps, req, res, url);
+      } else if (route.name === "task_shot") {
+        status = await handleTaskShot(deps, req, res, route);
       } else if (route.name === "upload") {
         const payload = await handleUpload(deps, req, url);
         status = 200;

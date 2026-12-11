@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import android.util.Base64
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,9 +23,11 @@ import app.lemo.android.service.BackgroundAlerts
 import app.lemo.android.protocol.PAIR_CODE_LENGTH
 import app.lemo.android.protocol.PairLink
 import app.lemo.android.protocol.PendingApproval
+import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.SessionSummary
 import app.lemo.android.protocol.SharedFile
+import app.lemo.android.protocol.TasksResponse
 import app.lemo.android.protocol.normalizePairCode
 import app.lemo.android.protocol.parseHostAddress
 import app.lemo.android.protocol.parsePairLink
@@ -34,6 +37,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -77,6 +81,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _chat = MutableStateFlow(ChatUi())
     val chat: StateFlow<ChatUi> = _chat.asStateFlow()
+
+    private val _tasks = MutableStateFlow(TasksUi())
+
+    /** Lista de tareas programadas (pantalla Tasks). */
+    val tasks: StateFlow<TasksUi> = _tasks.asStateFlow()
+
+    private val _taskDetail = MutableStateFlow(TaskDetailUi())
+
+    /** Detalle de la tarea abierta y su historial (pantalla TaskDetail). */
+    val taskDetail: StateFlow<TaskDetailUi> = _taskDetail.asStateFlow()
+
+    /** Cambios de tareas agrupados: un refresco 500 ms después del último evento tasks_changed. */
+    private var tasksChangedJob: Job? = null
+
+    /** Sondeo del detalle cada 5 s mientras alguna ejecución esté en curso. */
+    private var detailPollJob: Job? = null
 
     /** Permisos pendientes de todas las conversaciones (clave: id del permiso). */
     private val _approvals = MutableStateFlow<Map<String, PendingApproval>>(emptyMap())
@@ -222,6 +242,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _sessions.value = SessionsUi()
             _chat.value = ChatUi()
             _approvals.value = emptyMap()
+            resetTasks()
         } else if (config.hostId != pairedHostId) {
             // Emparejado con otro portátil (o el primero): se descarta todo lo del anterior.
             pairedHostId = config.hostId
@@ -232,6 +253,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _sessions.value = SessionsUi()
             _chat.value = ChatUi()
             _approvals.value = emptyMap()
+            resetTasks()
             _screen.value = Screen.Sessions
             refreshAll()
         } else if (_screen.value == Screen.Pairing) {
@@ -245,6 +267,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshAll() {
         refreshSessions()
         refreshBrain()
+        refreshTasksIfShown()
     }
 
     fun refreshSessions() {
@@ -511,6 +534,270 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         openChat(sessionId)
     }
 
+    /** Abre una conversación desde una tarea (p. ej. «Ver conversación» en el detalle). */
+    fun openSessionFromTask(sessionId: String) {
+        if (sessionId.isEmpty() || repo.config.value == null) return
+        openChat(sessionId)
+    }
+
+    // ---------- Tareas programadas ----------
+
+    /** Abre la lista de tareas (desde Conversaciones). */
+    fun openTasks() {
+        if (repo.config.value == null) return
+        _screen.value = Screen.Tasks
+        refreshTasks()
+    }
+
+    /** Un aviso de tarea pide abrir su detalle (toque en la notificación). */
+    fun openTaskFromNotification(taskId: String) {
+        if (taskId.isEmpty() || repo.config.value == null) return
+        openTaskDetail(taskId)
+    }
+
+    /**
+     * Atrás en las pantallas de tareas: detalle → lista; lista → conversaciones. (El chat sigue con
+     * backToSessions().)
+     */
+    fun goBack() {
+        when (_screen.value) {
+            Screen.TaskDetail -> {
+                closeTaskDetail()
+                _screen.value = Screen.Tasks
+            }
+            Screen.Tasks -> _screen.value = Screen.Sessions
+            else -> Unit
+        }
+    }
+
+    /** Recarga la lista de tareas (pantalla Tasks). */
+    fun refreshTasks() {
+        if (repo.config.value == null) return
+        _tasks.update { it.copy(loading = true) }
+        viewModelScope.launch {
+            try {
+                applyTasks(repo.listTasks())
+            } catch (e: LemoException) {
+                // Si ya hay lista, el fallo se avisa sin borrarla; si no, la pantalla muestra el error.
+                if (_tasks.value.items.isNotEmpty()) toast(e.message)
+                _tasks.update { it.copy(loading = false, loaded = true, error = e.message) }
+            }
+        }
+    }
+
+    /** Pausa (enabled = false) o activa una tarea. Se ve al momento y se revierte si falla. */
+    fun setTaskEnabled(id: String, enabled: Boolean) {
+        val previous = _tasks.value.items.find { it.id == id } ?: return
+        if (id in _tasks.value.busyIds) return
+        replaceTask(previous.copy(enabled = enabled))
+        setBusy(id, true)
+        viewModelScope.launch {
+            try {
+                replaceTask(repo.setTaskEnabled(id, enabled))
+            } catch (e: LemoException) {
+                replaceTask(previous)
+                toast(e.message)
+            } finally {
+                setBusy(id, false)
+            }
+        }
+    }
+
+    /** Ejecuta la tarea ya, sin cambiar su horario. El resultado queda en su conversación. */
+    fun runTaskNow(id: String) {
+        if (id in _tasks.value.busyIds) return
+        val title = taskTitle(id)
+        setBusy(id, true)
+        viewModelScope.launch {
+            try {
+                repo.runTask(id)
+                toast("Ejecutando «$title»…")
+            } catch (e: LemoException) {
+                toast(e.message)
+            } finally {
+                setBusy(id, false)
+            }
+            refreshTasksIfShown()
+        }
+    }
+
+    /** Borra la tarea (su conversación se conserva). Si estaba abierta, vuelve a la lista. */
+    fun deleteTask(id: String) {
+        if (id in _tasks.value.busyIds) return
+        val title = taskTitle(id)
+        setBusy(id, true)
+        viewModelScope.launch {
+            try {
+                repo.deleteTask(id)
+                _tasks.update { st -> st.copy(items = st.items.filterNot { it.id == id }) }
+                if (_taskDetail.value.taskId == id) {
+                    closeTaskDetail()
+                    if (_screen.value == Screen.TaskDetail) _screen.value = Screen.Tasks
+                }
+                toast("«$title» borrada. Su conversación se conserva.")
+            } catch (e: LemoException) {
+                toast(e.message)
+                // 404: ya no existía (se borró en otro sitio): la lista se pone al día.
+                if (e.status == 404) refreshTasksIfShown()
+            } finally {
+                setBusy(id, false)
+            }
+        }
+    }
+
+    /** Abre el detalle de una tarea (su historial se carga enseguida). */
+    fun openTaskDetail(id: String) {
+        if (id.isEmpty() || repo.config.value == null) return
+        _taskDetail.value = TaskDetailUi(
+            taskId = id,
+            task = _tasks.value.items.find { it.id == id },
+            loading = true,
+        )
+        _screen.value = Screen.TaskDetail
+        refreshTaskDetail()
+    }
+
+    /** Recarga la tarea abierta (estado y ejecuciones). */
+    fun refreshTaskDetail() {
+        if (_taskDetail.value.taskId.isEmpty()) return
+        viewModelScope.launch { loadTaskDetail() }
+    }
+
+    /** Muestra u oculta la tarjeta de una ejecución (la misma ejecución vuelve a cerrarse). */
+    fun toggleRun(runId: String) {
+        _taskDetail.update { it.copy(expandedRunId = if (it.expandedRunId == runId) null else runId) }
+    }
+
+    /**
+     * Captura de una ejecución ya decodificada. Null si falla (la pantalla puede mostrar un hueco).
+     * La decodificación va en Dispatchers.Default, no en el hilo principal.
+     */
+    suspend fun loadShot(taskId: String, runId: String, n: Int): ImageBitmap? {
+        val bytes = try {
+            repo.taskShot(taskId, runId, n)
+        } catch (e: LemoException) {
+            return null
+        }
+        return withContext(Dispatchers.Default) {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }
+    }
+
+    /** Carga la lista (para el estado de la tarea) y el historial del detalle abierto. */
+    private suspend fun loadTaskDetail() {
+        val id = _taskDetail.value.taskId
+        if (id.isEmpty()) return
+        _taskDetail.update { it.copy(loading = true) }
+        try {
+            applyTasks(repo.listTasks())
+            if (_taskDetail.value.taskId != id) return
+            val runs = repo.taskRuns(id)
+            if (_taskDetail.value.taskId != id) return
+            _taskDetail.update { it.copy(runs = runs, loading = false, loaded = true, error = null) }
+        } catch (e: LemoException) {
+            if (_taskDetail.value.taskId != id) return
+            // Con historial ya visible, un fallo del refresco solo se avisa.
+            if (_taskDetail.value.loaded) toast(e.message)
+            _taskDetail.update { it.copy(loading = false, loaded = true, error = if (it.loaded) it.error else e.message) }
+        }
+        ensureDetailPolling()
+    }
+
+    /** Sondeo cada 5 s mientras alguna ejecución de la tarea abierta esté en curso. */
+    private fun ensureDetailPolling() {
+        if (detailPollJob?.isActive == true || !detailHasRunning()) return
+        detailPollJob = viewModelScope.launch {
+            while (detailHasRunning() && _screen.value == Screen.TaskDetail) {
+                delay(DETAIL_POLL_MS)
+                loadTaskDetail()
+            }
+        }
+    }
+
+    private fun detailHasRunning(): Boolean {
+        val d = _taskDetail.value
+        return d.task?.running == true || d.runs.any { it.status == "running" }
+    }
+
+    /** Un cambio de tareas (tasks_changed) refresca la pantalla abierta, agrupado 500 ms. */
+    private fun onTasksChanged() {
+        tasksChangedJob?.cancel()
+        tasksChangedJob = viewModelScope.launch {
+            delay(TASKS_DEBOUNCE_MS)
+            refreshTasksIfShown()
+        }
+    }
+
+    private fun refreshTasksIfShown() {
+        when (_screen.value) {
+            Screen.Tasks -> refreshTasks()
+            Screen.TaskDetail -> refreshTaskDetail()
+            else -> Unit
+        }
+    }
+
+    /** Aplica una lista recibida del host. Si el detalle abierto ya no existe, vuelve a la lista. */
+    private fun applyTasks(response: TasksResponse) {
+        val items = response.items.sortedLikeDesktop()
+        _tasks.update {
+            it.copy(
+                items = items,
+                timeZone = response.timeZone,
+                now = response.now,
+                nowMs = repo.hostNow(),
+                loading = false,
+                loaded = true,
+                error = null,
+            )
+        }
+        val detailId = _taskDetail.value.taskId
+        if (detailId.isEmpty()) return
+        val task = items.find { it.id == detailId }
+        if (task == null) {
+            if (_screen.value == Screen.TaskDetail) {
+                toast("Esa tarea ya no existe.")
+                closeTaskDetail()
+                _screen.value = Screen.Tasks
+            }
+        } else {
+            _taskDetail.update { it.copy(task = task) }
+        }
+    }
+
+    /** Sustituye una tarea en la lista (y en el detalle, si es la abierta), manteniendo el orden. */
+    private fun replaceTask(task: ScheduledTask) {
+        _tasks.update { st ->
+            st.copy(items = st.items.map { if (it.id == task.id) task else it }.sortedLikeDesktop())
+        }
+        _taskDetail.update { if (it.taskId == task.id) it.copy(task = task) else it }
+    }
+
+    /** Mismo orden que el escritorio: activas por próxima ejecución; luego las demás, más recientes antes. */
+    private fun List<ScheduledTask>.sortedLikeDesktop(): List<ScheduledTask> = sortedWith(
+        compareBy<ScheduledTask> { if (it.enabled) it.nextRunAt ?: Long.MAX_VALUE else Long.MAX_VALUE }
+            .thenByDescending { it.updatedAt },
+    )
+
+    private fun setBusy(id: String, busy: Boolean) {
+        _tasks.update { st -> st.copy(busyIds = if (busy) st.busyIds + id else st.busyIds - id) }
+    }
+
+    private fun taskTitle(id: String): String =
+        (_tasks.value.items.find { it.id == id } ?: _taskDetail.value.task?.takeIf { it.id == id })?.title.orEmpty()
+
+    private fun closeTaskDetail() {
+        detailPollJob?.cancel()
+        detailPollJob = null
+        _taskDetail.value = TaskDetailUi()
+    }
+
+    private fun resetTasks() {
+        tasksChangedJob?.cancel()
+        tasksChangedJob = null
+        closeTaskDetail()
+        _tasks.value = TasksUi()
+    }
+
     // ---------- Vista previa de la pantalla ----------
 
     fun toggleScreenExpanded() {
@@ -557,8 +844,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 it + (event.id to PendingApproval(event.id, live.sessionId, event.summary, System.currentTimeMillis(), event.kind))
             }
             is AgentEvent.ApprovalResolved -> _approvals.update { it - event.id }
-            // Los avisos y los cambios de tareas no van al chat (los avisos los muestra el sistema).
-            is AgentEvent.Notification, AgentEvent.TasksChanged -> Unit
+            // Los avisos no van al chat (los muestra el sistema).
+            is AgentEvent.Notification -> Unit
+            AgentEvent.TasksChanged -> onTasksChanged()
             else -> applyToChat(live.sessionId, event)
         }
     }
@@ -725,6 +1013,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         const val KEY_SPEAK = "speak_replies"
         const val NEW_TITLE = "Nueva conversación"
+
+        /** Refresco del detalle mientras una ejecución está en curso. */
+        const val DETAIL_POLL_MS = 5_000L
+
+        /** Agrupa varios tasks_changed seguidos en un solo refresco. */
+        const val TASKS_DEBOUNCE_MS = 500L
 
         /** Estados en los que Lemo está ocupado (mismo criterio que el escritorio). */
         val BUSY_STATES = setOf("thinking", "talking", "working")

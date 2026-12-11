@@ -4,11 +4,47 @@ import androidx.compose.ui.graphics.ImageBitmap
 import app.lemo.android.data.ProbeResult
 import app.lemo.android.files.SavedFile
 import app.lemo.android.protocol.BrainStatus
+import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionSummary
 import app.lemo.android.protocol.SharedFile
+import app.lemo.android.protocol.TaskRun
 
 /** Pantallas de la app (navegación sencilla por estado). */
-enum class Screen { Pairing, Sessions, Chat }
+enum class Screen { Pairing, Sessions, Chat, Tasks, TaskDetail }
+
+/** Lista de tareas programadas (pantalla Tareas). */
+data class TasksUi(
+    /** Ordenadas como en el escritorio: activas primero (por próxima ejecución), luego el resto. */
+    val items: List<ScheduledTask> = emptyList(),
+    /** Zona horaria del portátil (IANA, p. ej. America/Bogota); "" si aún no se sabe. */
+    val timeZone: String = "",
+    /** Hora local del portátil, "YYYY-MM-DDTHH:MM", tal como la dio el host. */
+    val now: String = "",
+    /** Reloj del portátil (epoch ms) en el momento de la última carga: base para relativeWhen. */
+    val nowMs: Long = 0L,
+    /** Carga en curso (también en los refrescos; la primera carga es con loaded = false). */
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    /** Tareas con una acción en curso (pausar, ejecutar, borrar): deshabilitar sus controles. */
+    val busyIds: Set<String> = emptySet(),
+)
+
+/** Detalle de una tarea y su historial de ejecuciones. */
+data class TaskDetailUi(
+    /** Id de la tarea abierta; "" si no hay detalle abierto. */
+    val taskId: String = "",
+    /** La tarea según la última carga de la lista; null si todavía no se conoce. */
+    val task: ScheduledTask? = null,
+    /** Ejecuciones, más reciente primero. */
+    val runs: List<TaskRun> = emptyList(),
+    /** Carga en curso (también en los refrescos y en el sondeo de 5 s mientras algo se ejecuta). */
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    /** Ejecución con la tarjeta expandida (resumen y acciones); null si ninguna. */
+    val expandedRunId: String? = null,
+)
 
 /** Formulario de emparejamiento. */
 data class PairingUi(

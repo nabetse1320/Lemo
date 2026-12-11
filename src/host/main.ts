@@ -108,7 +108,7 @@ async function cmdServe(ctx: HostContext): Promise<void> {
     log,
   });
   // Tareas programadas: el planificador ejecuta las vencidas en el cerebro (ver tasks/scheduler.ts).
-  const scheduler = new TaskScheduler({ store: brain.taskStore, runner: brain, log });
+  const scheduler = new TaskScheduler({ store: brain.taskStore, runner: brain, log, runs: brain.taskRuns });
   brain.attachScheduler(scheduler);
   const server = await startServer({ ctx, storage, devices, screen, browser, brain, internalToken });
   storage.startPurgeTimer();

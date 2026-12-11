@@ -49,7 +49,7 @@ sealed interface AgentEvent {
     /** Aviso del host (p. ej. una tarea programada terminó). `taskId` es opcional. */
     data class Notification(val id: String, val title: String, val text: String, val taskId: String = "") : AgentEvent
 
-    /** Cambió la lista de tareas programadas (evento global). De momento no se muestra. */
+    /** Cambió la lista de tareas programadas (evento global, sessionId vacío): hay que recargarla. */
     data object TasksChanged : AgentEvent
 
     /** El host no tiene el hueco del cliente en su búfer: recargar todo. */

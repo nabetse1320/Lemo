@@ -4,6 +4,7 @@
 import type { ScheduledTask } from "../../shared/host-protocol";
 import { BrainError } from "../brain/types";
 import { computeNextRunAt } from "./schedule";
+import type { TaskRunRecorder } from "./runs";
 import type { TaskStore } from "./store";
 
 export interface TaskRunOutcome {
@@ -38,6 +39,8 @@ export interface TaskSchedulerOptions {
   store: TaskStore;
   runner: TaskRunner;
   log: (msg: string) => void;
+  /** Historial de ejecuciones (opcional): registra cada ejecución y cada omisión. */
+  runs?: TaskRunRecorder;
   /** Reloj (epoch ms). Por defecto Date.now; las pruebas lo cambian. */
   now?: () => number;
 }
@@ -180,17 +183,18 @@ export class TaskScheduler {
 
   /** Marca la tarea como en curso y, al terminar el turno, registra el resultado y avisa si toca. */
   private attach(id: string, started: TaskRunStart, scheduled: boolean): void {
+    const runId = this.opts.runs?.begin(id, scheduled ? "scheduled" : "manual", started.sessionId) ?? "";
     this.opts.store.mutate(id, (t) => {
       t.running = true;
       t.sessionId = started.sessionId;
     });
     void started.done.then(
-      (outcome) => this.finish(id, outcome, scheduled, started.sessionId),
-      () => this.finish(id, { ok: false, reply: "", notified: false, error: MSG_FAILED }, scheduled, started.sessionId),
+      (outcome) => this.finish(id, outcome, scheduled, started.sessionId, runId),
+      () => this.finish(id, { ok: false, reply: "", notified: false, error: MSG_FAILED }, scheduled, started.sessionId, runId),
     );
   }
 
-  private finish(id: string, outcome: TaskRunOutcome, scheduled: boolean, sessionId: string): void {
+  private finish(id: string, outcome: TaskRunOutcome, scheduled: boolean, sessionId: string, runId: string): void {
     const now = this.now();
     const error = outcome.ok ? undefined : (outcome.error ?? MSG_FAILED);
     const task = this.opts.store.mutate(id, (t) => {
@@ -202,6 +206,13 @@ export class TaskScheduler {
     });
     this.active.delete(id);
     this.opts.log(outcome.ok ? "Tarea programada completada." : "Tarea programada con error.");
+    // Avisa el planificador si envía un aviso en esta ejecución (fallo, o «siempre» sin aviso de la IA).
+    const sendsNotice = task !== undefined && (!outcome.ok || (task.notify === "always" && !outcome.notified));
+    this.opts.runs?.finish(id, runId, {
+      status: outcome.ok ? "ok" : "error",
+      summary: outcome.ok ? outcome.reply : (error ?? MSG_FAILED),
+      notified: outcome.notified || sendsNotice,
+    });
     if (!task) return;
     if (!outcome.ok) {
       this.opts.runner.notify(sessionId, task.title, `No pude hacer la tarea «${task.title}»: ${lowerFirst(error ?? MSG_FAILED)}`, id);
@@ -220,6 +231,7 @@ export class TaskScheduler {
     });
     this.opts.log(status === "skipped" ? "Tarea programada omitida." : "Tarea programada no pudo empezar.");
     if (!task) return;
+    this.opts.runs?.skip(id, status, reason, task.sessionId);
     this.opts.runner.notify(task.sessionId ?? "", task.title, `No pude hacer la tarea «${task.title}»: ${lowerFirst(reason)}`, id);
   }
 }
