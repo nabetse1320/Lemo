@@ -7,10 +7,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,6 +33,9 @@ fun LemoRoot(vm: AppViewModel) {
         vm.toasts.collect { snackbar.showSnackbar(it) }
     }
 
+    val pending by vm.pendingLink.collectAsStateWithLifecycle()
+    val config by vm.config.collectAsStateWithLifecycle()
+
     // Surface fija el color del texto y de los iconos (claro u oscuro) para todas las pantallas.
     Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
     Box(modifier = Modifier.fillMaxSize()) {
@@ -48,5 +54,18 @@ fun LemoRoot(vm: AppViewModel) {
                 .padding(16.dp),
         )
     }
+    }
+
+    // Enlace de emparejamiento con el móvil ya emparejado: confirmar antes de cambiar de portátil.
+    pending?.let { link ->
+        AlertDialog(
+            onDismissRequest = vm::cancelPendingLink,
+            title = { Text("Emparejar de nuevo") },
+            text = {
+                Text("Ya estás emparejado con ${config?.hostName.orEmpty()}. ¿Emparejar de nuevo con ${link.hostName}?")
+            },
+            confirmButton = { TextButton(onClick = vm::confirmPendingLink) { Text("Emparejar") } },
+            dismissButton = { TextButton(onClick = vm::cancelPendingLink) { Text("Cancelar") } },
+        )
     }
 }

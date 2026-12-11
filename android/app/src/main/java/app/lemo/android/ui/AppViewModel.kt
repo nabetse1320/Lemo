@@ -19,12 +19,14 @@ import app.lemo.android.files.SavedFile
 import app.lemo.android.net.LemoException
 import app.lemo.android.protocol.AgentEvent
 import app.lemo.android.protocol.PAIR_CODE_LENGTH
+import app.lemo.android.protocol.PairLink
 import app.lemo.android.protocol.PendingApproval
 import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.SessionSummary
 import app.lemo.android.protocol.SharedFile
 import app.lemo.android.protocol.normalizePairCode
 import app.lemo.android.protocol.parseHostAddress
+import app.lemo.android.protocol.parsePairLink
 import app.lemo.android.voice.Speaker
 import app.lemo.android.voice.SpeechInput
 import java.text.SimpleDateFormat
@@ -61,6 +63,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pairing = MutableStateFlow(PairingUi())
     val pairing: StateFlow<PairingUi> = _pairing.asStateFlow()
+
+    /** Enlace de emparejamiento recibido con el móvil ya emparejado: pide confirmación antes. */
+    private val _pendingLink = MutableStateFlow<PairLink?>(null)
+    val pendingLink: StateFlow<PairLink?> = _pendingLink.asStateFlow()
+
+    /** Portátil de la configuración actual; si cambia, se descarta lo mostrado del anterior. */
+    private var pairedHostId: String? = repo.config.value?.hostId
 
     private val _sessions = MutableStateFlow(SessionsUi())
     val sessions: StateFlow<SessionsUi> = _sessions.asStateFlow()
@@ -145,8 +154,55 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.unpair() }
     }
 
+    /**
+     * Enlace o QR lemo://pair leído por la cámara del móvil o por el escáner de la app. Sin
+     * portátil emparejado empareja directamente; si ya hay uno, la pantalla pide confirmar antes.
+     */
+    fun onPairLinkText(text: String) {
+        val link = parsePairLink(text)
+        if (link == null) {
+            if (repo.config.value == null) {
+                _pairing.update { it.copy(error = "Ese QR no es de Lemo.") }
+            } else {
+                toast("Ese QR no es de Lemo.")
+            }
+            return
+        }
+        if (repo.config.value != null) _pendingLink.value = link else startPairLink(link)
+    }
+
+    /** El usuario confirma emparejar de nuevo con el portátil del enlace pendiente. */
+    fun confirmPendingLink() {
+        val link = _pendingLink.value ?: return
+        _pendingLink.value = null
+        startPairLink(link)
+    }
+
+    fun cancelPendingLink() {
+        _pendingLink.value = null
+    }
+
+    private fun startPairLink(link: PairLink) {
+        _pairing.update { it.copy(pairing = true, probe = null, error = null) }
+        viewModelScope.launch {
+            try {
+                repo.pairWithLink(link)
+                _pairing.value = PairingUi()
+            } catch (e: LemoException) {
+                if (repo.config.value == null) {
+                    _pairing.update { it.copy(pairing = false, error = e.message) }
+                } else {
+                    // Ya había un portátil: el emparejamiento falló y la pantalla actual no lo muestra.
+                    _pairing.value = PairingUi()
+                    toast(e.message)
+                }
+            }
+        }
+    }
+
     private fun onConfigChanged(config: HostConfig?) {
         if (config == null) {
+            pairedHostId = null
             loadJob?.cancel()
             streamKey = null
             sendingNew = false
@@ -155,6 +211,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _sessions.value = SessionsUi()
             _chat.value = ChatUi()
             _approvals.value = emptyMap()
+        } else if (config.hostId != pairedHostId) {
+            // Emparejado con otro portátil (o el primero): se descarta todo lo del anterior.
+            pairedHostId = config.hostId
+            loadJob?.cancel()
+            streamKey = null
+            sendingNew = false
+            speaker.stop()
+            _sessions.value = SessionsUi()
+            _chat.value = ChatUi()
+            _approvals.value = emptyMap()
+            _screen.value = Screen.Sessions
+            refreshAll()
         } else if (_screen.value == Screen.Pairing) {
             _screen.value = Screen.Sessions
             refreshAll()

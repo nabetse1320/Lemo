@@ -1,5 +1,6 @@
 package app.lemo.android.net
 
+import app.lemo.android.protocol.AddressesResponse
 import app.lemo.android.protocol.AgentSendResponse
 import app.lemo.android.protocol.AgentSessionsResponse
 import app.lemo.android.protocol.BrainStatus
@@ -11,6 +12,10 @@ import app.lemo.android.protocol.PingResponse
 import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.SessionSummary
 import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.cert.CertificateException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -31,6 +36,8 @@ class LemoException(
     val status: Int = 0,
     /** Código de error del host ("busy", "brain_not_configured"…), si lo hay. */
     val code: String = "",
+    /** true si no se llegó al portátil (conexión rehusada, sin ruta, tiempo de conexión agotado). */
+    val unreachable: Boolean = false,
 ) : Exception(message)
 
 /** Dirección base, token (si ya está emparejado) y cliente con el pin del certificado. */
@@ -58,6 +65,10 @@ object LemoApi {
     suspend fun unpair(c: LemoConnection) {
         execute(c, Request.Builder().url(c.baseUrl + "/v1/unpair").post("{}".toRequestBody(jsonType)))
     }
+
+    /** IPv4 actuales del portátil (GET /v1/addresses). Los hosts antiguos responden 404. */
+    suspend fun addresses(c: LemoConnection): AddressesResponse =
+        decode(c, Request.Builder().get().url(c.baseUrl + "/v1/addresses"), AddressesResponse.serializer())
 
     suspend fun brainStatus(c: LemoConnection): BrainStatus =
         decode(c, Request.Builder().get().url(c.baseUrl + "/v1/brain/status"), BrainStatus.serializer())
@@ -147,15 +158,33 @@ internal fun httpError(status: Int, body: String): LemoException {
     return LemoException(message, status, parsed?.error.orEmpty())
 }
 
+/**
+ * Fallo al abrir la conexión (no llega al portátil en esa dirección): rehusada, sin ruta, host
+ * desconocido o tiempo de conexión agotado. Solo en estos casos tiene sentido probar otra dirección.
+ */
+internal fun isUnreachable(e: Throwable): Boolean = generateSequence(e) { it.cause }.any {
+    it is ConnectException ||
+        it is UnknownHostException ||
+        it is NoRouteToHostException ||
+        (it is SocketTimeoutException && it.message?.contains("connect", ignoreCase = true) == true)
+}
+
 /** Traduce un fallo de red a un mensaje comprensible en español. */
 internal fun networkError(e: IOException): LemoException {
     // El gestor de confianza lanza CertificateException; OkHttp la envuelve en SSLException (IOException).
     val certificate = generateSequence<Throwable>(e) { it.cause }.any { it is CertificateException }
-    return when {
-        certificate -> LemoException(
+    if (certificate) {
+        return LemoException(
             "El certificado del portátil ya no coincide. Si reinstalaste Lemo Host, vuelve a emparejar el móvil.",
         )
-        e is java.net.SocketTimeoutException -> LemoException("El portátil tarda demasiado en responder.")
-        else -> LemoException("No se pudo conectar con el portátil. Revisa que esté encendido y en la misma red (o Tailscale).")
+    }
+    val unreachable = isUnreachable(e)
+    return when {
+        unreachable -> LemoException(NO_CONNECTION, unreachable = true)
+        e is SocketTimeoutException -> LemoException("El portátil tarda demasiado en responder.")
+        else -> LemoException(NO_CONNECTION)
     }
 }
+
+private const val NO_CONNECTION =
+    "No se pudo conectar con el portátil. Revisa que esté encendido y en la misma red (o Tailscale)."

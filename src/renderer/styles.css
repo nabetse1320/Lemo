@@ -2199,6 +2199,64 @@ select {
   font-variant-numeric: tabular-nums;
 }
 
+/* QR de emparejamiento del móvil: el código grande a la izquierda y las instrucciones al lado. */
+.pair-qr-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.pair-qr {
+  flex: none;
+  width: 156px;
+  height: 156px;
+  padding: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 0 0 0 1px var(--card-border);
+}
+
+.pair-qr svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pair-qr-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pair-qr-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.pair-manual {
+  border-top: 1px solid var(--card-border);
+  padding-top: 8px;
+}
+
+.pair-manual > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.pair-manual[open] > summary {
+  margin-bottom: 6px;
+}
+
+.pair-manual > p + p {
+  margin-top: 4px;
+}
+
 .pair-expired {
   margin: 0;
   font-size: 14px;

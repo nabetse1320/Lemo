@@ -78,7 +78,14 @@ export function lanAddresses(): string[] {
       if ((fam === "IPv4" || fam === 4) && !a.internal) out.add(a.address);
     }
   }
-  return [...out];
+  // Primero las de la red de casa (más rápidas); las de Tailscale (100.64.0.0/10) al final.
+  return [...out].sort((a, b) => Number(isTailscaleIp(a)) - Number(isTailscaleIp(b)));
+}
+
+/** true si la IPv4 es del rango CGNAT que usa Tailscale (100.64.0.0/10). */
+export function isTailscaleIp(ip: string): boolean {
+  const m = /^100\.(\d+)\./.exec(ip);
+  return !!m && Number(m[1]) >= 64 && Number(m[1]) <= 127;
 }
 
 function readOptional(path: string): string | undefined {

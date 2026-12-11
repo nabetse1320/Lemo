@@ -25,6 +25,7 @@ import {
   type PairCodeResponse,
 } from "../shared/host-protocol";
 import { isProviderReady } from "./providers";
+import qrcode from "qrcode-generator";
 import { cancelSpeech, isSpanishVoice, isSpeaking, listVoices, onVoicesChanged, speak } from "./voice";
 import { createRecognizer, hasWebGpu, prepareWhisper, whisperModelStatus, type Recognizer } from "./stt";
 
@@ -2719,24 +2720,38 @@ export class SettingsPanel {
     }
 
     const [first, ...others] = res.addresses;
-    const nodes: Node[] = [
+    // QR: lleva direcciones (casa y Tailscale), código y huella; el móvil comprueba la huella solo.
+    const qrBox = make("div", "pair-qr");
+    if (first) qrBox.append(qrSvg(pairLink(res)));
+    const qrText = make("div", "pair-qr-text");
+    qrText.append(
+      make("p", "pair-qr-title", "Escanéalo con el móvil"),
+      make("p", "hint", "Con la cámara del móvil o con «Escanear código QR» en la app Lemo."),
+    );
+    this.phoneCountdownEl = make("p", "hint pair-countdown");
+    qrText.append(this.phoneCountdownEl);
+    const qrRow = make("div", "pair-qr-row");
+    qrRow.append(qrBox, qrText);
+    if (!first) qrBox.hidden = true;
+
+    const manual = make("details", "pair-manual");
+    manual.append(make("summary", "", "¿No puedes escanear? Escríbelo a mano"));
+    manual.append(
       make("p", "pair-big", res.code),
       make(
         "p",
         "pair-line",
         first ? `Dirección: ${first}:${res.port}` : "Dirección: no encuentro una dirección del portátil en la red.",
       ),
-    ];
+    );
     if (others.length > 0) {
-      nodes.push(make("p", "hint pair-others", `Otras: ${others.map((a) => `${a}:${res.port}`).join(", ")}`));
+      manual.append(make("p", "hint pair-others", `Otras: ${others.map((a) => `${a}:${res.port}`).join(", ")}`));
     }
-    nodes.push(
+    manual.append(
       make("p", "pair-line", `Huella: ${fingerprintShort(res.fingerprint256)}`),
       make("p", "hint", "En la app Lemo del móvil escribe la dirección y el código. Comprueba que la huella coincide."),
     );
-    this.phoneCountdownEl = make("p", "hint pair-countdown");
-    nodes.push(this.phoneCountdownEl);
-    this.phoneBody.replaceChildren(...nodes);
+    this.phoneBody.replaceChildren(qrRow, manual);
     this.tickPhone();
   }
 
@@ -2879,4 +2894,46 @@ export class SettingsPanel {
     this.memoryStatusEl.textContent = text;
     this.memoryStatusEl.classList.toggle("error", isError);
   }
+}
+
+/** Enlace que codifica el QR de emparejamiento (lo lee la app Android: protocol/PairLink.kt). */
+function pairLink(res: PairCodeResponse): string {
+  const q = new URLSearchParams({
+    v: "1",
+    n: res.hostName,
+    a: res.addresses.join(","),
+    p: String(res.port),
+    c: res.code.replace(/[^0-9A-Za-z]/g, ""),
+    f: res.fingerprint256.replace(/[^0-9A-Fa-f]/g, "").toUpperCase(),
+  });
+  return `lemo://pair?${q.toString()}`;
+}
+
+/** QR como SVG (un solo trazado), con margen blanco para que lo lea cualquier cámara. */
+function qrSvg(text: string): SVGSVGElement {
+  const qr = qrcode(0, "L");
+  qr.addData(text, "Byte");
+  qr.make();
+  const n = qr.getModuleCount();
+  const quiet = 3;
+  const size = n + quiet * 2;
+  let d = "";
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) if (qr.isDark(r, c)) d += `M${c + quiet} ${r + quiet}h1v1h-1z`;
+  }
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+  svg.setAttribute("shape-rendering", "crispEdges");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Código QR para emparejar el móvil");
+  const bg = document.createElementNS(NS, "rect");
+  bg.setAttribute("width", String(size));
+  bg.setAttribute("height", String(size));
+  bg.setAttribute("fill", "#fff");
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "#0b1018");
+  svg.append(bg, path);
+  return svg;
 }

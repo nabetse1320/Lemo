@@ -60,13 +60,17 @@ class PinnedTrustManager(private val expectedFingerprint: String) : X509TrustMan
  * Cliente HTTP con el gestor de confianza indicado. El nombre del host no se verifica: el
  * certificado es autofirmado y la comprobación real es el pin.
  */
-fun newHostClient(trust: X509TrustManager, readTimeoutMs: Long = 30_000L): OkHttpClient {
+fun newHostClient(
+    trust: X509TrustManager,
+    connectTimeoutMs: Long = 10_000L,
+    readTimeoutMs: Long = 30_000L,
+): OkHttpClient {
     val context = SSLContext.getInstance("TLS")
     context.init(null, arrayOf<TrustManager>(trust), SecureRandom())
     return OkHttpClient.Builder()
         .sslSocketFactory(context.socketFactory, trust)
         .hostnameVerifier { _, _ -> true }
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
         .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()

@@ -10,25 +10,30 @@ import app.lemo.android.net.LemoConnection
 import app.lemo.android.net.LemoException
 import app.lemo.android.net.PinnedTrustManager
 import app.lemo.android.net.ProbeTrustManager
+import app.lemo.android.net.isUnreachable
 import app.lemo.android.net.newHostClient
 import app.lemo.android.protocol.AgentEvent
+import app.lemo.android.protocol.AgentEnvelope
 import app.lemo.android.protocol.BrainStatus
 import app.lemo.android.protocol.EventCursor
 import app.lemo.android.protocol.HOST_PROTOCOL_VERSION
 import app.lemo.android.protocol.HostAddress
 import app.lemo.android.protocol.LemoJson
+import app.lemo.android.protocol.PairLink
 import app.lemo.android.protocol.PairRequest
 import app.lemo.android.protocol.ReconnectBackoff
 import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.SessionSummary
 import app.lemo.android.protocol.SharedFile
+import app.lemo.android.protocol.isIpv4
+import app.lemo.android.protocol.normalizeFingerprint
+import app.lemo.android.protocol.normalizePairCode
 import app.lemo.android.protocol.parseAgentEvent
 import app.lemo.android.protocol.parseEnvelope
-import app.lemo.android.protocol.normalizePairCode
-import app.lemo.android.protocol.AgentEnvelope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,8 +41,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -99,45 +105,92 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
     /** Clientes con el pin de la huella ya usada (se reutilizan para la conexión keep-alive). */
     private var clientCache: Pair<String, OkHttpClient>? = null
 
+    /** Protege los cambios de la configuración guardada (dirección, direcciones conocidas). */
+    private val configLock = Any()
+
+    /** Una sola búsqueda de dirección alternativa a la vez (REST y SSE pueden fallar a la vez). */
+    private val failoverMutex = Mutex()
+
+    /** Se pide GET /v1/addresses una vez por conexión de eventos, al abrirse. */
+    @Volatile
+    private var addressCheckPending = false
+
     // ---------- Emparejamiento ----------
 
     /** Sondeo sin confianza previa: obtiene la huella para que el usuario la compare. */
-    suspend fun probe(address: HostAddress): ProbeResult = withContext(Dispatchers.IO) {
-        val trust = ProbeTrustManager()
-        val client = newHostClient(trust, readTimeoutMs = 15_000L)
-        val ping = try {
-            LemoApi.ping(LemoConnection(address.baseUrl, null, client))
-        } finally {
-            // El cliente del sondeo es de un solo uso: se cierran sus conexiones.
-            client.connectionPool.evictAll()
+    suspend fun probe(address: HostAddress, timeoutMs: Long = PROBE_TIMEOUT_MS): ProbeResult =
+        withContext(Dispatchers.IO) {
+            val trust = ProbeTrustManager()
+            val client = newHostClient(trust, connectTimeoutMs = timeoutMs, readTimeoutMs = timeoutMs)
+            val ping = try {
+                LemoApi.ping(LemoConnection(address.baseUrl, null, client))
+            } finally {
+                // El cliente del sondeo es de un solo uso: se cierran sus conexiones.
+                client.connectionPool.evictAll()
+            }
+            if (ping.app != "lemo-host") {
+                throw LemoException("Esa dirección no parece ser Lemo Host.")
+            }
+            if (ping.protocol > HOST_PROTOCOL_VERSION) {
+                throw LemoException("Lemo Host es más nuevo que esta app. Actualiza Lemo para Android.")
+            }
+            val fingerprint = trust.fingerprint
+                ?: throw LemoException("No se pudo leer el certificado del portátil.")
+            ProbeResult(address, ping.hostName, fingerprint)
         }
-        if (ping.app != "lemo-host") {
-            throw LemoException("Esa dirección no parece ser Lemo Host.")
+
+    /** Empareja con el código de un solo uso (paso manual); guarda la configuración cifrada. */
+    suspend fun pair(probe: ProbeResult, code: String): HostConfig =
+        completePairing(probe.address, probe.fingerprint, probe.hostName, code, addresses = emptyList())
+
+    /**
+     * Emparejamiento desde el QR o el enlace lemo://pair. Prueba las direcciones en orden con
+     * tiempo corto; la primera que responda debe tener la huella del enlace (la que muestra el PC).
+     * No hace falta comparar la huella a mano: el enlace salió del propio PC.
+     */
+    suspend fun pairWithLink(link: PairLink): HostConfig {
+        var reached: ProbeResult? = null
+        for (ip in link.addresses) {
+            try {
+                reached = probe(HostAddress(ip, link.port), timeoutMs = QUICK_TIMEOUT_MS)
+                break
+            } catch (e: LemoException) {
+                // Otra dirección: se sigue con la siguiente. Cualquier otro error (no es Lemo, etc.) se muestra.
+                if (!e.unreachable) throw e
+            }
         }
-        if (ping.protocol > HOST_PROTOCOL_VERSION) {
-            throw LemoException("Lemo Host es más nuevo que esta app. Actualiza Lemo para Android.")
+        val found = reached ?: throw LemoException(NOT_REACHABLE)
+        if (normalizeFingerprint(found.fingerprint) != link.fingerprintHex) {
+            throw LemoException(FINGERPRINT_MISMATCH)
         }
-        val fingerprint = trust.fingerprint
-            ?: throw LemoException("No se pudo leer el certificado del portátil.")
-        ProbeResult(address, ping.hostName, fingerprint)
+        return completePairing(found.address, found.fingerprint, found.hostName, link.code, link.addresses)
     }
 
-    /** Empareja con el código de un solo uso; guarda la configuración cifrada. */
-    suspend fun pair(probe: ProbeResult, code: String): HostConfig = withContext(Dispatchers.IO) {
-        val connection = LemoConnection(probe.address.baseUrl, null, pinnedClient(probe.fingerprint))
+    /** Canjea el código por el token (con el pin de la huella) y guarda la configuración. */
+    private suspend fun completePairing(
+        address: HostAddress,
+        fingerprint: String,
+        hostName: String,
+        code: String,
+        addresses: List<String>,
+    ): HostConfig = withContext(Dispatchers.IO) {
+        val connection = LemoConnection(address.baseUrl, null, pinnedClient(fingerprint))
         val response = LemoApi.pair(
             connection,
             PairRequest(code = normalizePairCode(code), deviceName = deviceName()),
         )
         val config = HostConfig(
-            address = probe.address.host,
-            port = probe.address.port,
+            address = address.host,
+            port = address.port,
             token = response.token,
-            fingerprint = probe.fingerprint,
-            hostName = response.hostName.ifBlank { probe.hostName },
+            fingerprint = fingerprint,
+            hostName = response.hostName.ifBlank { hostName },
             hostId = response.hostId,
             deviceId = response.deviceId,
+            addresses = addresses,
         )
+        // Si ya había otro portátil emparejado, su flujo de eventos se cierra antes de cambiar la configuración.
+        stopEvents()
         store.put(CONFIG_KEY, LemoJson.encodeToString(HostConfig.serializer(), config))
         cursor.reset()
         _config.value = config
@@ -214,6 +267,7 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
             .header("Authorization", "Bearer ${config.token}")
             .header("Accept", "text/event-stream")
             .build()
+        addressCheckPending = true
         _link.value = LinkState.Connecting
         source = EventSources.createFactory(events).newEventSource(request, listener)
     }
@@ -222,6 +276,10 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         override fun onOpen(eventSource: EventSource, response: Response) {
             attempt = 0
             _link.value = LinkState.Live
+            if (addressCheckPending) {
+                addressCheckPending = false
+                scope.launch { refreshAddresses() }
+            }
         }
 
         override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
@@ -234,7 +292,10 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
                 forgetLocal()
                 return
             }
-            if (running) scheduleReconnect()
+            if (running) {
+                // Solo un fallo de conexión (no llega a esa dirección) justifica probar otra dirección.
+                scheduleReconnect(unreachable = response == null && t != null && isUnreachable(t))
+            }
         }
 
         override fun onClosed(eventSource: EventSource) {
@@ -259,33 +320,113 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    private fun scheduleReconnect() {
+    /**
+     * Reintento con la espera de siempre. Si el fallo fue de conexión, antes de reconectar se
+     * prueba una pasada por las demás direcciones del portátil.
+     */
+    private fun scheduleReconnect(unreachable: Boolean = false) {
         val delayMs = ReconnectBackoff.delayMs(attempt)
         attempt++
         _link.value = LinkState.Retrying(((delayMs + 999) / 1000).toInt())
         retryJob?.cancel()
+        val failed = _config.value
         retryJob = scope.launch {
             delay(delayMs)
+            if (!running) return@launch
+            if (unreachable && failed != null) failover(failed)
             if (running) connect()
         }
     }
 
+    // ---------- Varias direcciones ----------
+
+    /**
+     * Tras un fallo de conexión: prueba el resto de direcciones del mismo portátil (una sola pasada,
+     * con el mismo pin y tiempo corto) y guarda la que responda como `address`. Devuelve la
+     * configuración que funciona ahora, o null si ninguna responde.
+     */
+    private suspend fun failover(failed: HostConfig): HostConfig? = failoverMutex.withLock {
+        val current = _config.value ?: return@withLock null
+        // Otra llamada ya cambió de dirección mientras esperábamos: basta con usar la nueva.
+        if (current.address != failed.address || current.port != failed.port) return@withLock current
+        for (candidate in current.candidateAddresses.filterNot { it == current.address }) {
+            if (answersPing(current, candidate)) {
+                updateConfig { it.copy(address = candidate) }
+                return@withLock _config.value
+            }
+        }
+        null
+    }
+
+    /** GET /v1/ping con el pin del portátil y tiempo corto: ¿responde esta dirección? */
+    private suspend fun answersPing(config: HostConfig, host: String): Boolean = withContext(Dispatchers.IO) {
+        val client = newHostClient(
+            PinnedTrustManager(config.fingerprint),
+            connectTimeoutMs = FAILOVER_TIMEOUT_MS,
+            readTimeoutMs = FAILOVER_TIMEOUT_MS,
+        )
+        try {
+            val ping = LemoApi.ping(LemoConnection(HostAddress(host, config.port).baseUrl, null, client))
+            ping.app == "lemo-host"
+        } catch (e: LemoException) {
+            false
+        } finally {
+            client.connectionPool.evictAll()
+        }
+    }
+
+    /**
+     * Pide las direcciones actuales del portátil (GET /v1/addresses) y guarda la lista si cambió.
+     * `address` no se toca: la llamada acaba de funcionar con la dirección que está en uso.
+     * Un host antiguo (404) o cualquier error se ignoran en silencio.
+     */
+    private suspend fun refreshAddresses() {
+        val reported = try {
+            authed { LemoApi.addresses(it) }
+        } catch (e: LemoException) {
+            return
+        }
+        val list = reported.addresses.filter(::isIpv4).distinct().take(MAX_HOST_ADDRESSES)
+        if (list.isEmpty()) return
+        updateConfig { if (it.addresses == list) null else it.copy(addresses = list) }
+    }
+
     // ---------- Internos ----------
 
-    /** Ejecuta una llamada con el token; un 401 desemparejra este móvil. */
+    /**
+     * Ejecuta una llamada con el token. Un 401 desemparejra este móvil. Si no se llega a la
+     * dirección, se prueba una pasada por las demás y la llamada se repite una vez.
+     */
     private suspend fun <T> authed(block: suspend (LemoConnection) -> T): T {
         val config = _config.value
             ?: throw LemoException("No estás emparejado con ningún portátil.", status = 401)
-        return try {
-            block(connectionFor(config))
+        try {
+            return block(connectionFor(config))
         } catch (e: LemoException) {
             if (e.status == 401) forgetLocal()
-            throw e
+            if (!e.unreachable) throw e
+            val working = failover(config) ?: throw e
+            return try {
+                block(connectionFor(working))
+            } catch (retry: LemoException) {
+                if (retry.status == 401) forgetLocal()
+                throw retry
+            }
         }
     }
 
     private fun connectionFor(config: HostConfig): LemoConnection =
         LemoConnection(config.baseUrl, config.token, pinnedClient(config.fingerprint))
+
+    /** Guarda y publica un cambio de la configuración. Si `transform` devuelve null, no cambia nada. */
+    private fun updateConfig(transform: (HostConfig) -> HostConfig?) {
+        synchronized(configLock) {
+            val current = _config.value ?: return
+            val next = transform(current) ?: return
+            store.put(CONFIG_KEY, LemoJson.encodeToString(HostConfig.serializer(), next))
+            _config.value = next
+        }
+    }
 
     @Synchronized
     private fun pinnedClient(fingerprint: String): OkHttpClient {
@@ -320,10 +461,29 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     private companion object {
         const val CONFIG_KEY = "host_config"
+
+        /** Sondeo manual (red normal). */
+        const val PROBE_TIMEOUT_MS = 10_000L
+
+        /** Emparejamiento por QR: varias direcciones en orden, así que tiempo corto. */
+        const val QUICK_TIMEOUT_MS = 5_000L
+
+        /** Cambio de dirección tras un fallo: unos segundos por dirección, no minutos. */
+        const val FAILOVER_TIMEOUT_MS = 3_000L
+
+        const val MAX_HOST_ADDRESSES = 8
+
+        const val NOT_REACHABLE =
+            "No llego al portátil. Comprueba que estás en la misma red o que Tailscale está activo en el móvil."
+        const val FINGERPRINT_MISMATCH = "La huella no coincide: ese código no es de tu portátil."
     }
 }
 
-/** Nombre del portátil y dirección a la que se emparejó este móvil. */
+/**
+ * Nombre del portátil y dirección a la que se emparejó este móvil.
+ * `addresses` son todas las IPv4 que conoce el móvil (red local y Tailscale); una configuración
+ * guardada antes de existir este campo se lee con la lista vacía.
+ */
 @kotlinx.serialization.Serializable
 data class HostConfig(
     val address: String,
@@ -334,8 +494,12 @@ data class HostConfig(
     val hostName: String,
     val hostId: String,
     val deviceId: String,
+    val addresses: List<String> = emptyList(),
 ) {
     val baseUrl: String get() = HostAddress(address, port).baseUrl
+
+    /** Direcciones a probar, en orden: la actual primero y después las demás, sin repetir. */
+    val candidateAddresses: List<String> get() = (listOf(address) + addresses).distinct()
 }
 
 /** Acceso a la aplicación desde el repositorio (para los ViewModels). */

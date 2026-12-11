@@ -1,5 +1,9 @@
 package app.lemo.android.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +41,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import app.lemo.android.PortraitCaptureActivity
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -51,13 +60,29 @@ import app.lemo.android.protocol.PAIR_CODE_LENGTH
 import app.lemo.android.protocol.fingerprintShort
 import app.lemo.android.protocol.normalizePairCode
 
-/** Emparejamiento en dos pasos: dirección del portátil (y su huella) y código de 8 caracteres. */
+/**
+ * Emparejamiento: lo normal es escanear el QR del PC. Como alternativa, a mano en dos pasos:
+ * dirección del portátil (y su huella) y código de 8 caracteres.
+ */
 @Composable
 fun PairingScreen(vm: AppViewModel) {
     val ui by vm.pairing.collectAsStateWithLifecycle()
     val busy = ui.probing || ui.pairing
     val codeReady = normalizePairCode(ui.code).length == PAIR_CODE_LENGTH
     val probe = ui.probe
+    val context = LocalContext.current
+
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        // Cancelar el escáner devuelve contents null: no hace nada.
+        result.contents?.let(vm::onPairLinkText)
+    }
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            scanLauncher.launch(lemoScanOptions())
+        } else {
+            vm.showMessage("Necesitamos la cámara para leer el QR. También puedes escribir la dirección y el código.")
+        }
+    }
 
     Box(
         modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
@@ -90,6 +115,37 @@ fun PairingScreen(vm: AppViewModel) {
                     textAlign = TextAlign.Center,
                 )
             }
+
+            WideButton(
+                text = "Escanear código QR",
+                loading = ui.pairing,
+                enabled = !busy,
+                onClick = {
+                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        scanLauncher.launch(lemoScanOptions())
+                    } else {
+                        cameraLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                },
+            )
+            if (ui.pairing) {
+                Text(
+                    "Emparejando…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Text(
+                "Si no puedes escanear, escribe la dirección y el código a mano.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
 
             StepCard(number = 1, title = "Dirección del portátil", done = probe != null) {
                 OutlinedTextField(
@@ -195,6 +251,14 @@ fun PairingScreen(vm: AppViewModel) {
         }
     }
 }
+
+/** Escáner solo de QR, sin pitido y con la pantalla fija en vertical (PortraitCaptureActivity). */
+private fun lemoScanOptions(): ScanOptions = ScanOptions()
+    .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+    .setPrompt("Apunta al código QR de Lemo en tu PC")
+    .setBeepEnabled(false)
+    .setOrientationLocked(true)
+    .setCaptureActivity(PortraitCaptureActivity::class.java)
 
 private val CodeStyle = TextStyle(
     fontFamily = FontFamily.Monospace,

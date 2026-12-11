@@ -23,6 +23,7 @@ import {
   type FsRequest,
   type HostCollection,
   type PairCodeResponse,
+  type AddressesResponse,
   type PairResponse,
   type WhoAmIResponse,
 } from "../shared/host-protocol";
@@ -136,6 +137,7 @@ type RouteName =
   | "screen_action"
   | "browser_action"
   | "vnc_info"
+  | "addresses"
   | "pair_new"
   | "brain_status"
   | "brain_settings"
@@ -214,6 +216,11 @@ function resolveRoute(path: string): Route | null {
     // /v1/vnc/tunnel no es una ruta normal: lo atiende el evento «upgrade».
     if (rest.length !== 2 || rest[1] !== "info") return null;
     return { name: "vnc_info", pattern: "/v1/vnc/info", methods: ["GET"] };
+  }
+
+  if (rest[0] === "addresses") {
+    if (rest.length !== 1) return null;
+    return { name: "addresses", pattern: "/v1/addresses", methods: ["GET"] };
   }
 
   if (rest[0] === "pair") {
@@ -645,6 +652,11 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       case "vnc_info":
         authenticate(deps, req);
         return vncInfo(ctx.paths);
+      case "addresses": {
+        authenticate(deps, req);
+        const out: AddressesResponse = { addresses: lanAddresses(), port: ctx.port };
+        return out;
+      }
       case "pair_new": {
         const d = authenticate(deps, req);
         const code = generatePairCode();

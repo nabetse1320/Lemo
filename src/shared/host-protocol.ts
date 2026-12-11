@@ -85,6 +85,18 @@ export interface PairResponse {
   hostName: string;
 }
 
+/**
+ * GET /v1/addresses (Bearer): direcciones IPv4 actuales del host, primero las de la red local y al
+ * final las de Tailscale (100.64.0.0/10). Los clientes las guardan y, si la dirección con la que se
+ * emparejaron no responde (p. ej. fuera de casa), prueban las demás con la misma huella fijada.
+ */
+export const ADDRESSES_PATH = "/v1/addresses";
+
+export interface AddressesResponse {
+  addresses: string[];
+  port: number;
+}
+
 export interface WhoAmIResponse {
   deviceId: string;
   deviceName: string;

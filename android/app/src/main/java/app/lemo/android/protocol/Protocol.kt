@@ -86,6 +86,10 @@ data class PairResponse(
 @Serializable
 data class PairRequest(val code: String, val deviceName: String)
 
+/** Respuesta de GET /v1/addresses (con Bearer): IPv4 actuales del portátil, primero la red local. */
+@Serializable
+data class AddressesResponse(val addresses: List<String> = emptyList(), val port: Int = 0)
+
 /** Error con el formato del host: { error, message (en español) }. */
 @Serializable
 data class ErrorResponse(val error: String = "", val message: String = "")
