@@ -22,6 +22,8 @@ import app.lemo.android.protocol.LemoJson
 import app.lemo.android.protocol.PairLink
 import app.lemo.android.protocol.PairRequest
 import app.lemo.android.protocol.ReconnectBackoff
+import app.lemo.android.protocol.ScreenActionResponse
+import kotlinx.serialization.json.JsonObject
 import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.SessionSummary
@@ -268,6 +270,10 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
     suspend fun stop(sessionId: String) = authed { LemoApi.stop(it, sessionId) }
 
     suspend fun respondApproval(id: String, allow: Boolean) = authed { LemoApi.respondApproval(it, id, allow) }
+
+    /** Acción en la pantalla del portátil (captura, clic, escribir…). Ver LemoApi.screenAction. */
+    suspend fun screenAction(name: String, input: JsonObject = JsonObject(emptyMap())): ScreenActionResponse =
+        authed { LemoApi.screenAction(it, name, input) }
 
     /** Descarga un archivo compartido a Descargas (o a la carpeta privada en Android 8-9). */
     suspend fun download(file: SharedFile, onProgress: (Float) -> Unit): SavedFile =

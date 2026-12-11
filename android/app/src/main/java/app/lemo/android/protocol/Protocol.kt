@@ -266,3 +266,21 @@ data class TaskRun(
 /** Respuesta de GET /v1/tasks/:id/runs (más reciente primero). */
 @Serializable
 data class TaskRunsResponse(val items: List<TaskRun> = emptyList())
+
+// ---------- Pantalla del portátil (control remoto desde el móvil) ----------
+
+/** Imagen de POST /v1/screen/action (screenshot): JPEG en base64 y su tamaño en píxeles. */
+@Serializable
+data class ScreenImage(
+    val data: String = "",
+    val mediaType: String = "image/jpeg",
+    val width: Int = 0,
+    val height: Int = 0,
+)
+
+/** Respuesta de POST /v1/screen/action. Las coordenadas de las acciones van en píxeles de la última captura. */
+@Serializable
+data class ScreenActionResponse(
+    val text: String? = null,
+    val image: ScreenImage? = null,
+)

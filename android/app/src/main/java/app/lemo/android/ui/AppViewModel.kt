@@ -534,6 +534,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         openChat(sessionId)
     }
 
+    /** Petición de ayuda desde un aviso: abre su conversación y, encima, la pantalla del portátil. */
+    fun openRemoteFromNotification(sessionId: String) {
+        if (repo.config.value == null) return
+        if (sessionId.isNotEmpty() && !(_screen.value == Screen.Chat && _chat.value.sessionId == sessionId)) {
+            if (_screen.value == Screen.Remote) remote.setVisible(false)
+            openChat(sessionId)
+        }
+        openRemoteScreen(sessionId.ifEmpty { null })
+    }
+
     /** Abre una conversación desde una tarea (p. ej. «Ver conversación» en el detalle). */
     fun openSessionFromTask(sessionId: String) {
         if (sessionId.isEmpty() || repo.config.value == null) return
@@ -559,8 +569,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * Atrás en las pantallas de tareas: detalle → lista; lista → conversaciones. (El chat sigue con
      * backToSessions().)
      */
+    // ---------- Pantalla del portátil (control remoto) ----------
+
+    /** Control remoto ligero de la pantalla del portátil (iniciar sesión, captchas…). */
+    val remote = RemoteControl(viewModelScope, repo) { toast(it) }
+    private var remoteReturn: Screen = Screen.Sessions
+
+    /** Abre la pantalla del portátil. `sessionId`: la conversación que pide ayuda, para «Ya terminé». */
+    fun openRemoteScreen(sessionId: String? = null) {
+        if (repo.config.value == null) return
+        if (_screen.value != Screen.Remote) remoteReturn = _screen.value
+        remote.reset(sessionId ?: _chat.value.sessionId)
+        _screen.value = Screen.Remote
+    }
+
+    fun closeRemoteScreen() {
+        remote.setVisible(false)
+        _screen.value = if (remoteReturn == Screen.Remote) Screen.Sessions else remoteReturn
+    }
+
     fun goBack() {
         when (_screen.value) {
+            Screen.Remote -> closeRemoteScreen()
             Screen.TaskDetail -> {
                 closeTaskDetail()
                 _screen.value = Screen.Tasks

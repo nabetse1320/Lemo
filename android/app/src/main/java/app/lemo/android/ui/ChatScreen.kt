@@ -1,5 +1,19 @@
 package app.lemo.android.ui
 
+import androidx.compose.material3.FloatingActionButtonDefaults
+import app.lemo.android.ui.theme.glass
+import app.lemo.android.ui.theme.accentFill
+import app.lemo.android.ui.theme.GlassSurface
+import app.lemo.android.ui.theme.BackdropSource
+import app.lemo.android.ui.theme.LocalBackdrop
+import app.lemo.android.ui.theme.backdropSource
+import app.lemo.android.ui.theme.liquidActive
+import app.lemo.android.ui.theme.liquidGroup
+import app.lemo.android.ui.theme.liquidLook
+import app.lemo.android.ui.theme.rememberLiquidGroup
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
@@ -108,7 +122,53 @@ fun ChatScreen(vm: AppViewModel) {
     val hostName = config?.hostName?.takeIf { it.isNotBlank() } ?: "el portátil"
     val sessionApprovals = chat.sessionId?.let { id -> approvals.values.filter { it.sessionId == id } }.orEmpty()
 
-    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    // El historial ocupa toda la pantalla y pasa por debajo de la cabecera y de la caja de escribir,
+    // que son de cristal líquido: se graba (listSource) para que ellas lo vean y lo doblen.
+    val density = LocalDensity.current
+    var topInset by remember { mutableStateOf(0.dp) }
+    var bottomInset by remember { mutableStateOf(0.dp) }
+    val listSource = remember { BackdropSource() }
+    val behind = LocalBackdrop.current
+    LaunchedEffect(bottomInset) {
+        if (followBottom && chat.items.isNotEmpty()) listState.scrollToItem(chat.items.lastIndex)
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().backdropSource(listSource),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topInset + 12.dp, bottom = bottomInset + 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            items(chat.items, key = { it.key }) { item ->
+                ChatItemView(
+                    item = item,
+                    onDownload = vm::downloadFile,
+                    onOpen = vm::openFile,
+                )
+            }
+        }
+        // Encima de la lista (vacía), para que sus sugerencias reciban los toques.
+        Box(modifier = Modifier.fillMaxSize().padding(top = topInset, bottom = bottomInset)) {
+            when {
+                chat.loading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                chat.items.isEmpty() -> EmptyChat(
+                    hostName = hostName,
+                    onSuggestion = { text ->
+                        vm.onInputChange(text)
+                        vm.sendMessage()
+                    },
+                )
+            }
+        }
+
+        CompositionLocalProvider(LocalBackdrop provides behind + listSource) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .onSizeChanged { topInset = with(density) { it.height.toDp() } },
+        ) {
         ChatHeader(
             title = chat.title,
             subtitle = when {
@@ -130,36 +190,13 @@ fun ChatScreen(vm: AppViewModel) {
             )
         }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                chat.loading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                chat.items.isEmpty() -> EmptyChat(
-                    hostName = hostName,
-                    onSuggestion = { text ->
-                        vm.onInputChange(text)
-                        vm.sendMessage()
-                    },
-                )
-            }
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                items(chat.items, key = { it.key }) { item ->
-                    ChatItemView(
-                        item = item,
-                        onDownload = vm::downloadFile,
-                        onOpen = vm::openFile,
-                    )
-                }
-            }
+        }
+
             androidx.compose.animation.AnimatedVisibility(
                 visible = !followBottom && chat.items.isNotEmpty(),
                 enter = fadeIn() + scaleIn(),
                 exit = fadeOut() + scaleOut(),
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = bottomInset + 10.dp),
             ) {
                 SmallFloatingActionButton(
                     onClick = {
@@ -167,17 +204,20 @@ fun ChatScreen(vm: AppViewModel) {
                         scope.launch { listState.animateScrollToItem(chat.items.lastIndex) }
                     },
                     shape = CircleShape,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    containerColor = Color.Transparent,
                     contentColor = MaterialTheme.colorScheme.onSurface,
+                    elevation = FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp),
+                    modifier = Modifier.glass(CircleShape, strong = true),
                 ) {
                     Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Ir al último mensaje")
                 }
             }
-        }
 
         Column(
             modifier = Modifier
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .onSizeChanged { bottomInset = with(density) { it.height.toDp() } }
                 .imePadding()
                 .navigationBarsPadding(),
         ) {
@@ -185,7 +225,11 @@ fun ChatScreen(vm: AppViewModel) {
             if (status != null) StatusLine(status)
 
             sessionApprovals.forEach { approval ->
-                ApprovalCard(approval = approval, onAnswer = vm::respondApproval)
+                ApprovalCard(
+                    approval = approval,
+                    onAnswer = vm::respondApproval,
+                    onOpenScreen = { vm.openRemoteScreen(approval.sessionId) },
+                )
             }
 
             Composer(
@@ -209,6 +253,7 @@ fun ChatScreen(vm: AppViewModel) {
                 },
             )
         }
+        }
     }
 }
 
@@ -221,7 +266,13 @@ private fun ChatHeader(
     onBack: () -> Unit,
     onToggleSpeak: () -> Unit,
 ) {
-    Surface(color = MaterialTheme.colorScheme.background) {
+    // Barra de cristal con las esquinas de abajo redondeadas: los mensajes pasan por debajo.
+    GlassSurface(
+        shape = RoundedCornerShape(bottomStart = 26.dp, bottomEnd = 26.dp),
+        strong = true,
+        elevation = 8.dp,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
         Column(Modifier.statusBarsPadding()) {
             Row(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 4.dp),
@@ -255,7 +306,6 @@ private fun ChatHeader(
                     )
                 }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
         }
     }
 }
@@ -284,11 +334,9 @@ private fun EmptyChat(hostName: String, onSuggestion: (String) -> Unit) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             SUGGESTIONS.forEach { text ->
-                Surface(
+                GlassSurface(
                     onClick = { onSuggestion(text) },
                     shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Text(
                         text,
@@ -313,16 +361,22 @@ private fun Composer(
     onStop: () -> Unit,
     onMic: () -> Unit,
 ) {
+    // Con cristal líquido, la caja y el botón son una sola gota: dos formas que se funden por un
+    // cuello de cristal (liquidGroup). Sin él, una píldora de cristal y un botón al lado.
+    val liquid = liquidActive()
+    val group = rememberLiquidGroup()
+    val pill = RoundedCornerShape(28.dp)
+    val listenTint = if (listening) MaterialTheme.colorScheme.error.copy(alpha = 0.45f) else null
+    val look = liquidLook(strong = true, tint = listenTint)
+    val neck = with(LocalDensity.current) { 22.dp.toPx() }
     Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (liquid) Modifier.liquidGroup(group, look, neck) else Modifier)
+            .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
-        Surface(
-            shape = RoundedCornerShape(26.dp),
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            border = BorderStroke(1.dp, if (listening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.weight(1f),
-        ) {
+        val field: @Composable () -> Unit = {
             Row(verticalAlignment = Alignment.Bottom) {
                 TextField(
                     value = input,
@@ -350,11 +404,24 @@ private fun Composer(
                 }
             }
         }
-        Spacer(Modifier.width(8.dp))
+        if (liquid) {
+            Surface(
+                shape = pill,
+                color = Color.Transparent,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                modifier = with(group) { Modifier.weight(1f).part(0, pill) },
+                content = field,
+            )
+        } else {
+            GlassSurface(shape = pill, strong = true, elevation = 6.dp, tint = listenTint, modifier = Modifier.weight(1f), content = field)
+        }
+        Spacer(Modifier.width(if (liquid) 6.dp else 8.dp))
+        // En la gota, el botón va dentro de un círculo de cristal un poco mayor.
+        val slot = if (liquid) with(group) { Modifier.size(58.dp).part(1, CircleShape).padding(6.dp) } else Modifier.size(52.dp)
         if (busy) {
             FilledIconButton(
                 onClick = onStop,
-                modifier = Modifier.size(52.dp),
+                modifier = slot,
                 colors = IconButtonDefaults.filledIconButtonColors(
                     containerColor = MaterialTheme.colorScheme.errorContainer,
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
@@ -363,13 +430,20 @@ private fun Composer(
                 Icon(LemoIcons.Stop, contentDescription = "Detener")
             }
         } else {
+            val canSend = input.isNotBlank() && !sending
             FilledIconButton(
                 onClick = onSend,
-                enabled = input.isNotBlank() && !sending,
-                modifier = Modifier.size(52.dp),
+                enabled = canSend,
+                modifier = if (liquid && !(canSend || sending)) slot else slot.accentFill(CircleShape, enabled = canSend || sending),
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = Color.Transparent,
+                    contentColor = Color.White,
+                    disabledContainerColor = Color.Transparent,
+                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
             ) {
                 if (sending) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
                 } else {
                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Enviar")
                 }

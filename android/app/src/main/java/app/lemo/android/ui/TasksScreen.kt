@@ -2,6 +2,7 @@
 
 package app.lemo.android.ui
 
+import app.lemo.android.ui.theme.GlassSurface
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
@@ -64,6 +65,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -167,7 +169,7 @@ fun TasksScreen(vm: AppViewModel) {
     val ui by vm.tasks.collectAsStateWithLifecycle()
     BackHandler(onBack = vm::goBack)
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Column(Modifier.fillMaxSize()) {
         TopBar("Tareas", "Se ejecutan en el portátil aunque el PC esté apagado", vm::goBack)
         PullToRefreshBox(
             isRefreshing = ui.loading && ui.loaded,
@@ -213,11 +215,9 @@ private fun TaskRow(task: ScheduledTask, busy: Boolean, onClick: () -> Unit, onT
     val dim = if (task.enabled || task.running) 1f else 0.6f
     // Las de «una vez» ya hechas no se pueden reactivar (habría que pedir otra fecha a Lemo).
     val canToggle = !busy && !(task.schedule.kind == "once" && !task.enabled && task.lastRunAt != null)
-    Surface(
+    GlassSurface(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -284,9 +284,8 @@ private fun TasksEmpty() {
         )
         Spacer(Modifier.height(12.dp))
         for (ex in EXAMPLES) {
-            Surface(
+            GlassSurface(
                 shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
             ) {
                 Text("«$ex»", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
@@ -326,7 +325,7 @@ fun TaskDetailScreen(vm: AppViewModel) {
     var viewer by remember { mutableStateOf<Pair<TaskRun, Int>?>(null) }
     BackHandler(onBack = vm::goBack)
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Column(Modifier.fillMaxSize()) {
         TopBar(task?.title?.ifBlank { "Tarea" } ?: "Tarea", task?.schedule?.describe(), vm::goBack)
         PullToRefreshBox(
             isRefreshing = ui.loading && ui.loaded && ui.runs.none { it.status == "running" },
@@ -419,10 +418,8 @@ private fun TaskSummaryCard(
     onDelete: () -> Unit,
 ) {
     val canToggle = !busy && !(task.schedule.kind == "once" && !task.enabled && task.lastRunAt != null)
-    Surface(
+    GlassSurface(
         shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp)) {
@@ -688,12 +685,15 @@ private fun ShotViewer(vm: AppViewModel, run: TaskRun, initial: Int, onClose: ()
 
 /** Acceso a «Tareas» desde el inicio, encima de las conversaciones. */
 @Composable
-fun TasksEntry(onClick: () -> Unit) {
-    Surface(
+fun TasksEntry(onClick: () -> Unit) =
+    EntryRow(Icons.Filled.DateRange, "Tareas programadas", "Ver, pausar o ejecutar, y su historial", onClick)
+
+/** Fila de acceso de la lista de conversaciones (tareas, pantalla del portátil…). */
+@Composable
+fun EntryRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+    GlassSurface(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -701,13 +701,13 @@ fun TasksEntry(onClick: () -> Unit) {
                 Modifier.size(36.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Filled.DateRange, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(18.dp))
+                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(18.dp))
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text("Tareas programadas", style = MaterialTheme.typography.titleMedium)
+                Text(title, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Ver, pausar o ejecutar, y su historial",
+                    subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

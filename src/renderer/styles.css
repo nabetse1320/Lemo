@@ -35,10 +35,10 @@
   --card-border: rgba(20, 60, 110, 0.14);
   --ink: #0f1b2a;
   --muted: #55657a;
-  --accent: #46c2ff;
-  --accent-deep: #1f8fd6;
-  --link: #1a7fc4;
-  --user-bubble: #cdeeff;
+  --accent: #b98cff;
+  --accent-deep: #7a45f0;
+  --link: #7a45f0;
+  --user-bubble: #e9ddff;
   --lemo-bubble: rgba(234, 241, 250, 0.9);
   --input-bg: rgba(255, 255, 255, 0.7);
   --danger: #b3261e;
@@ -54,8 +54,8 @@
     --card-border: rgba(140, 200, 255, 0.12);
     --ink: #e8f0fa;
     --muted: #9fb0c4;
-    --link: #6dc8ff;
-    --user-bubble: rgba(70, 194, 255, 0.26);
+    --link: #c3a4ff;
+    --user-bubble: rgba(167, 123, 255, 0.26);
     --lemo-bubble: rgba(255, 255, 255, 0.07);
     --input-bg: rgba(0, 0, 0, 0.22);
     --danger: #ff8a80;
@@ -129,7 +129,7 @@ select {
 }
 
 .lemo-character:hover:not(.dragging) .lemo-svg {
-  filter: drop-shadow(0 0 10px rgba(70, 194, 255, 0.4));
+  filter: drop-shadow(0 0 10px rgba(167, 123, 255, 0.4));
 }
 
 .lemo-character.dragging {
@@ -138,7 +138,7 @@ select {
 
 .lemo-character:focus-visible {
   border-radius: 22%;
-  box-shadow: 0 0 0 3px rgba(70, 194, 255, 0.55);
+  box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.55);
 }
 
 .lemo-svg {
@@ -324,7 +324,7 @@ select {
   pointer-events: none;
   background: #d6f3ff;
   clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%);
-  filter: drop-shadow(0 0 3px rgba(70, 194, 255, 0.9));
+  filter: drop-shadow(0 0 3px rgba(167, 123, 255, 0.9));
 }
 
 @keyframes lemo-bob {
@@ -411,7 +411,7 @@ select {
   -webkit-backdrop-filter: blur(16px) saturate(1.2);
   backdrop-filter: blur(16px) saturate(1.2);
   border: 1px solid var(--card-border);
-  box-shadow: 0 12px 36px rgba(10, 30, 60, 0.22), 0 2px 6px rgba(10, 30, 60, 0.08);
+  box-shadow: 0 12px 36px rgba(30, 10, 70, 0.22), 0 2px 6px rgba(30, 10, 70, 0.08);
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -491,7 +491,7 @@ select {
   height: 8px;
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 0 3px rgba(70, 194, 255, 0.25);
+  box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.25);
 }
 
 .chat-panel.busy .status-dot {
@@ -642,7 +642,7 @@ select {
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  border: 2px solid rgba(31, 143, 214, 0.25);
+  border: 2px solid rgba(122, 69, 240, 0.25);
   border-top-color: var(--accent-deep);
   animation: spin 0.8s linear infinite;
 }
@@ -657,8 +657,8 @@ select {
   margin: 0 12px 8px;
   padding: 10px 12px;
   border-radius: 12px;
-  background: rgba(70, 194, 255, 0.16);
-  border: 1px solid rgba(31, 143, 214, 0.35);
+  background: rgba(167, 123, 255, 0.16);
+  border: 1px solid rgba(122, 69, 240, 0.35);
 }
 
 .approval-text {
@@ -974,7 +974,7 @@ select {
 .stop-btn:focus-visible,
 .settings-form input:focus-visible,
 .settings-form select:focus-visible {
-  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: 1px;
 }
 
@@ -1030,11 +1030,11 @@ select {
   background: var(--card);
   color: var(--ink);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(10, 30, 60, 0.18);
+  box-shadow: 0 1px 3px rgba(30, 10, 70, 0.18);
 }
 
 .settings-tab:focus-visible {
-  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: 1px;
 }
 
@@ -1066,7 +1066,7 @@ select {
 }
 
 .settings-panel:focus-visible {
-  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: 2px;
 }
 
@@ -1241,7 +1241,7 @@ select {
 
 /* Cambios sin guardar: el botón Guardar se resalta. */
 .btn-primary.is-dirty {
-  box-shadow: 0 0 0 3px rgba(70, 194, 255, 0.45);
+  box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.45);
 }
 
 .save-status {
@@ -1371,7 +1371,7 @@ select {
 
 .memory-forget:focus-visible,
 .memory-clear:focus-visible {
-  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: 1px;
 }
 
@@ -1409,8 +1409,8 @@ select {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink);
-  background: rgba(70, 194, 255, 0.22);
-  border: 1px solid rgba(31, 143, 214, 0.4);
+  background: rgba(167, 123, 255, 0.22);
+  border: 1px solid rgba(122, 69, 240, 0.4);
 }
 
 .warn {
@@ -1502,7 +1502,7 @@ select {
 }
 
 .model-toggle:focus-visible {
-  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: 1px;
 }
 
@@ -1619,7 +1619,7 @@ select {
   border-radius: 14px;
   background: var(--card);
   border: 1px solid var(--card-border);
-  box-shadow: 0 12px 36px rgba(10, 30, 60, 0.25);
+  box-shadow: 0 12px 36px rgba(30, 10, 70, 0.25);
 }
 
 .notice-text {
@@ -1741,7 +1741,7 @@ select {
 }
 
 .sessions-search:focus-visible {
-  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: 1px;
 }
 
@@ -1796,7 +1796,7 @@ select {
 }
 
 .session-open:focus-visible {
-  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: -2px;
 }
 
@@ -1872,11 +1872,11 @@ select {
 
 @keyframes mic-ring {
   0% {
-    box-shadow: 0 0 0 0 rgba(70, 194, 255, 0.55);
+    box-shadow: 0 0 0 0 rgba(167, 123, 255, 0.55);
   }
   70%,
   100% {
-    box-shadow: 0 0 0 10px rgba(70, 194, 255, 0);
+    box-shadow: 0 0 0 10px rgba(167, 123, 255, 0);
   }
 }
 
@@ -1906,7 +1906,7 @@ select {
   border-radius: 12px;
   font-size: 12.5px;
   background: color-mix(in srgb, var(--accent) 14%, transparent);
-  border: 1px solid rgba(31, 143, 214, 0.35);
+  border: 1px solid rgba(122, 69, 240, 0.35);
 }
 
 /* Pantalla que controla Lemo: tira de una línea fijada encima de la conversación. La imagen grande
@@ -2098,7 +2098,7 @@ select {
 }
 
 .stt-card:focus-within {
-  outline: 2px solid rgba(31, 143, 214, 0.75);
+  outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: 1px;
 }
 
@@ -2596,7 +2596,7 @@ select {
 
 @keyframes run-pulse {
   50% {
-    box-shadow: 0 0 0 4px rgba(70, 194, 255, 0.25);
+    box-shadow: 0 0 0 4px rgba(167, 123, 255, 0.25);
   }
 }
 
@@ -2858,4 +2858,280 @@ select {
 
 .switch input:disabled + .switch-track {
   opacity: 0.5;
+}
+
+/* ======================================================================================
+   Cristal líquido morado. Va al final para ganar a las reglas de arriba con la misma
+   especificidad: variables de color, paneles translúcidos con brillos de aurora dentro, canto
+   de vidrio (brillo arriba, reflejo abajo) y acentos en degradado violeta → orquídea.
+   ====================================================================================== */
+
+:root {
+  --accent: #8b5cff;
+  --accent-deep: #7a45f0;
+  --accent-2: #c04ceb;
+  --accent-grad: linear-gradient(135deg, #8b5cff 0%, #b04cf0 100%);
+  --ink: #1e1335;
+  --muted: #6a5c86;
+  --link: #7a45f0;
+  --card: rgba(255, 255, 255, 0.78);
+  --card-border: rgba(122, 69, 240, 0.16);
+  --glass-top: rgba(255, 255, 255, 0.84);
+  --glass-bottom: rgba(243, 234, 255, 0.8);
+  --glass-glow-a: rgba(183, 148, 255, 0.38);
+  --glass-glow-b: rgba(242, 166, 255, 0.28);
+  --glass-edge: rgba(255, 255, 255, 0.95);
+  --glass-tail-top: #fbf8ff;
+  --glass-tail-bottom: #f1e6ff;
+  --glass-edge-low: rgba(183, 155, 255, 0.35);
+  --glass-shadow: 0 18px 48px rgba(76, 30, 160, 0.26), 0 3px 10px rgba(76, 30, 160, 0.12);
+  --user-bubble: var(--accent-grad);
+  --lemo-bubble: rgba(255, 255, 255, 0.62);
+  --lemo-bubble-border: rgba(255, 255, 255, 0.9);
+  --input-bg: rgba(255, 255, 255, 0.6);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #a77bff;
+    --accent-deep: #8b5cff;
+    --accent-2: #d86bff;
+    --ink: #f2ecff;
+    --muted: #b6aad4;
+    --link: #c9adff;
+    --card: rgba(30, 18, 58, 0.86);
+    --card-border: rgba(214, 190, 255, 0.16);
+    --glass-top: rgba(52, 30, 100, 0.84);
+    --glass-bottom: rgba(20, 11, 42, 0.9);
+    --glass-glow-a: rgba(139, 92, 255, 0.42);
+    --glass-glow-b: rgba(216, 107, 255, 0.24);
+    --glass-edge: rgba(255, 255, 255, 0.34);
+    --glass-tail-top: #3a2470;
+    --glass-tail-bottom: #2c1650;
+    --glass-edge-low: rgba(217, 194, 255, 0.14);
+    --glass-shadow: 0 18px 50px rgba(8, 2, 24, 0.55), 0 3px 10px rgba(8, 2, 24, 0.3);
+    --lemo-bubble: rgba(255, 255, 255, 0.075);
+    --lemo-bubble-border: rgba(255, 255, 255, 0.12);
+    --input-bg: rgba(10, 4, 26, 0.34);
+  }
+}
+
+/* Panel: vidrio con dos brillos de aurora dentro y un canto que brilla arriba. */
+.chat-panel {
+  border-radius: 22px;
+  background:
+    radial-gradient(120% 70% at 0% 0%, var(--glass-glow-a), transparent 62%),
+    radial-gradient(90% 60% at 100% 100%, var(--glass-glow-b), transparent 60%),
+    linear-gradient(165deg, var(--glass-top), var(--glass-bottom));
+  -webkit-backdrop-filter: blur(26px) saturate(1.7);
+  backdrop-filter: blur(26px) saturate(1.7);
+  border: 1px solid var(--glass-edge-low);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    inset 0 -1px 0 var(--glass-edge-low),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.04),
+    var(--glass-shadow);
+}
+
+/* Veta de luz en el tercio de arriba del panel. */
+.chat-panel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), transparent 34%);
+}
+
+.chat-panel > * {
+  position: relative;
+}
+
+.chat-panel > .chat-tail {
+  position: absolute;
+}
+
+.chat-tail {
+  background: var(--glass-tail-bottom);
+  border-color: var(--glass-edge-low);
+}
+
+.chat-panel.below .chat-tail {
+  background: var(--glass-tail-top);
+  border-color: var(--glass-edge);
+}
+
+.status-dot {
+  background: var(--accent-grad);
+  box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.28), 0 0 10px rgba(192, 76, 235, 0.6);
+}
+
+.icon-btn:hover {
+  background: rgba(167, 123, 255, 0.18);
+}
+
+/* Burbujas: la tuya en degradado con canto de vidrio; la de Lemo, cristal claro. */
+.msg-body {
+  border-radius: 16px;
+}
+
+.msg-user .msg-body {
+  background: var(--accent-grad);
+  color: #fff;
+  border-bottom-right-radius: 6px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(122, 69, 240, 0.28);
+}
+
+.msg-user .msg-body code {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.msg-lemo .msg-body {
+  background: var(--lemo-bubble);
+  border: 1px solid var(--lemo-bubble-border);
+  border-bottom-left-radius: 6px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.spinner {
+  border-color: rgba(167, 123, 255, 0.25);
+  border-top-color: var(--accent);
+}
+
+/* Caja de escribir: cristal hundido; enviar, botón de vidrio en degradado. */
+.input-row {
+  border-top: 1px solid var(--glass-edge-low);
+}
+
+.input {
+  border-radius: 16px;
+  background: var(--input-bg);
+  border: 1px solid var(--glass-edge-low);
+  box-shadow: inset 0 1px 2px rgba(20, 6, 50, 0.18);
+}
+
+.input:focus {
+  border-color: rgba(167, 123, 255, 0.7);
+  box-shadow: inset 0 1px 2px rgba(20, 6, 50, 0.18), 0 0 0 3px rgba(167, 123, 255, 0.22);
+}
+
+.send-btn {
+  background: var(--accent-grad);
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 4px 14px rgba(139, 92, 255, 0.45);
+}
+
+.send-btn:hover {
+  background: linear-gradient(135deg, #9b70ff 0%, #c25cf5 100%);
+}
+
+.btn {
+  border-radius: 12px;
+  border-color: var(--glass-edge-low);
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.btn-primary {
+  background: var(--accent-grad);
+  border-color: transparent;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(139, 92, 255, 0.35);
+}
+
+.btn-primary:hover {
+  background: linear-gradient(135deg, #9b70ff 0%, #c25cf5 100%);
+}
+
+.btn-ghost:hover {
+  background: rgba(167, 123, 255, 0.16);
+}
+
+/* Permisos: cristal teñido de violeta; las peticiones de ayuda, de orquídea. */
+.approval {
+  border-radius: 16px;
+  background: linear-gradient(160deg, rgba(167, 123, 255, 0.2), rgba(167, 123, 255, 0.08));
+  border: 1px solid rgba(167, 123, 255, 0.38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.approval.is-handoff {
+  background: linear-gradient(160deg, rgba(216, 107, 255, 0.24), rgba(216, 107, 255, 0.08));
+  border-color: rgba(216, 107, 255, 0.45);
+}
+
+.file-card {
+  border-radius: 14px;
+  border-color: var(--glass-edge-low);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.settings-tabs {
+  border-radius: 14px;
+  border-color: var(--glass-edge-low);
+  box-shadow: inset 0 1px 2px rgba(20, 6, 50, 0.16);
+}
+
+.settings-tab {
+  border-radius: 10px;
+}
+
+.settings-tab.active {
+  background: var(--accent-grad);
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 2px 8px rgba(139, 92, 255, 0.35);
+}
+
+/* Cristal líquido (liquid.ts): la caja de escribir y el botón forman una gota que dobla los
+   mensajes. Los mensajes pasan por debajo de ella cuando no hay estado ni permisos a la vista. */
+:root {
+  --lens-tint-top: rgba(255, 255, 255, 0.55);
+  --lens-tint-bottom: rgba(246, 238, 255, 0.66);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --lens-tint-top: rgba(44, 26, 86, 0.5);
+    --lens-tint-bottom: rgba(22, 12, 46, 0.62);
+  }
+}
+
+.input-row.liquid {
+  position: relative;
+  z-index: 1;
+  border-top: 0;
+  gap: 6px;
+}
+
+.liquid-lens {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    var(--lens-shade, none) 0 0 / 100% 100% no-repeat,
+    linear-gradient(180deg, var(--lens-tint-top), var(--lens-tint-bottom));
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+.input-row.liquid .input,
+.input-row.liquid .input:focus {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.input-row.liquid .mic-btn {
+  background: transparent;
+}
+
+.input-row.liquid .mic-btn:hover {
+  background: rgba(167, 123, 255, 0.2);
+}
+
+.chat-main:has(> .input-row.liquid):has(> .status-line[hidden]):has(> .approval[hidden]) > .messages {
+  margin-bottom: -52px;
+  padding-bottom: 60px;
 }

@@ -1,5 +1,6 @@
 package app.lemo.android.ui
 
+import app.lemo.android.ui.theme.GlassSurface
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -85,7 +86,7 @@ fun PairingScreen(vm: AppViewModel) {
     }
 
     Box(
-        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+        modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
         Column(
@@ -270,10 +271,8 @@ private val CodeStyle = TextStyle(
 /** Paso numerado del emparejamiento. */
 @Composable
 private fun StepCard(number: Int, title: String, done: Boolean, content: @Composable () -> Unit) {
-    Surface(
+    GlassSurface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

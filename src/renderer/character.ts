@@ -17,12 +17,12 @@ const SVG_MARKUP = `
 <svg class="lemo-svg" viewBox="0 0 160 160" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
   <defs>
     <linearGradient id="lemo-case-grad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#F5F8FC"/>
-      <stop offset="1" stop-color="#C3CDDA"/>
+      <stop offset="0" stop-color="#F8F5FE"/>
+      <stop offset="1" stop-color="#CBC2DE"/>
     </linearGradient>
     <linearGradient id="lemo-screen-grad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#17243D"/>
-      <stop offset="1" stop-color="#0A111F"/>
+      <stop offset="0" stop-color="#1F1442"/>
+      <stop offset="1" stop-color="#0B0620"/>
     </linearGradient>
     <linearGradient id="lemo-stand-grad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#97A3B4"/>
@@ -45,8 +45,8 @@ const SVG_MARKUP = `
     <g class="lemo-float">
       <g class="lemo-sprout">
         <path d="M80 30 L80 15" fill="none" stroke="#8C98AA" stroke-width="3.2" stroke-linecap="round"/>
-        <circle class="lemo-antenna-glow" cx="80" cy="11" r="7" fill="#46C2FF" opacity="0.35"/>
-        <circle cx="80" cy="11" r="4.4" fill="#7FD8FF"/>
+        <circle class="lemo-antenna-glow" cx="80" cy="11" r="7" fill="#B98CFF" opacity="0.35"/>
+        <circle cx="80" cy="11" r="4.4" fill="#E2C8FF"/>
         <circle cx="78.5" cy="9.5" r="1.4" fill="#FFFFFF" opacity="0.9"/>
       </g>
       <rect x="71" y="119" width="18" height="17" rx="3" fill="url(#lemo-stand-grad)"/>
@@ -57,29 +57,29 @@ const SVG_MARKUP = `
       <rect x="26" y="31.5" width="64" height="4" rx="2" fill="#FFFFFF" opacity="0.75"/>
       <rect x="28" y="40" width="104" height="70" rx="11" fill="url(#lemo-screen-grad)"/>
       <rect x="28" y="40" width="104" height="70" rx="11" fill="url(#lemo-scanlines)"/>
-      <circle class="lemo-led" cx="128" cy="116" r="2" fill="#46C2FF"/>
+      <circle class="lemo-led" cx="128" cy="116" r="2" fill="#B98CFF"/>
       <g class="lemo-face" filter="url(#lemo-glow)">
-        <rect class="lemo-blush" x="35" y="89" width="13" height="4" rx="2" fill="#46C2FF" opacity="0.35"/>
-        <rect class="lemo-blush" x="112" y="89" width="13" height="4" rx="2" fill="#46C2FF" opacity="0.35"/>
+        <rect class="lemo-blush" x="35" y="89" width="13" height="4" rx="2" fill="#B98CFF" opacity="0.35"/>
+        <rect class="lemo-blush" x="112" y="89" width="13" height="4" rx="2" fill="#B98CFF" opacity="0.35"/>
         <g class="eye eye-l">
           <g class="pupil">
-            <rect x="47" y="59" width="16" height="22" rx="8" fill="#46C2FF"/>
+            <rect x="47" y="59" width="16" height="22" rx="8" fill="#B98CFF"/>
             <rect x="51.5" y="62.5" width="5" height="6.5" rx="2.5" fill="#E8F8FF" opacity="0.9"/>
           </g>
         </g>
         <g class="eye eye-r">
           <g class="pupil">
-            <rect x="97" y="59" width="16" height="22" rx="8" fill="#46C2FF"/>
+            <rect x="97" y="59" width="16" height="22" rx="8" fill="#B98CFF"/>
             <rect x="101.5" y="62.5" width="5" height="6.5" rx="2.5" fill="#E8F8FF" opacity="0.9"/>
           </g>
         </g>
-        <path class="lemo-brow" d="M44 54 L63 49" fill="none" stroke="#46C2FF" stroke-width="3" stroke-linecap="round"/>
-        <path class="lemo-brow" d="M116 54 L97 49" fill="none" stroke="#46C2FF" stroke-width="3" stroke-linecap="round"/>
-        <path class="mouth-smile" d="M71 92 Q80 100 89 92" fill="none" stroke="#46C2FF" stroke-width="3.4" stroke-linecap="round"/>
-        <rect class="mouth-open" x="73" y="89" width="14" height="10" rx="5" fill="#46C2FF"/>
+        <path class="lemo-brow" d="M44 54 L63 49" fill="none" stroke="#B98CFF" stroke-width="3" stroke-linecap="round"/>
+        <path class="lemo-brow" d="M116 54 L97 49" fill="none" stroke="#B98CFF" stroke-width="3" stroke-linecap="round"/>
+        <path class="mouth-smile" d="M71 92 Q80 100 89 92" fill="none" stroke="#B98CFF" stroke-width="3.4" stroke-linecap="round"/>
+        <rect class="mouth-open" x="73" y="89" width="14" height="10" rx="5" fill="#B98CFF"/>
       </g>
       <path d="M32 104 L32 48 Q32 44 36 44 L64 44 Z" fill="#FFFFFF" opacity="0.05"/>
-      <g class="lemo-think" fill="#46C2FF">
+      <g class="lemo-think" fill="#B98CFF">
         <circle class="dot" cx="30" cy="20" r="3"/>
         <circle class="dot" cx="41" cy="13" r="3.6"/>
         <circle class="dot" cx="54" cy="7" r="4.2"/>

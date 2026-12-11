@@ -2,6 +2,8 @@
 
 package app.lemo.android.ui
 
+import app.lemo.android.ui.theme.AccentPill
+import app.lemo.android.ui.theme.GlassSurface
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -110,7 +113,7 @@ fun SessionsScreen(vm: AppViewModel) {
         if (config != null && !alertsDecided) enableAlerts()
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Cabecera: Lemo, estado de la conexión y menú.
             Row(
@@ -164,12 +167,25 @@ fun SessionsScreen(vm: AppViewModel) {
             }
 
             // La lista va dentro de un LazyColumn también cuando está vacía, para que "tirar para refrescar" funcione.
+            // Los avisos van arriba del todo: si aparecen con la lista en reposo, la lista sube para que se vean
+            // (un LazyColumn conserva el elemento visible y dejaría el aviso nuevo fuera de la pantalla).
+            val listState = rememberLazyListState()
+            val bannerKey = Pair(
+                ui.brain?.configured == false,
+                approvals.values.firstOrNull { it.sessionId.isNotEmpty() }?.id,
+            )
+            LaunchedEffect(bannerKey) {
+                if ((bannerKey.first || bannerKey.second != null) && listState.firstVisibleItemIndex <= 2) {
+                    listState.animateScrollToItem(0)
+                }
+            }
             PullToRefreshBox(
                 isRefreshing = ui.refreshing,
                 onRefresh = vm::refreshAll,
                 modifier = Modifier.weight(1f),
             ) {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -192,12 +208,14 @@ fun SessionsScreen(vm: AppViewModel) {
                     approvals.values.firstOrNull { it.sessionId.isNotEmpty() }?.let { approval ->
                         item(key = "approval") {
                             Banner(
-                                title = "Lemo pide permiso",
-                                text = "Toca para ver la conversación y responder.",
+                                title = if (approval.isHandoff) "Lemo necesita tu ayuda" else "Lemo pide permiso",
+                                text = if (approval.isHandoff) "Toca para hacerlo en la pantalla del portátil." else "Toca para ver la conversación y responder.",
                                 icon = { Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                                container = MaterialTheme.colorScheme.primaryContainer,
-                                content = MaterialTheme.colorScheme.onPrimaryContainer,
-                                onClick = { vm.openChat(approval.sessionId) },
+                                container = if (approval.isHandoff) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer,
+                                content = if (approval.isHandoff) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                                onClick = {
+                                    if (approval.isHandoff) vm.openRemoteScreen(approval.sessionId) else vm.openChat(approval.sessionId)
+                                },
                             )
                         }
                     }
@@ -205,6 +223,9 @@ fun SessionsScreen(vm: AppViewModel) {
                     // Tareas programadas del portátil (lista, historial y capturas).
                     item(key = "tasks") {
                         TasksEntry(onClick = vm::openTasks)
+                    }
+                    item(key = "remote") {
+                        RemoteEntry(onClick = { vm.openRemoteScreen() })
                     }
 
                     if (ui.items.isNotEmpty()) {
@@ -235,12 +256,10 @@ fun SessionsScreen(vm: AppViewModel) {
             }
         }
 
-        ExtendedFloatingActionButton(
+        AccentPill(
+            text = "Nueva conversación",
             onClick = { vm.openChat(null) },
             icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-            text = { Text("Nueva conversación") },
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .navigationBarsPadding()
@@ -338,7 +357,7 @@ private fun Banner(
     content: Color,
     onClick: (() -> Unit)? = null,
 ) {
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(22.dp)
     val body: @Composable () -> Unit = {
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.Top) {
             icon()
@@ -353,19 +372,21 @@ private fun Banner(
             }
         }
     }
-    if (onClick != null) {
-        Surface(onClick = onClick, shape = shape, color = container, contentColor = content, modifier = Modifier.fillMaxWidth()) { body() }
-    } else {
-        Surface(shape = shape, color = container, contentColor = content, modifier = Modifier.fillMaxWidth()) { body() }
-    }
+    // Cristal teñido del color del aviso; el texto usa el color «on» para leerse sobre la aurora.
+    GlassSurface(
+        onClick = onClick,
+        shape = shape,
+        tint = container.copy(alpha = 0.85f),
+        elevation = 6.dp,
+        contentColor = content,
+        modifier = Modifier.fillMaxWidth(),
+    ) { body() }
 }
 
 @Composable
 private fun SessionRow(session: SessionSummary, onClick: () -> Unit, onLongClick: () -> Unit) {
-    Surface(
+    GlassSurface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))

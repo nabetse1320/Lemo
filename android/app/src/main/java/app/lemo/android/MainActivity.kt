@@ -23,6 +23,9 @@ class MainActivity : ComponentActivity() {
     /** Tareas a abrir desde un aviso de tarea (EXTRA_OPEN_TASK); la interfaz las consume. */
     private val taskLinks = Channel<String>(Channel.UNLIMITED)
 
+    /** Pantalla del portátil a abrir desde una petición de ayuda (EXTRA_OPEN_REMOTE: conversación o ""). */
+    private val remoteLinks = Channel<String>(Channel.UNLIMITED)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -31,6 +34,7 @@ class MainActivity : ComponentActivity() {
             queueLink(intent)
             queueSession(intent)
             queueTask(intent)
+            queueRemote(intent)
         }
         setContent {
             LemoTheme {
@@ -44,6 +48,9 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     for (taskId in taskLinks) vm.openTaskFromNotification(taskId)
                 }
+                LaunchedEffect(Unit) {
+                    for (sessionId in remoteLinks) vm.openRemoteFromNotification(sessionId)
+                }
                 LemoRoot(vm)
             }
         }
@@ -56,6 +63,14 @@ class MainActivity : ComponentActivity() {
         queueLink(intent)
         queueSession(intent)
         queueTask(intent)
+        queueRemote(intent)
+    }
+
+    private fun queueRemote(intent: Intent?) {
+        if (intent?.hasExtra(EXTRA_OPEN_REMOTE) != true) return
+        val sessionId = intent.getStringExtra(EXTRA_OPEN_REMOTE).orEmpty()
+        intent.removeExtra(EXTRA_OPEN_REMOTE)
+        remoteLinks.trySend(sessionId)
     }
 
     /** Un aviso de tarea pide abrir su detalle. Se quita el extra para no volver a abrirlo al reprocesar. */
@@ -83,5 +98,8 @@ class MainActivity : ComponentActivity() {
 
         /** Id de la tarea cuyo detalle se abre (lo pone el aviso de una tarea en LemoNotifier). */
         const val EXTRA_OPEN_TASK = "app.lemo.android.OPEN_TASK"
+
+        /** Abre la pantalla del portátil; valor: la conversación que pidió ayuda (o ""). */
+        const val EXTRA_OPEN_REMOTE = "app.lemo.android.OPEN_REMOTE"
     }
 }

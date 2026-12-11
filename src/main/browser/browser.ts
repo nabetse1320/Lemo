@@ -54,7 +54,7 @@ const BROWSER_KEY_SET: ReadonlySet<string> = new Set<string>(BROWSER_KEYS);
 
 /** Longitud máxima de la frase de un handoff en la tarjeta de aprobación. */
 const HANDOFF_TEXT_MAX = 300;
-const HANDOFF_HINT = "Hazlo en la pantalla del portátil (o con «Tomar el control» desde el PC) y pulsa «Ya terminé».";
+const HANDOFF_HINT = "Hazlo en el portátil, desde el móvil («Abrir pantalla») o con «Tomar el control» en el PC, y pulsa «Ya terminé».";
 
 const PROMPT_SECTION = [
   "## Navegador del portátil",

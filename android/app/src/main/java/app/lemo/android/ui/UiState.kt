@@ -10,7 +10,7 @@ import app.lemo.android.protocol.SharedFile
 import app.lemo.android.protocol.TaskRun
 
 /** Pantallas de la app (navegación sencilla por estado). */
-enum class Screen { Pairing, Sessions, Chat, Tasks, TaskDetail }
+enum class Screen { Pairing, Sessions, Chat, Tasks, TaskDetail, Remote }
 
 /** Lista de tareas programadas (pantalla Tareas). */
 data class TasksUi(

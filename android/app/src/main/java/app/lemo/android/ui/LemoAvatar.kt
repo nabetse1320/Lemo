@@ -29,15 +29,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-private val CaseTop = Color(0xFFF5F8FC)
-private val CaseBottom = Color(0xFFC3CDDA)
-private val CaseStroke = Color(0xFFA7B2C1)
-private val ScreenTop = Color(0xFF17243D)
-private val ScreenBottom = Color(0xFF0A111F)
-private val Glow = Color(0xFF46C2FF)
-private val GlowSoft = Color(0xFF7FD8FF)
-private val Ear = Color(0xFFB3BECD)
-private val Stem = Color(0xFF8C98AA)
+private val CaseTop = Color(0xFFF8F5FE)
+private val CaseBottom = Color(0xFFCBC2DE)
+private val CaseStroke = Color(0xFFAEA4C6)
+private val ScreenTop = Color(0xFF1F1442)
+private val ScreenBottom = Color(0xFF0B0620)
+private val Glow = Color(0xFFB98CFF)
+private val GlowSoft = Color(0xFFE2C8FF)
+private val Ear = Color(0xFFBBB1D2)
+private val Stem = Color(0xFF9488AE)
 
 /**
  * La cabeza de Lemo, el mismo personaje del escritorio (src/renderer/character.ts), dibujada en un

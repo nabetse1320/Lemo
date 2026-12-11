@@ -103,7 +103,9 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
             .setAutoCancel(false)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(genericVersion)
-            .setContentIntent(openAppIntent(sessionId))
+            // Petición de ayuda: al tocarla se abre la pantalla del portátil para hacerlo desde el móvil.
+            .setContentIntent(if (handoff) openRemoteIntent(sessionId) else openAppIntent(sessionId))
+            .apply { if (handoff) addAction(0, "Abrir pantalla", openRemoteIntent(sessionId)) }
             .addAction(0, if (handoff) "Ya terminé" else "Permitir", answerIntent(id, allow = true))
             .addAction(0, if (handoff) "Cancelar" else "No", answerIntent(id, allow = false))
             .build()
@@ -119,6 +121,19 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
         return PendingIntent.getActivity(
             app,
             sessionId.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /** Abre la pantalla del portátil (petición de ayuda), encima de su conversación. */
+    private fun openRemoteIntent(sessionId: String): PendingIntent {
+        val intent = Intent(app, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_OPEN_REMOTE, sessionId)
+        }
+        return PendingIntent.getActivity(
+            app,
+            "remote:$sessionId".hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )

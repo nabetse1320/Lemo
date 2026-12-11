@@ -5,6 +5,7 @@ import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
 import type { PublicSettings, ScreenTarget, Session, SharedFile, UpdateStatus } from "../shared/types";
 import { computePanelPlacement, getLayout } from "./layout";
+import { LiquidLens, shapeOf } from "./liquid";
 import type { NoticeAction, VoiceUi } from "./dictation";
 import type { CallUi } from "./call";
 
@@ -349,6 +350,19 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.stopBtn.innerHTML = STOP_ICON;
     this.stopBtn.hidden = true;
     row.append(this.input, this.micBtn, this.sendBtn, this.stopBtn);
+    // Cristal líquido: la caja (con el micrófono) y el botón de enviar o detener son una sola gota
+    // que dobla los mensajes que pasan por debajo.
+    new LiquidLens(
+      row,
+      () => {
+        const field = shapeOf(this.input, row);
+        const mic = shapeOf(this.micBtn, row);
+        const pill = { x: field.x - 2, y: Math.min(field.y, mic.y) - 2, w: mic.x + mic.w - field.x + 6, h: Math.max(field.h, mic.h) + 4, r: 20 };
+        const btn = this.stopBtn.hidden ? this.sendBtn : this.stopBtn;
+        return [pill, shapeOf(btn, row, 4)];
+      },
+      { depth: 9, bevel: 12, blur: 7, smooth: 14 },
+    );
 
     // Pantalla que controla Lemo: una tira de una línea fijada arriba (miniatura, nombre y «Ver en
     // grande»). La imagen grande va en su propia ventana para no quitarle sitio al chat ni a los permisos.

@@ -9,6 +9,7 @@ import app.lemo.android.protocol.LemoJson
 import app.lemo.android.protocol.PairRequest
 import app.lemo.android.protocol.PairResponse
 import app.lemo.android.protocol.PingResponse
+import app.lemo.android.protocol.ScreenActionResponse
 import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionSummary
@@ -30,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -119,6 +121,21 @@ object LemoApi {
             put("allow", allow)
         }.toString()
         execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/approval").post(payload.toRequestBody(jsonType)))
+    }
+
+    // ---------- Pantalla del portátil ----------
+
+    /**
+     * Una acción de pantalla en el portátil (screenshot, left_click, type, key, scroll…), con los mismos
+     * nombres y argumentos que usa Lemo. El texto tecleado nunca se registra.
+     */
+    suspend fun screenAction(c: LemoConnection, name: String, input: JsonObject): ScreenActionResponse {
+        val payload = buildJsonObject {
+            put("name", name)
+            put("input", input)
+        }.toString()
+        val request = Request.Builder().url(c.baseUrl + "/v1/screen/action").post(payload.toRequestBody(jsonType))
+        return decode(c, request, ScreenActionResponse.serializer())
     }
 
     // ---------- Tareas programadas e historial ----------

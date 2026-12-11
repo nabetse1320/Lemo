@@ -6,13 +6,13 @@
     <title>Pantalla · Lemo</title>
     <style>
       :root {
-        --bg: #0b1018;
-        --bar: #121925;
-        --line: #243044;
-        --text: #e6edf6;
-        --muted: #8b98ab;
-        --accent: #46c2ff;
-        --accent-deep: #1f8fd6;
+        --bg: #0b0718;
+        --bar: #170f2c;
+        --line: #30254d;
+        --text: #f0eaff;
+        --muted: #a99dc6;
+        --accent: #b98cff;
+        --accent-deep: #7a45f0;
         color-scheme: dark;
       }
       * { box-sizing: border-box; }
@@ -47,12 +47,12 @@
       body.busy .dot {
         background: var(--accent);
         opacity: 1;
-        box-shadow: 0 0 0 0 rgba(70, 194, 255, 0.6);
+        box-shadow: 0 0 0 0 rgba(167, 123, 255, 0.6);
         animation: pulse 1.4s ease-out infinite;
       }
       @keyframes pulse {
-        0% { box-shadow: 0 0 0 0 rgba(70, 194, 255, 0.55); }
-        100% { box-shadow: 0 0 0 8px rgba(70, 194, 255, 0); }
+        0% { box-shadow: 0 0 0 0 rgba(167, 123, 255, 0.55); }
+        100% { box-shadow: 0 0 0 8px rgba(167, 123, 255, 0); }
       }
       .title { flex: none; font-weight: 600; white-space: nowrap; }
       .status {
@@ -78,13 +78,13 @@
         font: inherit;
         cursor: pointer;
       }
-      button:hover { background: #1a2333; }
+      button:hover { background: #241a40; }
       button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
       button svg { width: 16px; height: 16px; }
       .icon-btn { width: 30px; padding: 0; justify-content: center; color: var(--muted); }
-      .icon-btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent-deep); background: rgba(70, 194, 255, 0.12); }
-      .primary { border-color: var(--accent-deep); color: #d9f2ff; background: rgba(31, 143, 214, 0.22); }
-      .primary:hover { background: rgba(31, 143, 214, 0.34); }
+      .icon-btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent-deep); background: rgba(167, 123, 255, 0.12); }
+      .primary { border-color: var(--accent-deep); color: #efe4ff; background: rgba(122, 69, 240, 0.22); }
+      .primary:hover { background: rgba(122, 69, 240, 0.34); }
       .primary:disabled { opacity: 0.55; cursor: default; }
       .stage {
         position: relative;

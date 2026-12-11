@@ -1,5 +1,9 @@
 package app.lemo.android.ui
 
+import app.lemo.android.ui.theme.LocalGlass
+import app.lemo.android.ui.theme.glassEdge
+import app.lemo.android.ui.theme.accentBrush
+import app.lemo.android.ui.theme.GlassSurface
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -52,6 +56,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.border
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -76,10 +82,7 @@ fun ChatItemView(
 ) {
     when (item) {
         is ChatItem.Note -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-            ) {
+            GlassSurface(shape = RoundedCornerShape(50)) {
                 Text(
                     text = item.text,
                     style = MaterialTheme.typography.labelMedium,
@@ -90,10 +93,16 @@ fun ChatItemView(
             }
         }
         is ChatItem.User -> Row(Modifier.fillMaxWidth().padding(start = 48.dp), horizontalArrangement = Arrangement.End) {
+            // Burbuja propia: degradado violeta → orquídea con canto de cristal.
+            val bubble = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
             Surface(
-                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                shape = bubble,
+                color = Color.Transparent,
+                contentColor = Color.White,
+                modifier = Modifier
+                    .clip(bubble)
+                    .background(accentBrush())
+                    .border(glassEdge(LocalGlass.current), bubble),
             ) {
                 SelectionContainer {
                     Text(
@@ -190,10 +199,8 @@ fun FileCard(
     } else {
         "en el PC"
     }
-    Surface(
+    GlassSurface(
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
     ) {
         Row(
@@ -264,17 +271,20 @@ fun FileCard(
  * detalle como texto normal.
  */
 @Composable
-fun ApprovalCard(approval: PendingApproval, onAnswer: (id: String, allow: Boolean) -> Unit) {
+fun ApprovalCard(
+    approval: PendingApproval,
+    onAnswer: (id: String, allow: Boolean) -> Unit,
+    onOpenScreen: (() -> Unit)? = null,
+) {
     val lines = approval.summary.lines()
     val first = lines.firstOrNull().orEmpty()
     val detail = lines.drop(1).joinToString("\n").trimEnd()
     val handoff = approval.isHandoff
     val accent = if (handoff) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
-        shadowElevation = 2.dp,
+    GlassSurface(
+        shape = RoundedCornerShape(24.dp),
+        tint = accent.copy(alpha = 0.32f),
+        elevation = 6.dp,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
         Column(Modifier.padding(16.dp)) {
@@ -333,6 +343,18 @@ fun ApprovalCard(approval: PendingApproval, onAnswer: (id: String, allow: Boolea
                     }
                 }
             }
+            if (handoff && onOpenScreen != null) {
+                Spacer(Modifier.height(14.dp))
+                FilledTonalButton(onClick = onOpenScreen, modifier = Modifier.fillMaxWidth().height(46.dp)) {
+                    Text("Abrir pantalla")
+                }
+                Text(
+                    "Verás la pantalla del portátil y podrás tocar y escribir en ella.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp, start = 4.dp),
+                )
+            }
             Spacer(Modifier.height(14.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -352,19 +374,24 @@ fun ApprovalCard(approval: PendingApproval, onAnswer: (id: String, allow: Boolea
 /** Línea de estado sobre la caja de escritura (lo que Lemo está haciendo ahora). */
 @Composable
 fun StatusLine(text: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    // Píldora de cristal: los mensajes pasan por debajo y el texto se sigue leyendo.
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        GlassSurface(shape = RoundedCornerShape(50), strong = true) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
@@ -383,10 +410,8 @@ fun ScreenPreviewCard(
     val ratio = if (preview.width > 0 && preview.height > 0) preview.width.toFloat() / preview.height else 16f / 9f
     val description = "Lo que ve Lemo en la pantalla de ${preview.hostName}"
 
-    Surface(
+    GlassSurface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         if (!preview.expanded) {
