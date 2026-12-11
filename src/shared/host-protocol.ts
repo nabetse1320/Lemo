@@ -294,3 +294,289 @@ export interface ScreenActionResponse {
   /** Captura (screenshot) o recorte ampliado (zoom), JPEG en base64. */
   image?: { data: string; mediaType: "image/jpeg"; width: number; height: number };
 }
+
+// ======================================================================================
+// Fase 4: cerebro en el host. Lemo Host ejecuta los mismos motores que la app de escritorio
+// (src/main/providers, src/main/agent) para los clientes "ventana" (la app Android) y, más
+// adelante, para las tareas programadas. La app de escritorio sigue con su propio cerebro y solo
+// configura el del host (ajustes y credenciales) y genera códigos para emparejar el móvil.
+//
+// Conversaciones: el cerebro guarda cada conversación como un registro Session de la colección
+// "sessions" (mismo formato que la app de escritorio; updatedAt = último turno), así que el PC y el
+// móvil ven las mismas. Memoria: la colección "memories".
+//
+// Rutas (todas con Bearer):
+//   GET    /v1/brain/status                         → BrainStatus
+//   PUT    /v1/brain/settings     BrainSettingsPatch → BrainStatus  (ajustes del cerebro; sin secretos)
+//   PUT    /v1/brain/credentials  BrainCredentials   → BrainStatus  (credenciales de la IA, cifradas en el host)
+//   DELETE /v1/brain/credentials                     → BrainStatus  (olvida las credenciales; ChatGPT: revoca)
+//   POST   /v1/pair/new                              → PairCodeResponse (un dispositivo emparejado pide un
+//                                                       código para emparejar otro, p. ej. el móvil)
+//   GET    /v1/agent/sessions                        → AgentSessionsResponse (resúmenes, más reciente primero)
+//   POST   /v1/agent/send         AgentSendRequest   → AgentSendResponse (202; la respuesta llega por eventos)
+//   POST   /v1/agent/stop         { sessionId }      → { ok: true }
+//   POST   /v1/agent/approval     AgentApprovalRequest → { ok: true } (404 si ya no está pendiente)
+//   GET    /v1/agent/events?after=<seq>              → text/event-stream (ver AgentEnvelope)
+// Para leer una conversación completa: GET /v1/c/sessions/:id (fase 1). Para borrarla: DELETE.
+// Para descargar un archivo compartido (file_shared): GET /v1/tools/download?path=… (fase 2).
+//
+// Errores: 409 { error: "brain_not_configured" } si no hay credenciales; 409 { error: "busy" } si esa
+// conversación ya está respondiendo; 404 { error: "not_found" } si sessionId no existe; 400 bad_request.
+// ======================================================================================
+
+export type BrainErrorCode = "brain_not_configured" | "busy" | "not_found" | "bad_request";
+
+/**
+ * Ajustes del cerebro del host. Son los de la app de escritorio (Settings de shared/types) que tienen
+ * sentido en el host; la app los envía al conectar el cerebro y cada vez que cambian. El host los
+ * fusiona sobre DEFAULT_SETTINGS. Ignora lo demás (voz, atajos, ventana…).
+ */
+export interface BrainSettingsPatch {
+  provider?: string; // ProviderId
+  /** Solo model/baseUrl/vision de cada proveedor. */
+  providers?: Record<string, { model?: string; baseUrl?: string; vision?: boolean }>;
+  effort?: string; // Effort
+  memory?: boolean;
+  saveHistory?: boolean;
+  webSearch?: boolean;
+  handsTools?: boolean;
+  handsApprovalHost?: string; // HandsApprovalHost
+  requireApproval?: boolean;
+}
+
+export type BrainCredentials =
+  /** Una sesión de ChatGPT PROPIA del host (inicio de sesión aparte del de la app: los refresh
+   * tokens rotan, así que no se puede compartir el del PC). Mismo formato que ChatGPTSession. */
+  | {
+      provider: "chatgpt";
+      chatgpt: {
+        clientId: string;
+        accessToken: string;
+        refreshToken: string;
+        expiresAt: number;
+        scope: string;
+        account?: string;
+      };
+    }
+  /** Clave de API de un proveedor (anthropic, openai, openrouter…). */
+  | { provider: string; apiKey: string };
+
+export interface BrainStatus {
+  /** true si hay credenciales para el proveedor de los ajustes. */
+  configured: boolean;
+  provider: string;
+  model: string;
+  /** Cuenta de ChatGPT (email) si se conoce. Nunca tokens ni claves. */
+  account?: string;
+  /** Motivo en español si no está listo ("Conecta el portátil a ChatGPT desde Lemo en tu PC."). */
+  reason?: string;
+  /** Conversaciones que están respondiendo ahora. */
+  busy: string[];
+  /** Permisos pendientes (para mostrarlos al abrir la app). */
+  approvals: Array<{ id: string; sessionId: string; summary: string; at: number }>;
+}
+
+export interface PairCodeResponse {
+  /** Código de 8 caracteres (formato "XXXX-XXXX"), válido 10 minutos y un solo uso. */
+  code: string;
+  /** Caducidad según el reloj del HOST (puede no coincidir con el del cliente). */
+  expiresAt: number;
+  /**
+   * Milisegundos que le quedan al código cuando el host responde. Los clientes deben usar esto
+   * (Date.now() + expiresInMs) y no expiresAt, por si los relojes de los dos equipos no coinciden.
+   * Ausente en hosts antiguos.
+   */
+  expiresInMs?: number;
+  /** Direcciones IPv4 del host (LAN, Tailscale…), sin las internas. */
+  addresses: string[];
+  port: number;
+  hostName: string;
+  /** Huella SHA-256 del certificado ("AB:CD:…"): el móvil la compara antes de enviar el código. */
+  fingerprint256: string;
+}
+
+export interface AgentSessionsResponse {
+  items: Array<{
+    id: string;
+    title: string;
+    createdAt: number;
+    updatedAt: number;
+    messageCount: number;
+    provider: string;
+    model: string;
+  }>;
+}
+
+export interface AgentSendRequest {
+  /** null o ausente = conversación nueva. */
+  sessionId?: string | null;
+  text: string;
+}
+
+export interface AgentSendResponse {
+  sessionId: string;
+}
+
+export interface AgentApprovalRequest {
+  id: string;
+  allow: boolean;
+}
+
+/**
+ * Eventos del cerebro. Son los AssistantEvent de la app (shared/types: state, text_delta, progress,
+ * action, message_done, approval_request, remote_screen, screen_target, file_shared,
+ * conversation_reset, notice, error) más estos propios del host.
+ */
+export type AgentHostEvent =
+  /** Se resolvió un permiso (aquí o en otro dispositivo): cerrar la tarjeta. */
+  | { type: "approval_resolved"; id: string; allow: boolean }
+  /** La conversación cambió (nuevo turno guardado o creada): actualizar la lista. */
+  | { type: "session_updated"; session: AgentSessionsResponse["items"][number] }
+  /** El cliente pidió un `after` que ya no está en el búfer: recargar el estado y seguir. */
+  | { type: "resync" };
+
+/**
+ * Cada mensaje SSE: `id: <seq>\ndata: <AgentEnvelope JSON>\n\n`. `seq` crece de 1 en 1 desde que
+ * arranca el servicio (si el host reinicia, empieza de nuevo: `epoch` cambia y el cliente recarga).
+ * El host guarda los últimos AGENT_EVENT_BUFFER eventos para reconexiones (`after=<seq>`), excepto
+ * remote_screen, del que solo guarda el último de cada conversación. Cada 20 s envía un comentario
+ * SSE (`: ping`) para mantener viva la conexión.
+ */
+export interface AgentEnvelope {
+  seq: number;
+  /** Id aleatorio del arranque del servicio. */
+  epoch: string;
+  /** Conversación a la que pertenece ("" para eventos globales como resync). */
+  sessionId: string;
+  at: number;
+  event: { type: string; [k: string]: unknown };
+}
+
+export const AGENT_EVENT_BUFFER = 500;
+export const AGENT_SSE_PING_MS = 20_000;
+/** Un permiso sin respuesta se rechaza solo pasado este tiempo. */
+export const AGENT_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000;
+/** Conversaciones respondiendo a la vez como máximo (el portátil es modesto). */
+export const AGENT_MAX_CONCURRENT = 2;
+
+/**
+ * Huella corta para comparar a simple vista entre la app de escritorio y el móvil al emparejar:
+ * los 6 primeros bytes de la huella SHA-256 ("AB:CD:EF:01:23:45"). La app Android la calcula igual.
+ */
+export function fingerprintShort(fingerprint256: string): string {
+  return fingerprint256.toUpperCase().split(":").slice(0, 6).join(":");
+}
+
+// ======================================================================================
+// Escritorio remoto (VNC): «Tomar el control del portátil» abre TigerVNC en el PC contra el
+// servidor VNC del host (x11vnc, solo en 127.0.0.1). El tráfico va por la conexión TLS fijada y
+// autenticada de Lemo (no hace falta SSH ni abrir el puerto VNC a la red). La contraseña VNC la
+// escribe el usuario en TigerVNC; Lemo nunca la ve.
+//
+//   GET /v1/vnc/info    → VncInfo
+//   GET /v1/vnc/tunnel  con «Connection: Upgrade», «Upgrade: lemo-vnc» y Bearer
+//                       → 101 Switching Protocols y, desde ahí, bytes en bruto en los dos sentidos
+//                         con 127.0.0.1:<vncPort> del host (una conexión TCP por túnel).
+// Requiere la pantalla activada («lemo-host screen on»): si no, 403 { error: "screen_disabled" }.
+// 409 { error: "vnc_unavailable" } si no hay servidor VNC escuchando en ese puerto.
+// ======================================================================================
+
+export const VNC_UPGRADE_PROTOCOL = "lemo-vnc";
+export const VNC_DEFAULT_PORT = 5900;
+
+export interface VncInfo {
+  /** true si la pantalla está activada y hay un servidor VNC escuchando en 127.0.0.1:port. */
+  available: boolean;
+  port: number;
+  /** Motivo en español si no está disponible. */
+  reason?: string;
+}
+
+// ======================================================================================
+// Navegador del host: Lemo navega con un Firefox PROPIO del host (perfil aparte en
+// ~/.lemo-host/browser/, aligerado: un solo proceso de contenido, sin telemetría ni extensiones),
+// controlado por WebDriver BiDi en 127.0.0.1. La ventana está en la pantalla del host, así que el
+// usuario la ve en el portátil, en TigerVNC y en la vista previa del chat. Firefox se abre al
+// primer uso y se cierra tras BROWSER_IDLE_MS sin uso; si el usuario cierra la ventana, se vuelve
+// a abrir en la siguiente acción. Una acción a la vez (las demás esperan su turno).
+//
+//   POST /v1/browser/action  BrowserActionRequest → BrowserActionResponse
+//
+// Errores ({ error, message? }, message en español):
+//   403 screen_disabled     la pantalla del host está desactivada (lemo-host screen on).
+//   503 browser_unavailable no hay Firefox o no arranca (sin sesión gráfica…).
+//   400 bad_request         acción o argumentos no válidos.
+//   409 ref_not_found       ese número de elemento ya no existe: hay que volver a leer la página.
+//   409 password_field      type sobre un campo de contraseña: Lemo nunca escribe contraseñas.
+//
+// Lectura de la página (texto para el modelo), p. ej.:
+//   Página: Example Domain
+//   URL: https://example.com/
+//   (caracteres 0–12000 de 30512; para seguir: read con offset 12000)
+//
+//   # Example Domain
+//   This domain is for use in documentation examples…
+//   [1] enlace «Learn more» → https://iana.org/domains/example
+//   [2] campo «Buscar» (vacío)          [3] campo «Correo» = "ana@x.co"
+//   [4] botón «Enviar»                  [5] casilla «Recordarme» (marcada)
+//   [6] lista «País» = "Colombia"       [7] campo de contraseña «Contraseña»
+// Los números ([n]) valen hasta la siguiente lectura (cada lectura vuelve a numerar).
+// ======================================================================================
+
+export const BROWSER_ACTION_PATH = "/v1/browser/action";
+
+export const BROWSER_ACTIONS = ["open", "read", "click", "type", "key", "scroll", "back", "forward"] as const;
+export type BrowserActionName = (typeof BROWSER_ACTIONS)[number];
+
+/** Teclas que acepta la acción key. */
+export const BROWSER_KEYS = [
+  "Enter", "Escape", "Tab", "Backspace", "Space",
+  "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+  "PageUp", "PageDown", "Home", "End",
+] as const;
+export type BrowserKey = (typeof BROWSER_KEYS)[number];
+
+/** Caracteres de lectura por respuesta (read y las acciones que devuelven la página). */
+export const BROWSER_MAX_TEXT = 12_000;
+/** Firefox se cierra tras este tiempo sin acciones. */
+export const BROWSER_IDLE_MS = 30 * 60_000;
+/** Lado mayor de la vista previa (JPEG). */
+export const BROWSER_PREVIEW_MAX_SIDE = 1024;
+
+export interface BrowserActionRequest {
+  action: BrowserActionName;
+  /** open: dirección. Sin esquema se antepone https:// («example.com» → https://example.com). */
+  url?: string;
+  /** click / type: número del elemento en la última lectura ([12] → 12). */
+  ref?: number;
+  /** type: texto que REEMPLAZA el contenido del campo (máx. 5000 caracteres). */
+  text?: string;
+  /** type: pulsar Enter al terminar de escribir. */
+  submit?: boolean;
+  /** key: una de BROWSER_KEYS. */
+  key?: BrowserKey;
+  /** scroll: "down" (por defecto) o "up"; una pantalla menos un poco de solape. */
+  direction?: "up" | "down";
+  /** read: carácter desde el que seguir en páginas largas (lo indica la lectura anterior). */
+  offset?: number;
+  /** true: la respuesta trae una captura de la página (vista previa para el usuario, no para el modelo). */
+  preview?: boolean;
+}
+
+/**
+ * Qué devuelve cada acción en `text`:
+ * - open, back, forward: la lectura completa (desde 0) tras cargar la página.
+ * - click, type con submit, key: espera a que la página se asiente (carga o 8 s como máximo). Si cambió
+ *   la URL, la lectura completa; si no, «Hecho. Página: <título> (<url>). Usa read para ver los cambios.».
+ * - type sin submit: «Escrito en [n].».
+ * - scroll: «Bajé la página.» / «Subí la página.» y, si ya estaba al final/principio, lo dice.
+ * - read: la lectura desde `offset`.
+ */
+export interface BrowserActionResponse {
+  text: string;
+  /** URL y título de la pestaña al terminar. */
+  url: string;
+  title: string;
+  /** Solo si preview: captura de la zona visible tal cual (JPEG, sin reescalar); width y height son su tamaño real en píxeles. */
+  preview?: { data: string; mediaType: "image/jpeg"; width: number; height: number };
+}

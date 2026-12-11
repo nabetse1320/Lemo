@@ -4,6 +4,7 @@ import type {
   HandsApprovalHost,
   HandsApprovalPc,
   HostStatus,
+  UpdateStatus,
   MemoryItem,
   ModelInfo,
   ProviderAuthState,
@@ -16,7 +17,13 @@ import type {
   SttEngine,
   WhisperModel,
 } from "../shared/types";
-import { HOST_DEFAULT_PORT, normalizePairCode } from "../shared/host-protocol";
+import {
+  HOST_DEFAULT_PORT,
+  fingerprintShort,
+  normalizePairCode,
+  type BrainStatus,
+  type PairCodeResponse,
+} from "../shared/host-protocol";
 import { isProviderReady } from "./providers";
 import { cancelSpeech, isSpanishVoice, isSpeaking, listVoices, onVoicesChanged, speak } from "./voice";
 import { createRecognizer, hasWebGpu, prepareWhisper, whisperModelStatus, type Recognizer } from "./stt";
@@ -337,6 +344,25 @@ function hostErrorText(err: unknown): string {
   return errorText(err).replace(/^Error invoking remote method '[^']*':\s*(Error:\s*)?/, "");
 }
 
+/** Nombre de un proveedor para mostrar (el id tal cual si no se conoce). */
+function providerLabel(id: string): string {
+  return PROVIDERS.find((p) => p.id === id)?.label ?? id;
+}
+
+/** "Conectado a ChatGPT (correo) · modelo" para el cerebro del host. */
+function brainConnectedText(s: BrainStatus): string {
+  const who = s.account ? ` (${s.account})` : "";
+  const model = s.model ? ` · ${s.model}` : "";
+  return `Conectado a ${providerLabel(s.provider)}${who}${model}`;
+}
+
+/** Tiempo que queda en m:ss (nunca negativo). */
+function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
+const PHONE_CLOCK_MS = 1000;
 const HOST_CLOCK_MS = 30_000;
 const HOST_FORGET_MS = 4000;
 const HOST_FINGERPRINT_CHARS = 23;
@@ -424,6 +450,14 @@ export class SettingsPanel {
   private readonly cardStatusEl: HTMLElement;
 
   // General
+  /** «Iniciar con Windows»: se aplica al momento (no espera a Guardar). */
+  private readonly startupInput: HTMLInputElement;
+  /** Sección «Actualizaciones»: versión, estado y botón. */
+  private readonly updateTextEl: HTMLParagraphElement;
+  private readonly updateBtn: HTMLButtonElement;
+  private readonly updateStatusEl: HTMLElement;
+  private updateStatus: UpdateStatus | null = null;
+  private readonly startupStatusEl: HTMLElement;
   private readonly hotkeyInput: HTMLInputElement;
   private readonly stopHotkeyInput: HTMLInputElement;
   private readonly idleInput: HTMLInputElement;
@@ -445,6 +479,18 @@ export class SettingsPanel {
   private readonly screenHostRow: HTMLLabelElement;
   private readonly screenHostLabel: HTMLSpanElement;
   private readonly screenUnpairedHint: HTMLElement;
+  // Escritorio remoto (dentro de Pantalla)
+  private readonly vncBlock: HTMLDivElement;
+  private readonly vncPathEl: HTMLParagraphElement;
+  private readonly vncHintEl: HTMLParagraphElement;
+  private readonly vncPickBtn: HTMLButtonElement;
+  private readonly vncDownloadBtn: HTMLButtonElement;
+  private readonly vncOpenBtn: HTMLButtonElement;
+  private readonly vncStatusEl: HTMLElement;
+  /** Ruta de TigerVNC encontrada; undefined = aún no se ha buscado, null = no está instalado. */
+  private vncPath: string | null | undefined = undefined;
+  /** Se está abriendo TigerVNC. */
+  private vncBusy = false;
   private readonly historyInput: HTMLInputElement;
   private readonly saveBtn: HTMLButtonElement;
   private readonly statusEl: HTMLElement;
@@ -505,6 +551,31 @@ export class SettingsPanel {
   private forgetTimer: number | null = null;
   /** Refresca el tiempo relativo de "Última sincronización" mientras Ajustes está visible. */
   private hostClock: number | null = null;
+
+  // Cerebro del host y emparejar móvil (solo con host emparejado)
+  private readonly brainSection: HTMLElement;
+  private readonly brainStatusEl: HTMLParagraphElement;
+  private readonly brainActions: HTMLDivElement;
+  private readonly brainMsgEl: HTMLElement;
+  /** undefined = aún no se ha pedido; null = el host no responde. */
+  private brainInfo: BrainStatus | null | undefined = undefined;
+  /** Esperando al navegador (inicio de sesión con ChatGPT para el cerebro). */
+  private brainWaiting = false;
+  /** Sube al empezar o cancelar la conexión, para descartar respuestas viejas. */
+  private brainSeq = 0;
+  /** Una acción sobre el cerebro (usar clave, desconectar) en curso. */
+  private brainBusy = false;
+  /** Primer clic en "Desconectar": pide confirmación mientras dura el aviso. */
+  private brainArmed = false;
+  private brainArmTimer: number | null = null;
+  private readonly phoneSection: HTMLElement;
+  private readonly phoneBtn: HTMLButtonElement;
+  private readonly phoneBody: HTMLDivElement;
+  private readonly phoneMsgEl: HTMLElement;
+  private phoneCode: PairCodeResponse | null = null;
+  private phoneCountdownEl: HTMLParagraphElement | null = null;
+  private phoneBusy = false;
+  private phoneClock: number | null = null;
 
   // Internet
   private readonly webSearchInput: HTMLInputElement;
@@ -633,6 +704,29 @@ export class SettingsPanel {
     this.cardStatusEl.setAttribute("aria-live", "polite");
 
     // General
+    this.startupInput = document.createElement("input");
+    this.startupInput.id = "lemo-startup";
+    const startupRow = checkbox(this.startupInput, "Iniciar Lemo al iniciar Windows");
+    startupRow.classList.add("interactive");
+    this.startupStatusEl = make("p", "save-status");
+    this.startupStatusEl.setAttribute("aria-live", "polite");
+    this.startupInput.addEventListener("change", () => void this.applyStartAtLogin(this.startupInput.checked));
+    const startupSection = section(
+      "Inicio",
+      startupRow,
+      make("p", "hint", "Arranca escondido: llámalo con el atajo o desde el icono de la bandeja."),
+      this.startupStatusEl,
+    );
+
+    this.updateTextEl = make("p", "update-text");
+    this.updateBtn = make("button", "btn interactive", "Buscar actualizaciones");
+    this.updateBtn.type = "button";
+    this.updateBtn.addEventListener("click", () => void this.onUpdateClick());
+    this.updateStatusEl = make("p", "save-status");
+    this.updateStatusEl.setAttribute("aria-live", "polite");
+    const updateRow = make("div", "update-row");
+    updateRow.append(this.updateTextEl, this.updateBtn);
+    const updateSection = section("Actualizaciones", updateRow, this.updateStatusEl);
     this.hotkeyInput = textInput("lemo-hotkey", "text");
     this.hotkeyInput.placeholder = "CommandOrControl+Shift+Space";
     this.stopHotkeyInput = textInput("lemo-stop-hotkey", "text");
@@ -669,7 +763,34 @@ export class SettingsPanel {
     screenChoices.setAttribute("role", "radiogroup");
     screenChoices.append(this.screenHostRow, screenHostHint, this.screenUnpairedHint, screenPcRow);
     const screenNote = make("p", "hint", "Para activarla en el host: lemo-host screen on");
-    const screenSection = section("Pantalla", screenChoices, screenNote);
+
+    // Escritorio remoto: abre TigerVNC en este PC contra el escritorio del host (sub-bloque de Pantalla).
+    this.vncPathEl = make("p", "vnc-path");
+    this.vncHintEl = make("p", "hint", "Empareja un Lemo Host para usar su escritorio.");
+    this.vncPickBtn = make("button", "btn interactive", "Buscar…");
+    this.vncPickBtn.type = "button";
+    this.vncPickBtn.addEventListener("click", () => void this.pickVncViewer());
+    this.vncDownloadBtn = make("button", "btn interactive", "Descargar TigerVNC");
+    this.vncDownloadBtn.type = "button";
+    this.vncDownloadBtn.addEventListener("click", () => window.lemo.openTigerVncDownload());
+    this.vncOpenBtn = make("button", "btn btn-primary interactive", "Tomar el control del portátil");
+    this.vncOpenBtn.type = "button";
+    this.vncOpenBtn.addEventListener("click", () => void this.openHostDesktop());
+    this.vncStatusEl = make("p", "save-status");
+    this.vncStatusEl.setAttribute("aria-live", "polite");
+    const vncActions = make("div", "auth-actions");
+    vncActions.append(this.vncPickBtn, this.vncDownloadBtn, this.vncOpenBtn);
+    this.vncBlock = block([
+      make("p", "field-label", "Escritorio remoto"),
+      make("p", "hint", "Abre el escritorio del portátil en TigerVNC (la contraseña VNC la pides tú en TigerVNC)."),
+      this.vncPathEl,
+      this.vncHintEl,
+      vncActions,
+      this.vncStatusEl,
+    ]);
+    this.vncBlock.classList.add("vnc-block");
+
+    const screenSection = section("Pantalla", screenChoices, screenNote, this.vncBlock);
 
     this.handsInput = document.createElement("input");
     this.handsInput.id = "lemo-hands";
@@ -849,9 +970,37 @@ export class SettingsPanel {
       this.hostPairedBlock,
     );
 
+    // Cerebro del host y móvil: solo con host emparejado (renderHost oculta estas secciones).
+    this.brainStatusEl = make("p", "auth-line brain-status");
+    this.brainStatusEl.setAttribute("role", "status");
+    this.brainActions = make("div", "auth-actions");
+    this.brainMsgEl = make("p", "save-status");
+    this.brainMsgEl.setAttribute("aria-live", "polite");
+    this.brainSection = section(
+      "Cerebro en el portátil",
+      make(
+        "p",
+        "hint",
+        "Permite usar Lemo desde el móvil y que el portátil trabaje aunque tu PC esté apagado.",
+      ),
+      this.brainStatusEl,
+      this.brainActions,
+      make("p", "hint", "El portátil usa su propia sesión: la de este PC no cambia."),
+      this.brainMsgEl,
+    );
+    this.phoneBtn = make("button", "btn interactive", "Emparejar un móvil");
+    this.phoneBtn.type = "button";
+    this.phoneBtn.addEventListener("click", () => void this.pairPhone());
+    this.phoneBody = make("div", "pair-panel");
+    this.phoneMsgEl = make("p", "save-status");
+    this.phoneMsgEl.setAttribute("aria-live", "polite");
+    this.phoneSection = section("Móvil", this.phoneBtn, this.phoneBody, this.phoneMsgEl);
+
     const memoryPanel = this.panel(
       "memory",
       storageSection,
+      this.brainSection,
+      this.phoneSection,
       memoryRow,
       memoryNote,
       memoryHeader,
@@ -915,6 +1064,8 @@ export class SettingsPanel {
 
     const generalPanel = this.panel(
       "general",
+      updateSection,
+      startupSection,
       field("Atajo para mostrar/esconder", this.hotkeyInput.id, this.hotkeyInput),
       field("Atajo para detener", this.stopHotkeyInput.id, this.stopHotkeyInput),
       field("Esconderse tras (minutos, 0 = nunca)", this.idleInput.id, this.idleInput),
@@ -1027,8 +1178,13 @@ export class SettingsPanel {
       this.setStatus(`No se pudieron cargar los ajustes: ${errorText(err)}`, true);
     }
     void this.loadMemories();
-    void this.refreshHost();
+    void this.refreshHost().then(() => this.refreshBrain());
+    void this.refreshVncViewer();
+    void this.refreshStartAtLogin();
+    void this.checkUpdate(false);
     this.startHostClock();
+    if (this.phoneCode) this.startPhoneClock();
+    this.renderPhone();
   }
 
   hide(): void {
@@ -1036,6 +1192,8 @@ export class SettingsPanel {
     this.closeMenu();
     this.disarmClear();
     this.disarmForget();
+    this.disarmBrainDisconnect();
+    this.stopPhoneClock();
     this.stopHostClock();
     this.stopPreview();
     this.stopMicTest();
@@ -1044,6 +1202,172 @@ export class SettingsPanel {
   /** Abre una pestaña concreta (p. ej. IA, desde el aviso de falta de clave de OpenAI). */
   openTab(id: SettingsTab): void {
     this.selectTab(id, false);
+  }
+
+  /** Lleva la vista al bloque «Escritorio remoto» (desde el aviso de falta de TigerVNC). */
+  revealDesktopControl(): void {
+    void this.refreshVncViewer();
+    requestAnimationFrame(() => {
+      this.vncBlock.scrollIntoView({ block: "center" });
+      this.vncPickBtn.focus();
+    });
+  }
+
+  // ---------- Escritorio remoto ----------
+
+  /** Vuelve a buscar TigerVNC (al abrir Ajustes y tras elegirlo). */
+  // ---------- Actualizaciones ----------
+
+  setUpdateStatus(status: UpdateStatus): void {
+    this.updateStatus = status;
+    this.renderUpdate();
+  }
+
+  private renderUpdate(): void {
+    const s = this.updateStatus;
+    if (!s) {
+      this.updateTextEl.textContent = "Comprobando…";
+      this.updateBtn.hidden = true;
+      return;
+    }
+    this.updateBtn.hidden = s.state === "dev";
+    this.updateBtn.classList.toggle("btn-primary", s.state === "available");
+    switch (s.state) {
+      case "dev":
+        this.updateTextEl.textContent = `Versión ${s.current} de desarrollo: se actualiza al reconstruirla.`;
+        break;
+      case "available":
+        this.updateTextEl.textContent = `Hay una versión nueva: ${s.latest ?? ""} (tienes la ${s.current}).`;
+        this.updateBtn.textContent = "Actualizar y reiniciar";
+        break;
+      case "current":
+        this.updateTextEl.textContent = `Versión ${s.current}: es la última.`;
+        this.updateBtn.textContent = "Buscar actualizaciones";
+        break;
+      case "unavailable":
+        this.updateTextEl.textContent = `Versión ${s.current}. ${s.message ?? ""}`.trim();
+        this.updateBtn.textContent = "Buscar actualizaciones";
+        break;
+    }
+  }
+
+  /** Lee el estado; con verbose avisa también cuando no hay nada nuevo (clic en «Buscar»). */
+  private async checkUpdate(verbose: boolean): Promise<void> {
+    try {
+      this.setUpdateStatus(await window.lemo.checkForUpdate());
+      if (verbose && this.updateStatus?.state === "current") this.setUpdateMessage("No hay nada nuevo.", false);
+    } catch (err) {
+      this.setUpdateMessage(`No se pudo comprobar: ${errorText(err)}`, true);
+    }
+  }
+
+  private async onUpdateClick(): Promise<void> {
+    this.updateBtn.disabled = true;
+    this.setUpdateMessage("", false);
+    try {
+      if (this.updateStatus?.state === "available") {
+        await window.lemo.installUpdate();
+        this.setUpdateMessage("Actualizando: Lemo se cerrará y volverá en unos segundos.", false);
+        return;
+      }
+      await this.checkUpdate(true);
+    } catch (err) {
+      this.setUpdateMessage(errorText(err), true);
+    } finally {
+      this.updateBtn.disabled = false;
+    }
+  }
+
+  private setUpdateMessage(text: string, error: boolean): void {
+    this.updateStatusEl.textContent = text;
+    this.updateStatusEl.classList.toggle("error", error);
+  }
+
+  // ---------- Iniciar con Windows ----------
+
+  private async refreshStartAtLogin(): Promise<void> {
+    try {
+      this.startupInput.checked = await window.lemo.getStartAtLogin();
+    } catch {
+      // Sin respuesta de main: se queda como estaba.
+    }
+  }
+
+  private async applyStartAtLogin(on: boolean): Promise<void> {
+    this.startupInput.disabled = true;
+    this.startupStatusEl.textContent = "";
+    this.startupStatusEl.classList.remove("error");
+    try {
+      const now = await window.lemo.setStartAtLogin(on);
+      this.startupInput.checked = now;
+      if (now !== on) throw new Error("Windows no aceptó el cambio.");
+      this.startupStatusEl.textContent = now ? "Lemo arrancará al iniciar Windows." : "Lemo ya no arrancará solo.";
+    } catch (err) {
+      this.startupStatusEl.textContent = `No se pudo cambiar: ${errorText(err)}`;
+      this.startupStatusEl.classList.add("error");
+    } finally {
+      this.startupInput.disabled = false;
+    }
+  }
+
+  private async refreshVncViewer(): Promise<void> {
+    try {
+      this.vncPath = await window.lemo.detectVncViewer();
+    } catch {
+      this.vncPath = null;
+    }
+    this.renderDesktop();
+  }
+
+  /** Pinta la ruta de TigerVNC y los botones según haya TigerVNC y host emparejado. */
+  private renderDesktop(): void {
+    const paired = this.hostStatus.state !== "unpaired";
+    const found = typeof this.vncPath === "string";
+    this.vncPathEl.textContent = this.vncPath === undefined
+      ? "TigerVNC: buscando…"
+      : found ? `TigerVNC: ${this.vncPath}` : "TigerVNC: no encontrado";
+    this.vncDownloadBtn.hidden = this.vncPath !== null;
+    this.vncHintEl.hidden = paired;
+    this.vncOpenBtn.disabled = !paired || this.vncBusy;
+  }
+
+  private setVncStatus(text: string, isError: boolean): void {
+    this.vncStatusEl.textContent = text;
+    this.vncStatusEl.classList.toggle("error", isError);
+  }
+
+  /** Diálogo para indicar vncviewer.exe; se guarda al elegirlo. */
+  private async pickVncViewer(): Promise<void> {
+    if (this.vncBusy) return;
+    this.setVncStatus("", false);
+    try {
+      const saved = await window.lemo.pickVncViewer();
+      if (saved === null) return;
+      await this.refreshVncViewer();
+    } catch (err) {
+      this.setVncStatus(hostErrorText(err), true);
+    }
+  }
+
+  private async openHostDesktop(): Promise<void> {
+    if (this.vncBusy) return;
+    this.vncBusy = true;
+    this.setVncStatus("Abriendo TigerVNC…", false);
+    this.renderDesktop();
+    try {
+      const res = await window.lemo.openHostDesktop();
+      this.setVncStatus(
+        res.alreadyOpen ? "TigerVNC ya estaba abierto." : "TigerVNC abierto: escribe tu contraseña VNC allí.",
+        false,
+      );
+    } catch (err) {
+      this.setVncStatus(hostErrorText(err), true);
+      // Si falta TigerVNC, la ruta mostrada se actualiza (puede haberse instalado entretanto).
+      void this.refreshVncViewer();
+    } finally {
+      this.vncBusy = false;
+      this.renderDesktop();
+    }
   }
 
   // ---------- Voz ----------
@@ -1944,7 +2268,12 @@ export class SettingsPanel {
   /** Estado en vivo desde main. Si el host ya no está emparejado, la radio vuelve a "En este PC". */
   private onHostStatus(s: HostStatus): void {
     this.hostStatus = s;
-    if (s.state === "unpaired") this.setStorageRadio("local");
+    if (s.state === "unpaired") {
+      this.setStorageRadio("local");
+      this.brainInfo = undefined;
+      this.phoneCode = null;
+      this.stopPhoneClock();
+    }
     this.renderHost();
   }
 
@@ -2004,12 +2333,18 @@ export class SettingsPanel {
     this.storageUnpairedHint.hidden = !unpaired;
     this.hostUnpairedBlock.hidden = !unpaired;
     this.hostPairedBlock.hidden = unpaired;
+    this.brainSection.hidden = unpaired;
+    this.phoneSection.hidden = unpaired;
 
     this.hostPairBtn.disabled =
       this.pairBusy || !this.hostAddressInput.value.trim() || !normalizePairCode(this.hostCodeInput.value);
     this.hostPairBtn.textContent = this.pairBusy ? "Emparejando…" : "Emparejar";
 
-    if (!unpaired) this.renderPaired(s);
+    if (!unpaired) {
+      this.renderPaired(s);
+      this.renderBrain();
+      this.renderPhone();
+    }
   }
 
   /**
@@ -2017,6 +2352,7 @@ export class SettingsPanel {
    * Sin host la opción queda deshabilitada y se muestra "La de este PC".
    */
   private renderScreen(): void {
+    this.renderDesktop();
     const s = this.hostStatus;
     const paired = s.state !== "unpaired";
     const name = s.hostName || s.address || "tu host";
@@ -2117,6 +2453,7 @@ export class SettingsPanel {
       this.hostCodeInput.value = "";
       this.hostStatus = status;
       this.setStorageRadio("host");
+      void this.refreshBrain();
     } catch (err) {
       this.setPairError(hostErrorText(err), true);
     } finally {
@@ -2188,6 +2525,256 @@ export class SettingsPanel {
   private setHostError(text: string, isError: boolean): void {
     this.hostActionError.textContent = text;
     this.hostActionError.classList.toggle("error", isError);
+  }
+
+  // ---------- Cerebro del host ----------
+
+  /** Pide el estado del cerebro del host (al abrir Ajustes y tras cada acción). */
+  private async refreshBrain(): Promise<void> {
+    if (this.hostStatus.state === "unpaired") return;
+    try {
+      this.brainInfo = await window.lemo.hostBrainStatus();
+      this.setBrainMsg("", false);
+    } catch (err) {
+      this.setBrainMsg(hostErrorText(err), true);
+    }
+    this.renderBrain();
+  }
+
+  /** Estado y botones del cerebro: conectar, usar la clave de este PC y desconectar (con confirmación). */
+  private renderBrain(): void {
+    const s = this.brainInfo;
+    if (s === undefined) this.brainStatusEl.textContent = "Comprobando…";
+    else if (s === null) this.brainStatusEl.textContent = "El portátil no responde";
+    else if (s.configured) this.brainStatusEl.textContent = brainConnectedText(s);
+    else this.brainStatusEl.textContent = s.reason || "Sin conectar";
+
+    const nodes: Node[] = [];
+    if (this.brainWaiting) {
+      const waiting = make("span", "auth-line", "Abriendo el navegador…");
+      waiting.setAttribute("role", "status");
+      nodes.push(waiting, this.actionButton("Cancelar", "link-btn", false, () => this.cancelBrainLogin()));
+    } else {
+      nodes.push(
+        this.actionButton("Conectar con ChatGPT", "btn-pill", this.brainBusy, () => void this.connectBrainChatGPT()),
+      );
+    }
+
+    const provider = this.state?.provider;
+    if (provider && !this.brainWaiting && this.state?.auth[provider].hasKey) {
+      nodes.push(
+        this.actionButton(`Usar mi clave de ${providerLabel(provider)}`, "btn", this.brainBusy, () =>
+          void this.useBrainKey(),
+        ),
+      );
+    }
+
+    if (s?.configured) {
+      const disconnect = this.actionButton(
+        this.brainArmed ? "¿Seguro? Pulsa otra vez" : "Desconectar",
+        "link-btn danger",
+        this.brainBusy,
+        () => this.onBrainDisconnectClick(),
+      );
+      disconnect.classList.toggle("armed", this.brainArmed);
+      nodes.push(disconnect);
+    }
+    this.brainActions.replaceChildren(...nodes);
+  }
+
+  /** Inicia sesión con ChatGPT en el navegador para el cerebro del host (cancelable). */
+  private async connectBrainChatGPT(): Promise<void> {
+    if (this.brainBusy || this.brainWaiting) return;
+    const seq = ++this.brainSeq;
+    this.brainWaiting = true;
+    this.setBrainMsg("", false);
+    this.renderBrain();
+    try {
+      const status = await window.lemo.hostBrainConnectChatGPT();
+      if (seq !== this.brainSeq) return;
+      this.brainInfo = status;
+      this.setBrainMsg("Listo: el portátil usa tu cuenta de ChatGPT.", false);
+    } catch (err) {
+      if (seq !== this.brainSeq) return;
+      this.setBrainMsg(hostErrorText(err), true);
+    } finally {
+      if (seq === this.brainSeq) {
+        this.brainWaiting = false;
+        this.renderBrain();
+      }
+    }
+  }
+
+  /** Corta el inicio de sesión en curso; la respuesta que llegue después se descarta. */
+  private cancelBrainLogin(): void {
+    this.brainSeq++;
+    this.brainWaiting = false;
+    window.lemo.cancelOAuth();
+    this.renderBrain();
+  }
+
+  /** Usa en el cerebro la clave de API que este PC tiene para el proveedor elegido. */
+  private async useBrainKey(): Promise<void> {
+    const provider = this.state?.provider;
+    if (this.brainBusy || !provider) return;
+    this.brainBusy = true;
+    this.setBrainMsg("", false);
+    this.renderBrain();
+    try {
+      this.brainInfo = await window.lemo.hostBrainUseApiKey(provider);
+      this.setBrainMsg("Listo: el portátil usa tu clave.", false);
+    } catch (err) {
+      this.setBrainMsg(hostErrorText(err), true);
+    } finally {
+      this.brainBusy = false;
+      this.renderBrain();
+    }
+  }
+
+  /** Primer clic: pide confirmación. Segundo clic dentro del aviso: desconecta. */
+  private onBrainDisconnectClick(): void {
+    if (!this.brainArmed) {
+      this.armBrainDisconnect();
+      return;
+    }
+    this.disarmBrainDisconnect();
+    void this.disconnectBrain();
+  }
+
+  private armBrainDisconnect(): void {
+    this.brainArmed = true;
+    if (this.brainArmTimer !== null) window.clearTimeout(this.brainArmTimer);
+    this.brainArmTimer = window.setTimeout(() => this.disarmBrainDisconnect(), HOST_FORGET_MS);
+    this.renderBrain();
+  }
+
+  private disarmBrainDisconnect(): void {
+    if (this.brainArmTimer !== null) window.clearTimeout(this.brainArmTimer);
+    this.brainArmTimer = null;
+    if (!this.brainArmed) return;
+    this.brainArmed = false;
+    this.renderBrain();
+  }
+
+  private async disconnectBrain(): Promise<void> {
+    if (this.brainBusy) return;
+    this.brainBusy = true;
+    this.setBrainMsg("", false);
+    this.renderBrain();
+    try {
+      this.brainInfo = await window.lemo.hostBrainDisconnect();
+      this.setBrainMsg("Cerebro desconectado.", false);
+    } catch (err) {
+      this.setBrainMsg(hostErrorText(err), true);
+    } finally {
+      this.brainBusy = false;
+      this.renderBrain();
+    }
+  }
+
+  // ---------- Móvil ----------
+
+  /** Pide a Lemo Host un código para emparejar el móvil y muestra el panel con la cuenta atrás. */
+  private async pairPhone(): Promise<void> {
+    if (this.phoneBusy) return;
+    this.phoneBusy = true;
+    this.setPhoneMsg("", false);
+    this.renderPhone();
+    try {
+      this.phoneCode = await window.lemo.hostPairPhone();
+      this.startPhoneClock();
+    } catch (err) {
+      this.setPhoneMsg(hostErrorText(err), true);
+    } finally {
+      this.phoneBusy = false;
+      this.renderPhone();
+    }
+  }
+
+  private phoneExpired(res: PairCodeResponse): boolean {
+    return Date.now() >= res.expiresAt;
+  }
+
+  /** Pinta el panel del código (o el botón de emparejar si no hay código). */
+  private renderPhone(): void {
+    const res = this.phoneCode;
+    this.phoneBtn.hidden = res !== null;
+    this.phoneBtn.disabled = this.phoneBusy;
+    this.phoneBtn.textContent = this.phoneBusy ? "Generando…" : "Emparejar un móvil";
+    this.phoneBody.hidden = res === null;
+    this.phoneCountdownEl = null;
+    if (!res) {
+      this.phoneBody.replaceChildren();
+      return;
+    }
+    if (this.phoneExpired(res)) {
+      const again = this.actionButton(
+        this.phoneBusy ? "Generando…" : "Generar otro",
+        "btn btn-primary",
+        this.phoneBusy,
+        () => void this.pairPhone(),
+      );
+      this.phoneBody.replaceChildren(make("p", "pair-expired", "Código caducado"), again);
+      return;
+    }
+
+    const [first, ...others] = res.addresses;
+    const nodes: Node[] = [
+      make("p", "pair-big", res.code),
+      make(
+        "p",
+        "pair-line",
+        first ? `Dirección: ${first}:${res.port}` : "Dirección: no encuentro una dirección del portátil en la red.",
+      ),
+    ];
+    if (others.length > 0) {
+      nodes.push(make("p", "hint pair-others", `Otras: ${others.map((a) => `${a}:${res.port}`).join(", ")}`));
+    }
+    nodes.push(
+      make("p", "pair-line", `Huella: ${fingerprintShort(res.fingerprint256)}`),
+      make("p", "hint", "En la app Lemo del móvil escribe la dirección y el código. Comprueba que la huella coincide."),
+    );
+    this.phoneCountdownEl = make("p", "hint pair-countdown");
+    nodes.push(this.phoneCountdownEl);
+    this.phoneBody.replaceChildren(...nodes);
+    this.tickPhone();
+  }
+
+  /** Actualiza la cuenta atrás; al caducar, muestra "Código caducado" y deja de contar. */
+  private tickPhone(): void {
+    const res = this.phoneCode;
+    if (!res) {
+      this.stopPhoneClock();
+      return;
+    }
+    if (this.phoneExpired(res)) {
+      this.stopPhoneClock();
+      this.renderPhone();
+      return;
+    }
+    if (this.phoneCountdownEl) {
+      this.phoneCountdownEl.textContent = `Caduca en ${formatCountdown(res.expiresAt - Date.now())}`;
+    }
+  }
+
+  private startPhoneClock(): void {
+    this.stopPhoneClock();
+    this.phoneClock = window.setInterval(() => this.tickPhone(), PHONE_CLOCK_MS);
+  }
+
+  private stopPhoneClock(): void {
+    if (this.phoneClock !== null) window.clearInterval(this.phoneClock);
+    this.phoneClock = null;
+  }
+
+  private setBrainMsg(text: string, isError: boolean): void {
+    this.brainMsgEl.textContent = text;
+    this.brainMsgEl.classList.toggle("error", isError);
+  }
+
+  private setPhoneMsg(text: string, isError: boolean): void {
+    this.phoneMsgEl.textContent = text;
+    this.phoneMsgEl.classList.toggle("error", isError);
   }
 
   // ---------- Guardar ----------

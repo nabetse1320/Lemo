@@ -12,9 +12,11 @@ import {
   session,
   shell,
   Tray,
+  type OpenDialogOptions,
   type WebContents,
 } from "electron";
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -25,6 +27,8 @@ import {
   getProvider,
   type AssistantEvent,
   type DownloadResult,
+  type HostStatus,
+  type OverlayRegion,
   type ProviderAuthState,
   type SharedFile,
   type ProviderId,
@@ -33,6 +37,7 @@ import {
   type SessionList,
   type Settings,
   type SettingsPatch,
+  type UpdateStatus,
   type WindowEvent,
   type WindowLayout,
   type WindowsSettingsPage,
@@ -42,9 +47,14 @@ import { ScreenRouter } from "./screen";
 import { AssistantRouter } from "./providers/router";
 import { Hands } from "./hands/hands";
 import { downloadToPc } from "./hands";
+import { HostBrowserTool } from "./browser/browser";
 import type { Credentials, IAssistant } from "./providers/types";
 import { SecretStore } from "./auth/secrets";
-import { getChatGPTAccessToken, loginChatGPT, logoutChatGPT } from "./auth/oauth-chatgpt";
+import type { ISecretStore, SecretsData } from "./auth/types";
+import { getChatGPTAccessToken, loginChatGPT, logoutChatGPT, setUrlOpener } from "./auth/oauth-chatgpt";
+import type { BrainSettingsPatch, BrainStatus, PairCodeResponse } from "../shared/host-protocol";
+
+setUrlOpener((url) => shell.openExternal(url));
 import { loginOpenRouter, logoutOpenRouter } from "./auth/oauth-openrouter";
 import { listModels } from "./auth/models";
 import { SettingsStore } from "./settings";
@@ -52,6 +62,10 @@ import { MemoryStore } from "./memory/store";
 import { SessionStore } from "./sessions/store";
 import { SessionRecorder } from "./sessions/recorder";
 import { HostManager } from "./host/manager";
+import { HostClient, HostNetworkError } from "./host/client";
+import { VncLauncher, findVncViewer } from "./vnc";
+import { Updater } from "./updates";
+import { ScreenViewer } from "./screen-viewer";
 import { WindowsSpeech } from "./stt/windows";
 import { transcribeWithOpenAI } from "./stt/openai";
 
@@ -96,6 +110,13 @@ let memory: MemoryStore;
 let sessions: SessionStore;
 let recorder: SessionRecorder;
 let hostManager: HostManager;
+/** «Tomar el control del portátil»: TigerVNC contra el escritorio del host emparejado. */
+let vnc: VncLauncher;
+let updater: Updater;
+/** Ventana grande con la pantalla del host (se abre desde el chat). */
+let screenViewer: ScreenViewer;
+/** Cada cuánto se mira si hay una versión nueva (leer un archivo local: barato). */
+const UPDATE_CHECK_MS = 30 * 60_000;
 let computer: Computer;
 /** Pantalla que controla Lemo: este PC o el host emparejado (los motores la usan como IComputer). */
 let screenRouter: ScreenRouter;
@@ -117,10 +138,30 @@ let visible = false;
 let hiding = false;
 let lastActivity = Date.now();
 let computerActive = false;
+/** Devuelve los clics a Lemo poco después de la última acción de mouse/teclado. */
+let computerRestoreTimer: ReturnType<typeof setTimeout> | null = null;
+const COMPUTER_RESTORE_MS = 700;
+
+/** Fin del uso de mouse/teclado: la ventana vuelve a aceptar clics en sus zonas visibles. */
+function endComputerAction(): void {
+  if (computerRestoreTimer) {
+    clearTimeout(computerRestoreTimer);
+    computerRestoreTimer = null;
+  }
+  if (!computerActive) return;
+  computerActive = false;
+  if (win && !win.isDestroyed()) win.setIgnoreMouseEvents(overlayRegions.length === 0);
+}
+let overlayRegions: OverlayRegion[] = [];
 let quitting = false;
 
 /** Inicio de sesión OAuth en curso (solo uno a la vez). */
 let oauthController: AbortController | null = null;
+
+/** Envío de ajustes al cerebro del host: espera tras el último cambio y último estado del host. */
+const BRAIN_SYNC_DEBOUNCE_MS = 2_000;
+let brainSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let lastHostState: HostStatus["state"] | null = null;
 
 /** Aprobaciones pendientes: id -> resuelve la promesa (true = aprobado). */
 const pendingApprovals = new Map<string, (approved: boolean) => void>();
@@ -132,7 +173,7 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => showLemo());
+  app.on("second-instance", () => showLemo(true));
   // Lemo vive en la bandeja: cerrar todas las ventanas no sale de la app.
   app.on("window-all-closed", () => undefined);
   app
@@ -173,19 +214,54 @@ async function start(): Promise<void> {
     settings: store,
     sessions,
     memory,
-    onStatus: (status) => sendToRenderer(IPC.hostStatus, status),
+    onStatus: (status) => {
+      sendToRenderer(IPC.hostStatus, status);
+      onHostStatusForBrain(status);
+      refreshTrayMenu();
+    },
+  });
+
+  screenViewer = new ScreenViewer({
+    takeControl: async () => {
+      await openHostDesktop();
+    },
+    iconPath: appIconPath(),
+  });
+
+  updater = new Updater({
+    onChange: (status) => {
+      sendWindowEvent({ type: "update_status", status });
+      refreshTrayMenu();
+    },
+    quit: () => quitApp(),
+  });
+
+  vnc = new VncLauncher({
+    getClient: () => hostManager.getClient(),
+    getConfiguredPath: () => store.get().vncViewerPath,
   });
 
   computer = new Computer({
     // Antes de tocar mouse/teclado: los clics y el texto llegan a la app de debajo, nunca a Lemo.
     beforeAction: () => {
+      if (computerRestoreTimer) {
+        clearTimeout(computerRestoreTimer);
+        computerRestoreTimer = null;
+      }
       if (computerActive || !win || win.isDestroyed()) return;
       computerActive = true;
       win.setIgnoreMouseEvents(true);
-      win.setFocusable(false);
+      // Primero blur (con la ventana aún enfocable, para que Chromium se entere de que perdió el
+      // foco) y después no enfocable.
       win.blur();
+      win.setFocusable(false);
     },
-    afterAction: () => undefined,
+    // Lemo vuelve a aceptar clics poco después de cada acción (no al final de toda la tarea): así se
+    // puede pulsar «Permitir» o «Detener» entre acciones. Si llega otra acción antes, sigue bloqueado.
+    afterAction: () => {
+      if (computerRestoreTimer) clearTimeout(computerRestoreTimer);
+      computerRestoreTimer = setTimeout(endComputerAction, COMPUTER_RESTORE_MS);
+    },
   });
 
   // Manos (files y run_command). Siempre piden permiso: requestApproval no depende de requireApproval.
@@ -202,6 +278,18 @@ async function start(): Promise<void> {
       sharedFiles.set(file.id, file);
       emit({ type: "file_shared", file });
     },
+  });
+
+  // Navegador del host (herramienta browser): Firefox propio del Lemo Host emparejado. Como las manos,
+  // se consulta al usarse (el host puede emparejarse después).
+  const browser = new HostBrowserTool({
+    getSettings: () => store.get(),
+    host: {
+      getClient: () => hostManager.getClient(),
+      hostName: () => hostManager.hostName(),
+    },
+    requestApproval,
+    emit,
   });
 
   // Pantalla: este PC (computer) o el host emparejado, según settings.screenDefault y cambios con use_screen.
@@ -224,14 +312,10 @@ async function start(): Promise<void> {
     getCredentials,
     memory,
     hands,
+    browser,
     getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
     onWorkingChange: (working: boolean) => {
-      if (working) return;
-      computerActive = false;
-      if (win && !win.isDestroyed()) {
-        win.setFocusable(true);
-        win.setIgnoreMouseEvents(true, { forward: true });
-      }
+      if (!working) endComputerAction();
     },
   }, { getTranscript: () => recorder.turns() });
 
@@ -241,9 +325,17 @@ async function start(): Promise<void> {
   createTray();
   registerHotkeys(store.get());
   hostManager.start();
+  void repointStartAtLogin();
+  setTimeout(() => void updater.check(), 8_000);
+  setInterval(() => void updater.check(), UPDATE_CHECK_MS);
 
   // Al cambiar las pantallas se vuelve a ajustar al personaje a las áreas de trabajo actuales.
-  screen.on("display-metrics-changed", () => applyLayout(charPos ?? defaultCharPos()));
+  screen.on("display-metrics-changed", (_event, _display, metrics) => {
+    applyLayout(charPos ?? defaultCharPos());
+    if (metrics.includes("scaleFactor") && win && !win.isDestroyed() && overlayRegions.length > 0) {
+      win.setShape(overlayRegions);
+    }
+  });
   screen.on("display-removed", () => applyLayout(charPos ?? defaultCharPos()));
   screen.on("display-added", () => applyLayout(charPos ?? defaultCharPos()));
   idleTimer = setInterval(checkIdle, IDLE_CHECK_MS);
@@ -281,6 +373,96 @@ function toPublic(): PublicSettings {
   return { ...store.get(), auth, tavilyKeySaved: Boolean(secrets.get().searchKeys?.tavily) };
 }
 
+// ---------- Cerebro del host (Lemo Host) ----------
+
+/** Ajustes del cerebro que se envían al host. Sin secretos. */
+function brainSettingsPatch(s: Settings): BrainSettingsPatch {
+  const providers: Record<string, { model?: string; baseUrl?: string; vision?: boolean }> = {};
+  for (const p of PROVIDERS) {
+    const cfg = s.providers[p.id];
+    providers[p.id] = { model: cfg.model, baseUrl: cfg.baseUrl, vision: cfg.vision };
+  }
+  return {
+    provider: s.provider,
+    providers,
+    effort: s.effort,
+    memory: s.memory,
+    saveHistory: s.saveHistory,
+    webSearch: s.webSearch,
+    handsTools: s.handsTools,
+    handsApprovalHost: s.handsApprovalHost,
+    requireApproval: s.requireApproval,
+  };
+}
+
+/** Cliente del host emparejado. Lanza Error en español si no hay host. */
+function requireBrainClient(): HostClient {
+  const client = hostManager.getClient();
+  if (!client) throw new Error("Primero empareja un Lemo Host en Ajustes.");
+  return client;
+}
+
+/** Mensaje de un error para el registro (nunca contiene tokens: los errores del host son textos fijos). */
+function logLabel(err: unknown): string {
+  return err instanceof Error ? err.message : "error desconocido";
+}
+
+/**
+ * Envía los ajustes al cerebro del host. Solo con host emparejado y en línea. Si el cerebro ya tiene una
+ * IA conectada (ChatGPT o una clave), conserva su proveedor: lo decide la conexión, no el selector de
+ * este PC (así un cambio de proveedor aquí no deja el cerebro sin credenciales). Nunca lanza.
+ */
+async function pushBrainSettings(): Promise<void> {
+  try {
+    if (hostManager.getStatus().state !== "online") return;
+    const client = hostManager.getClient();
+    if (!client) return;
+    const s = store.get();
+    const current = await client.brainStatus();
+    const provider = current.configured ? current.provider : s.provider;
+    await client.putBrainSettings({ ...brainSettingsPatch(s), provider });
+  } catch (err) {
+    console.warn("No pude enviar los ajustes del cerebro al host:", logLabel(err));
+  }
+}
+
+/** Tras un cambio de ajustes, envía al host con 2 s de espera (solo si está emparejado y en línea). */
+function scheduleBrainSync(): void {
+  if (brainSyncTimer) clearTimeout(brainSyncTimer);
+  brainSyncTimer = setTimeout(() => {
+    brainSyncTimer = null;
+    void pushBrainSettings();
+  }, BRAIN_SYNC_DEBOUNCE_MS);
+}
+
+/** Al pasar a "en línea" (o al emparejar) se envían los ajustes del cerebro. */
+function onHostStatusForBrain(status: HostStatus): void {
+  const wasOnline = lastHostState === "online";
+  lastHostState = status.state;
+  if (status.state === "online" && !wasOnline) void pushBrainSettings();
+}
+
+/**
+ * Almacén solo en memoria para un inicio de sesión del cerebro: no toca los secretos de este PC.
+ * Se siembra con copias de hostId y chatgptClientId para reutilizar el registro con OpenAI.
+ */
+function memorySecretStore(seed: SecretsData): ISecretStore {
+  let data: SecretsData = structuredClone(seed);
+  return {
+    get: () => structuredClone(data),
+    update: async (mutator) => {
+      const next = structuredClone(data);
+      mutator(next);
+      data = next;
+    },
+    authState: (provider): ProviderAuthState => ({
+      hasKey: false,
+      keyFromOAuth: false,
+      connected: provider === "chatgpt" && data.chatgpt !== undefined,
+    }),
+  };
+}
+
 // ---------- Utilidades de envío al renderer ----------
 
 /** true cuando la página del renderer terminó de cargar y puede recibir mensajes. */
@@ -308,6 +490,28 @@ function emit(e: AssistantEvent): void {
   bumpActivity();
   recorder.onAssistantEvent(e);
   sendToRenderer(IPC.assistantEvent, e);
+  forwardToViewer(e);
+}
+
+/** La ventana de la pantalla sigue la captura, lo que hace Lemo y si está trabajando. */
+function forwardToViewer(e: AssistantEvent): void {
+  if (!screenViewer) return;
+  switch (e.type) {
+    case "remote_screen":
+      screenViewer.frame(e.dataUrl, e.hostName, e.width, e.height);
+      break;
+    case "action":
+      screenViewer.status(e.label);
+      break;
+    case "state":
+      screenViewer.busy(e.state !== "idle" && e.state !== "error");
+      break;
+    case "conversation_reset":
+      screenViewer.reset();
+      break;
+    default:
+      break;
+  }
 }
 
 function emitError(message: string): void {
@@ -446,7 +650,9 @@ function commitLayout({ bounds, layout }: ComputedLayout): void {
   if (!w || w.isDestroyed()) return;
   const b = w.getBounds();
   if (b.x !== bounds.x || b.y !== bounds.y || b.width !== bounds.width || b.height !== bounds.height) {
+    const scaleChanged = screen.getDisplayMatching(b).scaleFactor !== screen.getDisplayMatching(bounds).scaleFactor;
     w.setBounds(bounds);
+    if (scaleChanged && overlayRegions.length > 0) w.setShape(overlayRegions);
   }
   lastLayout = layout;
   sendWindowEvent({ type: "layout", ...layout });
@@ -469,6 +675,7 @@ function createWindow(): void {
     minimizable: false,
     fullscreenable: false,
     skipTaskbar: true,
+    focusable: false,
     hasShadow: false,
     alwaysOnTop: true,
     show: false,
@@ -486,6 +693,7 @@ function createWindow(): void {
   // Debe registrarse antes que cualquier otro did-finish-load: marca el renderer como listo.
   w.webContents.on("did-start-loading", () => {
     rendererReady = false;
+    setOverlayRegions([]);
   });
   w.webContents.on("did-finish-load", () => {
     rendererReady = true;
@@ -536,8 +744,8 @@ function createWindow(): void {
       });
     }
   }
-  // Las zonas transparentes dejan pasar los clics por defecto.
-  w.setIgnoreMouseEvents(true, { forward: true });
+  // Deja pasar los clics hasta que el renderer envíe la primera región visible.
+  w.setIgnoreMouseEvents(true);
 
   // Al cargar (también tras recargar) el renderer necesita su diseño: ventana y posición del personaje.
   w.webContents.on("did-finish-load", () => applyLayout(charPos ?? defaultCharPos()));
@@ -551,11 +759,15 @@ function createWindow(): void {
   w.on("closed", () => {
     win = null;
   });
+  w.on("blur", () => w.setFocusable(false));
 
   w.webContents.on("will-navigate", (e) => e.preventDefault());
   w.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 
-  w.once("ready-to-show", () => showLemo());
+  // Al arrancar con Windows, Lemo espera escondido (bandeja y atajo) en vez de aparecer solo.
+  w.once("ready-to-show", () => {
+    if (!process.argv.includes(AUTOSTART_ARG)) showLemo();
+  });
   if (process.argv.includes("--dev")) {
     w.webContents.openDevTools({ mode: "detach" });
   }
@@ -565,17 +777,114 @@ function createWindow(): void {
   });
 }
 
-function showLemo(): void {
+/** Activa el teclado tras un gesto explícito en Lemo o al invocarlo con el atajo. */
+function focusLemoForKeyboard(): void {
+  const w = win;
+  // Sin «|| w.isFocused()»: Electron puede seguir creyendo que tiene el foco cuando Windows ya se lo
+  // dio a otra app, y entonces el texto acabaría allí. Enfocar una ventana ya enfocada no hace nada.
+  if (!w || w.isDestroyed() || !w.isVisible() || hiding || computerActive) return;
+  w.setFocusable(true);
+  w.focus();
+  if (!w.isFocused()) w.setFocusable(false);
+}
+
+// ---------- Actualizaciones ----------
+
+async function installUpdate(): Promise<void> {
+  bumpActivity();
+  try {
+    await updater.install();
+  } catch (err) {
+    throw new Error(errorMessage(err));
+  }
+}
+
+/** Desde la bandeja no hay chat que avise: los errores salen en un cuadro de diálogo. */
+async function installUpdateFromTray(): Promise<void> {
+  try {
+    await installUpdate();
+  } catch (err) {
+    await dialog.showMessageBox({ type: "error", title: "Lemo", message: errorMessage(err) });
+  }
+}
+
+// ---------- Arranque con Windows ----------
+
+/** Argumento con el que Windows abre Lemo al iniciar sesión (arranca escondido). */
+const AUTOSTART_ARG = "--autostart";
+
+/**
+ * Ejecutable y argumentos de la entrada de inicio (HKCU\...\Run). Sin empaquetar, Lemo es
+ * «electron.exe <carpeta de la app>»; la ruta es absoluta para no depender de la carpeta actual.
+ */
+function loginItemTarget(): { path: string; args: string[] } {
+  return {
+    path: process.execPath,
+    args: app.isPackaged ? [AUTOSTART_ARG] : [app.getAppPath(), AUTOSTART_ARG],
+  };
+}
+
+/** Nombre del valor en el registro (sin él, Electron usaría el AppUserModelId). */
+const LOGIN_ITEM_NAME = "Lemo";
+
+/** Nuestra entrada de inicio (con el nombre LOGIN_ITEM_NAME), apunte a este ejecutable o no. */
+function ownLoginItem(): Electron.LaunchItems | undefined {
+  return (app.getLoginItemSettings(loginItemTarget()).launchItems ?? []).find(
+    (item) => item.name === LOGIN_ITEM_NAME && item.enabled,
+  );
+}
+
+function startsAtLogin(): boolean {
+  // Solo cuenta si abre ESTE Lemo (p. ej. no la versión de desarrollo cuando se usa la instalada).
+  const item = ownLoginItem();
+  return !!item && path.resolve(item.path).toLowerCase() === path.resolve(process.execPath).toLowerCase();
+}
+
+/**
+ * Si «Iniciar con Windows» estaba activado para otra copia de Lemo (p. ej. la de desarrollo antes de
+ * instalarlo), se pasa a esta: la que el usuario está usando ahora es la que debe arrancar.
+ */
+async function repointStartAtLogin(): Promise<void> {
+  // Una instancia de prueba (LEMO_USER_DATA) no toca la entrada de inicio real.
+  if (!app.isPackaged || process.env.LEMO_USER_DATA || startsAtLogin()) return;
+  // Electron solo lista las entradas que abren este ejecutable: la de otra copia se lee del registro.
+  if (!(await hasRunEntry())) return;
+  try {
+    setStartAtLogin(true);
+  } catch {
+    // Sin cambio: se puede activar a mano en Ajustes.
+  }
+}
+
+/** ¿Existe el valor LOGIN_ITEM_NAME en HKCU\...\Run (de cualquier copia de Lemo)? */
+function hasRunEntry(): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile(
+      "reg",
+      ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", LOGIN_ITEM_NAME],
+      { windowsHide: true },
+      (err, stdout) => resolve(!err && /REG_SZ/.test(stdout)),
+    );
+  });
+}
+
+function setStartAtLogin(on: boolean): boolean {
+  app.setLoginItemSettings({ openAtLogin: on, name: LOGIN_ITEM_NAME, ...loginItemTarget() });
+  return startsAtLogin();
+}
+
+function showLemo(focusInput = false): void {
   if (!win || win.isDestroyed()) return;
   if (hideTimer) {
     clearTimeout(hideTimer);
     hideTimer = null;
   }
-  win.show();
-  win.focus();
+  // El juego puede minimizarse si la ventana flotante le quita el foco al mostrarse.
+  if (!win.isVisible()) win.showInactive();
   visible = true;
   hiding = false;
-  sendWindowEvent({ type: "appear" });
+  if (focusInput) focusLemoForKeyboard();
+  sendWindowEvent({ type: "appear", focusInput: focusInput && win.isFocused() });
   bumpActivity();
 }
 
@@ -591,14 +900,17 @@ function finishHide(): void {
     clearTimeout(hideTimer);
     hideTimer = null;
   }
-  if (win && !win.isDestroyed()) win.hide();
+  if (win && !win.isDestroyed()) {
+    win.hide();
+    win.setFocusable(false);
+  }
   visible = false;
   hiding = false;
 }
 
 function toggleLemo(): void {
   if (visible && !hiding) hideLemo();
-  else showLemo();
+  else showLemo(true);
 }
 
 function checkIdle(): void {
@@ -612,6 +924,8 @@ function checkIdle(): void {
 
 function requestApproval(summary: string): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
+    // Hay que poder pulsar «Permitir»: aunque Lemo acabe de usar el mouse, vuelve a aceptar clics.
+    endComputerAction();
     if (!visible) showLemo();
     const id = crypto.randomUUID();
     const finish = (approved: boolean): void => {
@@ -676,13 +990,24 @@ function registerShortcut(accelerator: string, handler: () => void): void {
 
 // ---------- Bandeja ----------
 
-function createTray(): void {
-  const iconPath = app.isPackaged
+function appIconPath(): string {
+  return app.isPackaged
     ? path.join(process.resourcesPath, "icon.png")
     : path.join(app.getAppPath(), "resources", "icon.png");
-  tray = new Tray(nativeImage.createFromPath(iconPath));
+}
+
+function createTray(): void {
+  tray = new Tray(nativeImage.createFromPath(appIconPath()));
   tray.setToolTip("Lemo");
   tray.on("click", () => toggleLemo());
+  refreshTrayMenu();
+}
+
+/** Menú de la bandeja. Se rehace al cambiar el emparejamiento (la opción de escritorio depende de él). */
+function refreshTrayMenu(): void {
+  if (!tray || !hostManager) return;
+  const paired = hostManager.getStatus().state !== "unpaired";
+  const update = updater?.get();
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: "Mostrar / esconder", click: () => toggleLemo() },
@@ -694,19 +1019,59 @@ function createTray(): void {
           sendWindowEvent({ type: "open_settings" });
         },
       },
+      {
+        label: "Tomar el control del portátil",
+        enabled: paired,
+        click: () => void openHostDesktopFromTray(),
+      },
+      ...(update?.state === "available"
+        ? [{ label: `Actualizar a la versión ${update.latest ?? ""}`, click: () => void installUpdateFromTray() }]
+        : []),
       { type: "separator" },
       { label: "Salir", click: () => quitApp() },
     ]),
   );
 }
 
-// ---------- Control del equipo ----------
+/** Desde la bandeja no hay ventana de chat que avise: los errores salen en un cuadro de diálogo. */
+async function openHostDesktopFromTray(): Promise<void> {
+  try {
+    await openHostDesktop();
+  } catch (err) {
+    await dialog.showMessageBox({ type: "error", title: "Lemo", message: errorMessage(err) });
+  }
+}
 
-function setInteractive(interactive: boolean): void {
+/** Abre TigerVNC contra el escritorio del host. Errores en español; "no_viewer" se conserva en el mensaje. */
+async function openHostDesktop(): Promise<{ ok: true; alreadyOpen: boolean }> {
+  bumpActivity();
+  try {
+    const { alreadyOpen } = await vnc.open();
+    return { ok: true, alreadyOpen };
+  } catch (err) {
+    throw new Error(errorMessage(err));
+  }
+}
+
+// ---------- Regiones de la ventana ----------
+
+function isOverlayRegion(value: unknown): value is OverlayRegion {
+  if (typeof value !== "object" || value === null) return false;
+  const { x, y, width, height } = value as OverlayRegion;
+  return [x, y, width, height].every(Number.isSafeInteger) &&
+    x >= 0 && y >= 0 && width > 0 && height > 0 &&
+    x + width <= WINDOW_SIZE.width && y + height <= WINDOW_SIZE.height;
+}
+
+function setOverlayRegions(regions: OverlayRegion[]): void {
   const w = win;
-  if (!w || w.isDestroyed() || computerActive) return;
-  if (interactive) w.setIgnoreMouseEvents(false);
-  else w.setIgnoreMouseEvents(true, { forward: true });
+  if (!w || w.isDestroyed()) return;
+  const wasEmpty = overlayRegions.length === 0;
+  overlayRegions = regions;
+  const empty = regions.length === 0;
+  // Una forma vacía restablecería la ventana rectangular. En su lugar, se ignora el mouse.
+  if (!empty) w.setShape(regions);
+  if (!computerActive && empty !== wasEmpty) w.setIgnoreMouseEvents(empty);
 }
 
 // ---------- IPC ----------
@@ -823,6 +1188,7 @@ function registerIpc(): void {
       registerHotkeys(after);
     }
     hostManager.refresh();
+    scheduleBrainSync();
     return toPublic();
   });
 
@@ -944,6 +1310,84 @@ function registerIpc(): void {
   handleIpc(IPC.getHostStatus, () => hostManager.getStatus());
   handleIpc(IPC.syncHostNow, () => hostManager.syncNow());
 
+  // Cerebro del host: la IA que usa Lemo Host para el móvil. Las credenciales nunca vuelven a la UI.
+  handleIpc(IPC.hostBrainStatus, async (): Promise<BrainStatus | null> => {
+    const client = hostManager.getClient();
+    if (!client || hostManager.getStatus().state === "offline") return null;
+    try {
+      return await client.brainStatus();
+    } catch (err) {
+      if (err instanceof HostNetworkError) return null;
+      throw err;
+    }
+  });
+
+  // Inicio de sesión con ChatGPT para el cerebro: usa su propia sesión (no la de este PC). Comparte el
+  // cancelador de OAuth, así que cancelOAuth() también lo corta.
+  handleIpc(IPC.hostBrainConnectChatGPT, async (): Promise<BrainStatus> => {
+    const client = requireBrainClient();
+    bumpActivity();
+    const real = secrets.get();
+    const seed: SecretsData = { apiKeys: {}, oauthKeys: {} };
+    if (real.hostId) seed.hostId = real.hostId;
+    if (real.chatgptClientId) seed.chatgptClientId = real.chatgptClientId;
+    const temp = memorySecretStore(seed);
+
+    oauthController?.abort();
+    const controller = new AbortController();
+    oauthController = controller;
+    try {
+      await loginChatGPT(temp, controller.signal);
+    } finally {
+      if (oauthController === controller) oauthController = null;
+    }
+
+    const tempData = temp.get();
+    const session = tempData.chatgpt;
+    if (!session) throw new Error("No se completó el inicio de sesión con ChatGPT.");
+    // Si este PC no tenía registro con OpenAI (o identificador), se queda con el que se creó aquí.
+    await secrets.update((d) => {
+      if (!d.chatgptClientId && tempData.chatgptClientId) d.chatgptClientId = tempData.chatgptClientId;
+      if (!d.hostId && tempData.hostId) d.hostId = tempData.hostId;
+    });
+
+    await client.putBrainCredentials({ provider: "chatgpt", chatgpt: session });
+    return client.putBrainSettings({ ...brainSettingsPatch(store.get()), provider: "chatgpt" });
+  });
+
+  // Usa en el cerebro la clave de API que este PC ya tiene para ese proveedor. Solo por petición explícita.
+  handleIpc(IPC.hostBrainUseApiKey, async (provider): Promise<BrainStatus> => {
+    const id = parseProviderId(provider);
+    const apiKey = secrets.get().apiKeys[id]?.trim() ?? "";
+    if (apiKey === "") {
+      throw new Error(`Este PC no tiene clave de API de ${getProvider(id).label}. Guárdala en Ajustes → IA.`);
+    }
+    const client = requireBrainClient();
+    bumpActivity();
+    await client.putBrainCredentials({ provider: id, apiKey });
+    return client.putBrainSettings({ ...brainSettingsPatch(store.get()), provider: id });
+  });
+
+  handleIpc(IPC.hostBrainDisconnect, (): Promise<BrainStatus> => requireBrainClient().deleteBrainCredentials());
+
+  // Código para emparejar un móvil. Se comprueba la huella fijada antes de mostrarlo.
+  handleIpc(IPC.hostPairPhone, async (): Promise<PairCodeResponse> => {
+    const client = requireBrainClient();
+    const pairing = secrets.get().host;
+    if (!pairing) throw new Error("Primero empareja un Lemo Host en Ajustes.");
+    bumpActivity();
+    const received = Date.now();
+    const res = await client.newPairCode();
+    const normalize = (value: string): string => value.replace(/[^0-9A-Fa-f]/g, "").toUpperCase();
+    if (normalize(res.fingerprint256) !== normalize(pairing.fingerprint256)) {
+      throw new Error("La huella del host no coincide con la guardada. Vuelve a emparejar este portátil.");
+    }
+    // expiresAt viene del reloj del host, que puede ir desfasado: la cuenta atrás de la UI usa el
+    // reloj de este PC con el tiempo restante (los hosts antiguos no lo envían: 10 minutos).
+    const remaining = res.expiresInMs ?? 10 * 60 * 1000;
+    return { ...res, expiresAt: received + remaining };
+  });
+
   // Archivos compartidos en el chat: se guardan en este PC con el diálogo del sistema.
   handleIpc(IPC.downloadSharedFile, async (id): Promise<DownloadResult> => {
     const file = typeof id === "string" ? sharedFiles.get(id) : undefined;
@@ -966,6 +1410,36 @@ function registerIpc(): void {
     shell.showItemInFolder(parseDownloadedPath(filePath));
   });
 
+  // Escritorio remoto (TigerVNC). El túnel va por la conexión fijada de Lemo Host.
+  handleIpc(IPC.openHostDesktop, () => openHostDesktop());
+  handleIpc(IPC.detectVncViewer, (): string | null => findVncViewer(store.get().vncViewerPath));
+  handleIpc(IPC.getStartAtLogin, (): boolean => startsAtLogin());
+  handleIpc(IPC.checkForUpdate, (): Promise<UpdateStatus> => updater.check());
+  handleIpc(IPC.installUpdate, (): Promise<void> => installUpdate());
+  handleIpc(IPC.setStartAtLogin, (on: unknown): boolean => {
+    if (typeof on !== "boolean") throw new Error("Valor no válido.");
+    return setStartAtLogin(on);
+  });
+  handleIpc(IPC.pickVncViewer, async (): Promise<PublicSettings | null> => {
+    const current = store.get().vncViewerPath;
+    const options: OpenDialogOptions = {
+      title: "Indica vncviewer.exe de TigerVNC",
+      properties: ["openFile"],
+      filters: [{ name: "Programa", extensions: ["exe"] }],
+      ...(current !== "" ? { defaultPath: path.dirname(current) } : {}),
+    };
+    const choice = win && !win.isDestroyed()
+      ? await dialog.showOpenDialog(win, options)
+      : await dialog.showOpenDialog(options);
+    if (choice.canceled || choice.filePaths.length === 0) return null;
+    store.update({ vncViewerPath: choice.filePaths[0] });
+    return toPublic();
+  });
+  onIpc(IPC.openScreenViewer, () => screenViewer.open());
+  onIpc(IPC.openTigerVncDownload, () => {
+    shell.openExternal("https://tigervnc.org/").catch(() => undefined);
+  });
+
   // Configuración de voz de Windows: ahí se instalan más voces para leer en voz alta.
   onIpc(IPC.openVoiceSettings, () => {
     if (process.platform === "win32") void shell.openExternal("ms-settings:speech");
@@ -982,9 +1456,10 @@ function registerIpc(): void {
   });
 
   onIpc(IPC.activity, () => bumpActivity());
+  onIpc(IPC.focusForKeyboard, () => focusLemoForKeyboard());
 
-  onIpc(IPC.setInteractive, (value) => {
-    if (typeof value === "boolean") setInteractive(value);
+  onIpc(IPC.setOverlayRegions, (value) => {
+    if (Array.isArray(value) && value.length <= 3 && value.every(isOverlayRegion)) setOverlayRegions(value);
   });
 
   // Se recibe en cada pointermove al arrastrar: sin registros ni trabajo extra.
@@ -1023,7 +1498,11 @@ function quitApp(): void {
   if (quitting) return;
   quitting = true;
   if (idleTimer) clearInterval(idleTimer);
+  if (brainSyncTimer) clearTimeout(brainSyncTimer);
   hostManager.stop();
+  // Cierra el servidor local del escritorio remoto; TigerVNC (si está abierto) sigue abierto.
+  vnc.dispose();
+  screenViewer.dispose();
   globalShortcut.unregisterAll();
   assistant.stop();
   // El router libera también el Computer local (computer) que le pasamos.

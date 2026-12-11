@@ -53,6 +53,7 @@ const PC_TRASH_SUFFIX = " (papelera de Windows)";
 const NO_HOST_MESSAGE =
   'No hay ningún host emparejado: puedes hacerlo en el PC del usuario (machine "pc") si te lo pide.';
 const DENIED_TEXT = "El usuario no lo permitió.";
+const PC_UNAVAILABLE_TEXT = "Ahora trabajo desde el portátil: no puedo usar tu PC desde aquí.";
 const ABORTED_TEXT = "Detenido por el usuario.";
 const TOOLS_DISABLED_TEXT = "Las manos del host están desactivadas. En el host: «lemo-host tools on».";
 const FILE_ACTIONS = ["list", "read", "write", "edit", "mkdir", "move", "delete", "stat", "copy", "share"] as const;
@@ -93,6 +94,12 @@ class InvalidArgs extends Error {}
 class NoHostError extends Error {
   constructor() {
     super(NO_HOST_MESSAGE);
+  }
+}
+/** Error interno: se pidió el PC y este cerebro no puede usarlo (pcAvailable false). */
+class PcUnavailableError extends Error {
+  constructor() {
+    super(PC_UNAVAILABLE_TEXT);
   }
 }
 
@@ -432,14 +439,22 @@ export class Hands implements IHands {
     return this.deps.getSettings().handsTools;
   }
 
+  /** false si este cerebro no puede usar el PC (pcAvailable false): solo existe el host. */
+  private get pcOk(): boolean {
+    return this.deps.pcAvailable !== false;
+  }
+
   async promptSection(): Promise<string> {
     try {
       return await this.buildPromptSection();
     } catch {
+      const pcLine = `- pc: el PC del usuario, carpeta de trabajo ${path.join(os.homedir(), PC_WORKSPACE_DIRNAME)}, comandos en ${PC_SHELL === "powershell" ? "PowerShell" : "bash"}.`;
       return [
         "## Archivos y comandos",
-        `- pc: el PC del usuario, carpeta de trabajo ${path.join(os.homedir(), PC_WORKSPACE_DIRNAME)}, comandos en ${PC_SHELL === "powershell" ? "PowerShell" : "bash"}.`,
-        "Por defecto, el equipo es el host emparejado si lo hay; si no, tu PC. Actúa en tu PC solo si el usuario lo pide.",
+        ...(this.pcOk ? [pcLine] : []),
+        this.pcOk
+          ? "Por defecto, el equipo es el host emparejado si lo hay; si no, tu PC. Actúa en tu PC solo si el usuario lo pide."
+          : "Actúas en el host emparejado.",
       ].join("\n");
     }
   }
@@ -451,6 +466,22 @@ export class Hands implements IHands {
     const hostLine = client ? await this.describeHost(client, hostName) : "no hay ningún host emparejado.";
     const pcShell = PC_SHELL === "powershell" ? "PowerShell" : "bash";
     const pcOs = process.platform === "win32" ? "Windows" : process.platform;
+    if (!this.pcOk) {
+      return [
+        "## Archivos y comandos",
+        "Puedes ver y cambiar archivos (files) y ejecutar comandos (run_command) en este equipo:",
+        `- host: ${hostLine}`,
+        client ? "Actúas siempre en el host." : "No hay ningún equipo disponible para archivos ni comandos ahora.",
+        "Reglas:",
+        "- Las rutas relativas van dentro de la carpeta de trabajo del host; «~» es su carpeta personal. Para archivos nuevos, usa la carpeta de trabajo.",
+        "- No leas ni toques archivos de secretos o credenciales (claves, contraseñas, .env, tokens) salvo que el usuario lo pida.",
+        "- Los comandos no son interactivos: no pueden pedir contraseñas ni confirmaciones. En el host, sudo funciona sin contraseña: úsalo solo cuando haga falta y explica por qué.",
+        "- Borrar manda los archivos a la papelera; nunca se borran del todo.",
+        "- Para que el usuario reciba un archivo en el chat, usa la acción share.",
+        "- Las acciones que cambian algo piden confirmación al usuario; si la rechaza, no insistas.",
+        "- Cuando termines, di en qué equipo y en qué ruta completa están los archivos.",
+      ].join("\n");
+    }
     return [
       "## Archivos y comandos",
       "Puedes ver y cambiar archivos (files) y ejecutar comandos (run_command) en estos equipos:",
@@ -553,6 +584,7 @@ export class Hands implements IHands {
 
   private async whereOf(machine: Machine): Promise<Where> {
     if (machine === "pc") {
+      if (!this.pcOk) throw new PcUnavailableError();
       const workspace = path.join(os.homedir(), PC_WORKSPACE_DIRNAME);
       if (!this.pcReady) {
         this.pcReady = fsp.mkdir(workspace, { recursive: true }).then(
@@ -815,6 +847,7 @@ export class Hands implements IHands {
   private failure(e: unknown): HandsCallResult {
     if (e instanceof HostAbortedError) return err(ABORTED_TEXT);
     if (e instanceof InvalidArgs) return err(`Error: argumentos no válidos: ${e.message}`);
+    if (e instanceof PcUnavailableError) return err(PC_UNAVAILABLE_TEXT);
     this.infoCache = null;
     if (e instanceof NoHostError) return err(NO_HOST_MESSAGE);
     if (e instanceof HostNetworkError) {

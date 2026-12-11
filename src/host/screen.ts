@@ -345,7 +345,7 @@ export async function probeDisplay(settings: ScreenSettings, exec: ExecFn = exec
   }
 }
 
-function x11Env(settings: ScreenSettings): NodeJS.ProcessEnv {
+export function x11Env(settings: ScreenSettings): NodeJS.ProcessEnv {
   // Bajo runit el servicio arranca sin LANG: con locale C, xdotool type corta el texto en la
   // primera letra no ASCII (ñ, tildes). Forzamos UTF-8 si el entorno no lo trae.
   const utf8 = /utf-?8/i.test(process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || "");

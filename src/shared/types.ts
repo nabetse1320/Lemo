@@ -1,5 +1,7 @@
 // Contrato compartido entre main, preload y renderer. No importar electron aquí.
 
+import type { BrainStatus, PairCodeResponse } from "./host-protocol";
+
 export type CharacterState =
   | "idle" // reposo, respirando/parpadeando
   | "listening" // el usuario está escribiendo
@@ -256,6 +258,11 @@ export interface Settings {
    * durante la conversación con la herramienta use_screen cuando el usuario lo pide.
    */
   screenDefault: ScreenTarget;
+  /**
+   * Ruta de vncviewer.exe de TigerVNC para «Tomar el control del portátil». "" = buscarlo solo
+   * (PATH y carpetas habituales).
+   */
+  vncViewerPath: string;
   /** Permitir que Lemo busque en internet (ver webSearchMode). Se aplica desde la próxima conversación. */
   webSearch: boolean;
 }
@@ -400,6 +407,7 @@ export const DEFAULT_SETTINGS: Settings = {
   handsApprovalPc: "all",
   handsApprovalHost: "standard",
   screenDefault: "host",
+  vncViewerPath: "",
   webSearch: false,
 };
 
@@ -520,8 +528,8 @@ export type AssistantEvent =
 
 /** Órdenes de main al renderer sobre la ventana. */
 export type WindowEvent =
-  /** La ventana acaba de mostrarse: reproducir animación de aparición y enfocar la entrada. */
-  | { type: "appear" }
+  /** La ventana acaba de mostrarse. Si se invocó para escribir, enfoca también la entrada. */
+  | { type: "appear"; focusInput: boolean }
   /** Reproducir animación de esconderse y luego llamar a lemo.hideDone(). */
   | { type: "disappear" }
   /** Abrir el panel de ajustes (p. ej. desde la bandeja). */
@@ -538,7 +546,48 @@ export type WindowEvent =
    * oculta el contenido, espera a que se pinte oculto y llama a lemo.relayoutReady(); lo vuelve a
    * mostrar tras aplicar el siguiente "layout". Así no se ve al personaje saltar un fotograma.
    */
-  | { type: "relayout_prepare" };
+  | { type: "relayout_prepare" }
+  /** Cambió el estado de las actualizaciones (se comprueba al arrancar y cada 30 min). */
+  | { type: "update_status"; status: UpdateStatus };
+
+/** Estado que recibe la ventana «Pantalla de <host>» (ver main/screen-viewer.ts). */
+export interface ViewerUpdate {
+  hostName: string;
+  /** Última captura (data: URL JPEG) o null si aún no hay. */
+  dataUrl: string | null;
+  width: number;
+  height: number;
+  /** Lo que hace Lemo ahora («Abriendo example.com»); vacío si nada. */
+  status: string;
+  /** true mientras Lemo está respondiendo. */
+  busy: boolean;
+  /** Siempre encima (lo añade main al enviar). */
+  pinned?: boolean;
+}
+
+/** Canales de la ventana de la pantalla (su preload es aparte y solo expone esto). */
+export const VIEWER_IPC = {
+  update: "lemo-viewer:update", // main → ventana: ViewerUpdate
+  ready: "lemo-viewer:ready", // ventana → main: pide el estado actual
+  takeControl: "lemo-viewer:take-control", // invoke() → void (abre TigerVNC)
+  setPinned: "lemo-viewer:set-pinned", // send(boolean)
+} as const;
+
+/**
+ * Actualizaciones de Lemo instalado. scripts/release.mjs deja los instaladores y el manifiesto
+ * lemo-update.json en release/; Lemo instalado lee esa carpeta y se actualiza con un clic.
+ */
+export interface UpdateStatus {
+  /** Versión de este Lemo. */
+  current: string;
+  /**
+   * dev: Lemo sin instalar (se actualiza al reconstruir). unavailable: no se puede leer la carpeta
+   * de versiones (ver message). current: es la última. available: hay una más nueva (latest).
+   */
+  state: "dev" | "unavailable" | "current" | "available";
+  latest: string | null;
+  message?: string;
+}
 
 /**
  * Medidas compartidas por main y renderer. La ventana mide solo lo necesario para el personaje
@@ -578,6 +627,14 @@ export interface WindowLayout {
   below: boolean;
   /** true = el chat se extiende a la derecha (alineado con el borde izquierdo del personaje). */
   alignLeft: boolean;
+}
+
+/** Región de la ventana en coordenadas locales. */
+export interface OverlayRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /** API expuesta en window.lemo por el preload. */
@@ -648,6 +705,22 @@ export interface LemoAPI {
   /** Sincroniza ahora (si storageTarget es "host"). Resuelve con el estado al terminar. */
   syncHostNow(): Promise<HostStatus>;
   /**
+   * Estado del cerebro del host (la IA que usa el host para el móvil). null si no hay host emparejado
+   * o no responde. Rechaza con un Error en español si el host no admite cerebro (actualizarlo).
+   */
+  hostBrainStatus(): Promise<BrainStatus | null>;
+  /**
+   * Conecta el cerebro del host con ChatGPT: inicio de sesión en el navegador con una sesión propia del
+   * host (la de este PC no cambia). Se cancela con cancelOAuth(). Devuelve el estado del cerebro.
+   */
+  hostBrainConnectChatGPT(): Promise<BrainStatus>;
+  /** Usa en el cerebro del host la clave de API que este PC tiene guardada para ese proveedor. */
+  hostBrainUseApiKey(provider: ProviderId): Promise<BrainStatus>;
+  /** Olvida las credenciales del cerebro del host (con ChatGPT, revoca su sesión). */
+  hostBrainDisconnect(): Promise<BrainStatus>;
+  /** Pide a Lemo Host un código para emparejar un móvil (caduca en 10 minutos). */
+  hostPairPhone(): Promise<PairCodeResponse>;
+  /**
    * Descarga a este PC un archivo compartido en el chat: abre el diálogo de guardar (por defecto en
    * Descargas con su nombre) y lo copia desde el host (por streaming) o desde este PC.
    * Rechaza con un mensaje en español si falla (host sin conexión, archivo ya no existe…).
@@ -657,12 +730,36 @@ export interface LemoAPI {
   openDownloadedFile(path: string): Promise<void>;
   /** Muestra un archivo de este PC en el Explorador (solo rutas devueltas por downloadSharedFile). */
   showDownloadedFile(path: string): Promise<void>;
+  /**
+   * «Tomar el control del portátil»: abre TigerVNC en este PC contra el escritorio del host, por el túnel
+   * de Lemo. Rechaza con un Error en español (sin host, sin TigerVNC, host sin escritorio remoto...).
+   * alreadyOpen = ya había una sesión abierta (no se abre otra).
+   */
+  openHostDesktop(): Promise<{ ok: true; alreadyOpen: boolean }>;
+  /** Elige vncviewer.exe con un diálogo y lo guarda en Ajustes. null si se cancela. */
+  pickVncViewer(): Promise<PublicSettings | null>;
+  /** Ruta de TigerVNC que se usará (la configurada o la encontrada), o null si no hay. */
+  detectVncViewer(): Promise<string | null>;
+  /** ¿Lemo arranca al iniciar sesión en Windows? */
+  getStartAtLogin(): Promise<boolean>;
+  /** Comprueba ahora si hay una versión nueva. */
+  checkForUpdate(): Promise<UpdateStatus>;
+  /** Abre (o trae delante) la ventana grande con la pantalla del host. */
+  openScreenViewer(): void;
+  /** Ejecuta el instalador de la versión nueva y cierra Lemo (el instalador lo vuelve a abrir). */
+  installUpdate(): Promise<void>;
+  /** Activa o quita el arranque al iniciar sesión; devuelve el estado resultante. */
+  setStartAtLogin(on: boolean): Promise<boolean>;
+  /** Abre la página de descarga de TigerVNC en el navegador. */
+  openTigerVncDownload(): void;
   /** Cambios de estado del host (main -> renderer). */
   onHostStatus(cb: (s: HostStatus) => void): () => void;
   /** Reinicia el contador de inactividad. Llamar en cada interacción del usuario. */
   notifyActivity(): void;
-  /** true = la ventana recibe clics; false = los clics atraviesan las zonas transparentes. */
-  setInteractive(interactive: boolean): void;
+  /** Activa el teclado para el campo que el usuario está intentando editar. */
+  focusForKeyboard(): void;
+  /** Actualiza la forma de la ventana al cambiar la geometría del personaje o del chat. */
+  setOverlayRegions(regions: OverlayRegion[]): void;
   /**
    * Pide colocar la esquina superior izquierda del personaje en ese punto (DIP de pantalla).
    * main lo ajusta al área de trabajo de la pantalla más cercana, mueve la ventana y responde
@@ -714,11 +811,26 @@ export const IPC = {
   getHostStatus: "lemo:get-host-status", // invoke() -> HostStatus
   syncHostNow: "lemo:sync-host-now", // invoke() -> HostStatus
   hostStatus: "lemo:host-status", // main -> renderer (HostStatus)
+  hostBrainStatus: "lemo:host-brain-status", // invoke() -> BrainStatus | null
+  hostBrainConnectChatGPT: "lemo:host-brain-connect-chatgpt", // invoke() -> BrainStatus
+  hostBrainUseApiKey: "lemo:host-brain-use-api-key", // invoke(provider) -> BrainStatus
+  hostBrainDisconnect: "lemo:host-brain-disconnect", // invoke() -> BrainStatus
+  hostPairPhone: "lemo:host-pair-phone", // invoke() -> PairCodeResponse
   downloadSharedFile: "lemo:download-shared-file", // invoke(id) -> DownloadResult
   openDownloadedFile: "lemo:open-downloaded-file", // invoke(path)
   showDownloadedFile: "lemo:show-downloaded-file", // invoke(path)
+  openHostDesktop: "lemo:open-host-desktop", // invoke() -> { ok: true, alreadyOpen }
+  pickVncViewer: "lemo:pick-vnc-viewer", // invoke() -> PublicSettings | null
+  detectVncViewer: "lemo:detect-vnc-viewer", // invoke() -> string | null
+  getStartAtLogin: "lemo:get-start-at-login", // invoke() -> boolean
+  checkForUpdate: "lemo:check-for-update", // invoke() -> UpdateStatus
+  openScreenViewer: "lemo:open-screen-viewer", // send()
+  installUpdate: "lemo:install-update", // invoke() -> void (Lemo se cierra)
+  setStartAtLogin: "lemo:set-start-at-login", // invoke(on) -> boolean
+  openTigerVncDownload: "lemo:open-tigervnc-download", // send()
   activity: "lemo:activity", // send()
-  setInteractive: "lemo:set-interactive", // send(boolean)
+  focusForKeyboard: "lemo:focus-for-keyboard", // send()
+  setOverlayRegions: "lemo:set-overlay-regions", // send(OverlayRegion[])
   moveCharacterTo: "lemo:move-character-to", // send(screenX, screenY, live)
   relayoutReady: "lemo:relayout-ready", // send()
   hideDone: "lemo:hide-done", // send()

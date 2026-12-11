@@ -1,4 +1,5 @@
-// CLI de Lemo Host: `lemo-host [serve|pair|devices|revoke <id>|info|--help]`.
+// CLI de Lemo Host: `lemo-host [serve|pair|devices|revoke <id>|tools|screen|brain|info|--help]`.
+import { randomBytes } from "node:crypto";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { formatPairCode, generatePairCode, DeviceStore, savePairCode } from "./pairing";
@@ -11,12 +12,45 @@ import {
   setToolsEnabled,
   type HostContext,
 } from "./setup";
-import { startServer } from "./server";
+import { startServer, vncInfo } from "./server";
+import { Brain } from "./brain/brain";
+import { BrainConfigStore, canAuthenticate, chatGPTOf } from "./brain/config";
+import { getProvider } from "../shared/types";
 import { probeDisplay, ScreenController } from "./screen";
+import { HostBrowser } from "./browser";
 import { countStored, HostStorage } from "./storage";
 import { requireToolsEnabled, startTrashPurge, workspaceDir } from "./tools";
 import { HOST_VERSION, log } from "./util";
-import { HOST_PROTOCOL_VERSION } from "../shared/host-protocol";
+import {
+  HOST_PROTOCOL_VERSION,
+  type BrainStatus,
+} from "../shared/host-protocol";
+
+/** Estado del cerebro sin servicio en marcha (lo usan `info` y `brain status`): lee brain.json. */
+function readBrainStatus(ctx: HostContext): BrainStatus {
+  const config = new BrainConfigStore(join(ctx.paths.home, "brain.json"), ctx.key, () => undefined);
+  config.load();
+  const settings = config.effectiveSettings();
+  const provider = settings.provider;
+  const configured = canAuthenticate(config, provider);
+  const account = chatGPTOf(config.snapshot().credentials)?.account;
+  return {
+    configured,
+    provider,
+    model: settings.providers[provider].model,
+    ...(account ? { account } : {}),
+    ...(configured ? {} : { reason: `Conecta el portátil a ${getProvider(provider).label} desde Lemo en tu PC.` }),
+    busy: [],
+    approvals: [],
+  };
+}
+
+/** Línea de estado para el arranque y `info`. */
+function describeBrain(status: BrainStatus): string {
+  if (!status.configured) return status.reason ? `Cerebro: sin conectar. ${status.reason}` : "Cerebro: sin conectar.";
+  const who = status.provider === "chatgpt" ? "ChatGPT" : status.provider;
+  return `Cerebro: conectado a ${who} (${status.model}).`;
+}
 
 const HELP = `Lemo Host ${HOST_VERSION}: guarda las conversaciones y recuerdos de Lemo en este equipo.
 
@@ -32,6 +66,8 @@ Comandos:
                    Activa o desactiva que los equipos emparejados usen archivos y comandos.
   screen on|off|status
                    Activa o desactiva que los equipos emparejados vean la pantalla y usen el ratón y el teclado.
+  brain status     Muestra si el cerebro (la IA de Lemo) está conectado. No muestra claves ni tokens.
+  VNC              Escritorio remoto: x11vnc en 127.0.0.1:5900 (vncPort en config.json); usa «screen on».
   --help           Muestra esta ayuda.
 
 Variables de entorno:
@@ -39,7 +75,7 @@ Variables de entorno:
   LEMO_HOST_PORT   Puerto de escucha (por defecto 47821).
 `;
 
-const COMMANDS = ["serve", "pair", "devices", "revoke", "info", "tools", "screen"] as const;
+const COMMANDS = ["serve", "pair", "devices", "revoke", "info", "tools", "screen", "brain"] as const;
 
 function fmtDate(ms: number): string {
   return new Date(ms).toLocaleString("es-ES", { dateStyle: "short", timeStyle: "short" });
@@ -56,16 +92,33 @@ async function cmdServe(ctx: HostContext): Promise<void> {
     tmpDir: join(ctx.paths.home, "tmp"),
     readSettings: () => readScreenSettings(ctx.paths),
   });
-  const server = await startServer({ ctx, storage, devices, screen });
+  const browser = new HostBrowser({ paths: ctx.paths, log });
+  // Token interno del cerebro: solo lo conocen este proceso y el cerebro; no se guarda en disco.
+  const internalToken = randomBytes(32).toString("base64url");
+  const brain = new Brain({
+    paths: ctx.paths,
+    storage,
+    hostName: ctx.config.hostName,
+    port: ctx.port,
+    certPem: ctx.tls.cert,
+    fingerprint256: ctx.fingerprint,
+    internalToken,
+    key: ctx.key,
+    log,
+  });
+  const server = await startServer({ ctx, storage, devices, screen, browser, brain, internalToken });
   storage.startPurgeTimer();
   const stopTrashPurge = startTrashPurge(ctx.paths);
   log(`Lemo Host «${ctx.config.hostName}» escuchando en https://0.0.0.0:${ctx.port}.`);
   log(`Huella del certificado: ${ctx.fingerprint}`);
   log(readToolsEnabled(ctx.paths) ? "Herramientas de archivos y comandos: activadas." : "Herramientas de archivos y comandos: desactivadas.");
   log(readScreenSettings(ctx.paths).enabled ? "Pantalla: activada." : "Pantalla: desactivada.");
+  log(describeBrain(brain.status()));
 
   const stop = (signal: string): void => {
     log(`Señal ${signal} recibida: parando.`);
+    brain.dispose();
+    browser.dispose();
     storage.stop();
     stopTrashPurge();
     server.close(() => process.exit(0));
@@ -193,11 +246,32 @@ async function cmdScreen(ctx: HostContext, action: string | undefined): Promise<
   }
 }
 
+async function cmdBrain(ctx: HostContext, action: string | undefined): Promise<number> {
+  if (action !== "status") {
+    console.error("Uso: lemo-host brain status");
+    return 2;
+  }
+  const s = readBrainStatus(ctx);
+  console.log(
+    [
+      `Conectado:            ${s.configured ? "sí" : "no"}`,
+      `Proveedor:            ${s.provider || "ninguno"}`,
+      `Modelo:               ${s.model || "ninguno"}`,
+      `Cuenta:               ${s.account ?? "ninguna"}`,
+      `Motivo:               ${s.reason ?? "ninguno"}`,
+      `Respondiendo ahora:   ${s.busy.length}`,
+      `Permisos pendientes:  ${s.approvals.length}`,
+    ].join("\n"),
+  );
+  return 0;
+}
+
 async function cmdInfo(ctx: HostContext): Promise<void> {
   const counts = await countStored(ctx.paths, ctx.key);
   const devices = new DeviceStore(ctx.paths).list().length;
   const screen = readScreenSettings(ctx.paths);
   const probe = await probeDisplay(screen);
+  const vnc = await vncInfo(ctx.paths);
   console.log(
     [
       `Nombre del host:      ${ctx.config.hostName}`,
@@ -212,6 +286,8 @@ async function cmdInfo(ctx: HostContext): Promise<void> {
       `Herramientas:         ${readToolsEnabled(ctx.paths) ? "activadas" : "desactivadas"}`,
       `Carpeta de trabajo:   ${workspaceDir()}`,
       `Pantalla:             ${screen.enabled ? "activada" : "desactivada"} (${screen.display}, ${probe.available ? "disponible" : `no disponible: ${probe.reason}`})`,
+      `Escritorio remoto (VNC): ${vnc.available ? `disponible en 127.0.0.1:${vnc.port}` : vnc.reason}`,
+      describeBrain(readBrainStatus(ctx)),
     ].join("\n"),
   );
 }
@@ -248,6 +324,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdTools(ctx, argv[1]);
     case "screen":
       return cmdScreen(ctx, argv[1]);
+    case "brain":
+      return cmdBrain(ctx, argv[1]);
   }
   return 0;
 }

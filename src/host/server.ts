@@ -1,20 +1,32 @@
 // Servidor HTTPS de Lemo Host: rutas de host-protocol.ts, autenticación por token y límites.
 import { createServer, type Server } from "node:https";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import { STATUS_CODES, type IncomingMessage, type ServerResponse } from "node:http";
+import { connect, type Socket } from "node:net";
+import { timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
+import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
+  AGENT_SSE_PING_MS,
   HOST_COLLECTIONS,
   HOST_MAX_BODY_BYTES,
   HOST_PROTOCOL_VERSION,
   TRANSFER_MAX_BYTES,
+  VNC_UPGRADE_PROTOCOL,
+  type VncInfo,
+  type AgentEnvelope,
+  type AgentSendRequest,
+  type BrainCredentials,
+  type BrainSettingsPatch,
   type ExecRequest,
   type ExecResponse,
   type FsRequest,
   type HostCollection,
+  type PairCodeResponse,
   type PairResponse,
   type WhoAmIResponse,
 } from "../shared/host-protocol";
+import { BrainError, type AgentSubscription, type IBrain } from "./brain/types";
 import {
   openForDownload,
   resolveForTransfer,
@@ -24,10 +36,21 @@ import {
   ToolError,
   toolErrorStatus,
 } from "../hands-core";
-import { checkPairCode, consumePairCode, createDevice, type DeviceRecord, DeviceStore } from "./pairing";
-import type { HostContext } from "./setup";
+import {
+  checkPairCode,
+  consumePairCode,
+  createDevice,
+  type DeviceRecord,
+  DeviceStore,
+  formatPairCode,
+  generatePairCode,
+  savePairCode,
+  sha256,
+} from "./pairing";
+import { lanAddresses, readScreenSettings, readVncPort, type HostContext, type HostPaths } from "./setup";
 import type { HostStorage, RecordCollection } from "./storage";
 import { parseActionBody, ScreenController, ScreenError, screenErrorStatus } from "./screen";
+import { BrowserError, HostBrowser, parseBrowserRequest } from "./browser";
 import { execContextFor, fsContextFor, hostFlavor, requireToolsEnabled, toolsInfo } from "./tools";
 import { describeError, HOST_VERSION, HostError, isRecord, log, logError, SerialQueue } from "./util";
 
@@ -37,12 +60,34 @@ const TOUCH_INTERVAL_MS = 60 * 1000;
 const DEFAULT_DEVICE_NAME = "Equipo";
 const AUTH_MESSAGE = "Token no válido o revocado. Vuelve a emparejar este equipo.";
 const PAIR_FAILED_MESSAGE = 'El código no es válido o caducó. Genera otro con «lemo-host pair».';
+/** Cuerpo máximo de las rutas del cerebro (los textos los limita el propio cerebro). */
+const BRAIN_MAX_BODY_BYTES = 64 * 1024;
+/** Si un cliente SSE no lee y el búfer pasa de este tamaño, se corta la conexión (reconectará con after). */
+const SSE_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+/** Escritorio remoto: como mucho 4 túneles a la vez; conectar (o sondear) con x11vnc espera 1,5 s. */
+const VNC_MAX_TUNNELS = 4;
+const VNC_CONNECT_TIMEOUT_MS = 1500;
+const SCREEN_OFF_MESSAGE = "La pantalla del host está desactivada. En el host: «lemo-host screen on».";
+/** Dispositivo virtual del cerebro: solo con el token interno y desde loopback. Nunca se guarda ni se lista. */
+const BRAIN_DEVICE_ID = "brain";
+const BRAIN_DEVICE: DeviceRecord = {
+  id: BRAIN_DEVICE_ID,
+  name: "Cerebro de Lemo",
+  tokenHash: "",
+  createdAt: 0,
+  lastSeenAt: 0,
+};
 
 export interface ServerDeps {
   ctx: HostContext;
   storage: HostStorage;
   devices: DeviceStore;
   screen: ScreenController;
+  browser: HostBrowser;
+  brain: IBrain;
+  /** Token interno que recibe el cerebro; solo vale desde loopback. */
+  internalToken: string;
 }
 
 /** Límite de intentos de emparejamiento por IP: 5 fallos en 10 minutos. */
@@ -88,7 +133,18 @@ type RouteName =
   | "download"
   | "upload"
   | "screen_info"
-  | "screen_action";
+  | "screen_action"
+  | "browser_action"
+  | "vnc_info"
+  | "pair_new"
+  | "brain_status"
+  | "brain_settings"
+  | "brain_credentials"
+  | "agent_sessions"
+  | "agent_send"
+  | "agent_stop"
+  | "agent_approval"
+  | "agent_events";
 
 interface Route {
   name: RouteName;
@@ -149,6 +205,58 @@ function resolveRoute(path: string): Route | null {
     }
   }
 
+  if (rest[0] === "browser") {
+    if (rest.length !== 2 || rest[1] !== "action") return null;
+    return { name: "browser_action", pattern: "/v1/browser/action", methods: ["POST"] };
+  }
+
+  if (rest[0] === "vnc") {
+    // /v1/vnc/tunnel no es una ruta normal: lo atiende el evento «upgrade».
+    if (rest.length !== 2 || rest[1] !== "info") return null;
+    return { name: "vnc_info", pattern: "/v1/vnc/info", methods: ["GET"] };
+  }
+
+  if (rest[0] === "pair") {
+    if (rest.length !== 2 || rest[1] !== "new") return null;
+    return { name: "pair_new", pattern: "/v1/pair/new", methods: ["POST"] };
+  }
+
+  if (rest[0] === "brain") {
+    if (rest.length !== 2) return null;
+    switch (rest[1]) {
+      case "status":
+        return { name: "brain_status", pattern: "/v1/brain/status", methods: ["GET"] };
+      case "settings":
+        return { name: "brain_settings", pattern: "/v1/brain/settings", methods: ["PUT"] };
+      case "credentials":
+        return {
+          name: "brain_credentials",
+          pattern: "/v1/brain/credentials",
+          methods: ["PUT", "DELETE"],
+        };
+      default:
+        return null;
+    }
+  }
+
+  if (rest[0] === "agent") {
+    if (rest.length !== 2) return null;
+    switch (rest[1]) {
+      case "sessions":
+        return { name: "agent_sessions", pattern: "/v1/agent/sessions", methods: ["GET"] };
+      case "send":
+        return { name: "agent_send", pattern: "/v1/agent/send", methods: ["POST"] };
+      case "stop":
+        return { name: "agent_stop", pattern: "/v1/agent/stop", methods: ["POST"] };
+      case "approval":
+        return { name: "agent_approval", pattern: "/v1/agent/approval", methods: ["POST"] };
+      case "events":
+        return { name: "agent_events", pattern: "/v1/agent/events", methods: ["GET"] };
+      default:
+        return null;
+    }
+  }
+
   if (rest[0] !== "c" || rest.length !== 3) return null;
   const collection = rest[1] as HostCollection;
   if (!HOST_COLLECTIONS.includes(collection)) return null;
@@ -164,7 +272,7 @@ function resolveRoute(path: string): Route | null {
   };
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage, maxBytes: number = HOST_MAX_BODY_BYTES): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -172,7 +280,7 @@ function readBody(req: IncomingMessage): Promise<string> {
     req.on("data", (chunk: Buffer) => {
       if (settled) return;
       total += chunk.length;
-      if (total > HOST_MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         settled = true;
         reject(new HostError(413, "demasiado_grande", "El cuerpo de la petición supera el tamaño máximo."));
         return;
@@ -203,14 +311,24 @@ function parseJsonBody(text: string): unknown {
   }
 }
 
+/** ¿La petición llega desde este mismo equipo? El token interno no vale de ninguna otra parte. */
+function isLoopback(req: IncomingMessage): boolean {
+  const ip = req.socket.remoteAddress ?? "";
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
 function authenticate(deps: ServerDeps, req: IncomingMessage): DeviceRecord {
   const header = req.headers.authorization;
   const token = typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7).trim() : "";
   if (!token) throw new HostError(401, "no_autorizado", AUTH_MESSAGE);
+  if (timingSafeEqual(sha256(token), sha256(deps.internalToken))) {
+    if (!isLoopback(req)) throw new HostError(401, "no_autorizado", AUTH_MESSAGE);
+    return BRAIN_DEVICE;
+  }
   const device = deps.devices.find(token);
   if (!device) throw new HostError(401, "no_autorizado", AUTH_MESSAGE);
   const now = Date.now();
-  if (now - device.lastSeenAt >= TOUCH_INTERVAL_MS) {
+  if (device.id !== BRAIN_DEVICE_ID && now - device.lastSeenAt >= TOUCH_INTERVAL_MS) {
     deps.devices.touch(device.id, now).catch((err) => logError(`No se pudo actualizar la última conexión (${describeError(err)}).`));
   }
   return device;
@@ -234,6 +352,116 @@ function parseDeleteBody(raw: unknown): number {
   return raw.deletedAt;
 }
 
+// ---- Validación de los cuerpos del cerebro (los tipos; los límites de texto son del cerebro) ----
+
+function badRequest(message: string): HostError {
+  return new HostError(400, "bad_request", message);
+}
+
+function optString(o: Record<string, unknown>, key: string, max: number): string | undefined {
+  const v = o[key];
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "string" || v.length > max) throw badRequest(`«${key}» no es válido.`);
+  return v;
+}
+
+function reqString(o: Record<string, unknown>, key: string, max: number): string {
+  const v = optString(o, key, max);
+  if (v === undefined || v === "") throw badRequest(`Falta «${key}».`);
+  return v;
+}
+
+function optBool(o: Record<string, unknown>, key: string): boolean | undefined {
+  const v = o[key];
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "boolean") throw badRequest(`«${key}» debe ser sí o no.`);
+  return v;
+}
+
+function reqId(o: Record<string, unknown>, key: string): string {
+  const v = o[key];
+  if (typeof v !== "string" || !ID_PATTERN.test(v)) throw badRequest(`«${key}» no es válido.`);
+  return v;
+}
+
+/** BrainSettingsPatch: solo las claves conocidas y con su tipo; lo demás se descarta. */
+function parseSettingsPatch(raw: unknown): BrainSettingsPatch {
+  if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
+  const out: BrainSettingsPatch = {};
+  const provider = optString(raw, "provider", 64);
+  if (provider !== undefined) out.provider = provider;
+  const effort = optString(raw, "effort", 32);
+  if (effort !== undefined) out.effort = effort;
+  const handsApprovalHost = optString(raw, "handsApprovalHost", 64);
+  if (handsApprovalHost !== undefined) out.handsApprovalHost = handsApprovalHost;
+  const memory = optBool(raw, "memory");
+  if (memory !== undefined) out.memory = memory;
+  const saveHistory = optBool(raw, "saveHistory");
+  if (saveHistory !== undefined) out.saveHistory = saveHistory;
+  const webSearch = optBool(raw, "webSearch");
+  if (webSearch !== undefined) out.webSearch = webSearch;
+  const handsTools = optBool(raw, "handsTools");
+  if (handsTools !== undefined) out.handsTools = handsTools;
+  const requireApproval = optBool(raw, "requireApproval");
+  if (requireApproval !== undefined) out.requireApproval = requireApproval;
+
+  if (raw.providers !== undefined && raw.providers !== null) {
+    if (!isRecord(raw.providers)) throw badRequest("«providers» debe ser un objeto.");
+    const entries = Object.entries(raw.providers);
+    if (entries.length > 32) throw badRequest("Demasiados proveedores.");
+    const providers: NonNullable<BrainSettingsPatch["providers"]> = {};
+    for (const [id, cfg] of entries) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw badRequest("Id de proveedor no válido.");
+      if (!isRecord(cfg)) throw badRequest(`La configuración de «${id}» debe ser un objeto.`);
+      const entry: { model?: string; baseUrl?: string; vision?: boolean } = {};
+      const model = optString(cfg, "model", 200);
+      if (model !== undefined) entry.model = model;
+      const baseUrl = optString(cfg, "baseUrl", 500);
+      if (baseUrl !== undefined) entry.baseUrl = baseUrl;
+      const vision = optBool(cfg, "vision");
+      if (vision !== undefined) entry.vision = vision;
+      providers[id] = entry;
+    }
+    out.providers = providers;
+  }
+  return out;
+}
+
+/** BrainCredentials. Nunca se registran sus valores. */
+function parseCredentials(raw: unknown): BrainCredentials {
+  if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
+  const provider = reqString(raw, "provider", 64);
+  if (provider === "chatgpt") {
+    const c = raw.chatgpt;
+    if (!isRecord(c)) throw badRequest("Falta «chatgpt».");
+    if (typeof c.expiresAt !== "number" || !Number.isFinite(c.expiresAt)) {
+      throw badRequest("«expiresAt» debe ser un número.");
+    }
+    const account = optString(c, "account", 320);
+    return {
+      provider: "chatgpt",
+      chatgpt: {
+        clientId: reqString(c, "clientId", 200),
+        accessToken: reqString(c, "accessToken", 20_000),
+        refreshToken: reqString(c, "refreshToken", 20_000),
+        expiresAt: c.expiresAt,
+        scope: reqString(c, "scope", 500),
+        ...(account !== undefined ? { account } : {}),
+      },
+    };
+  }
+  return { provider, apiKey: reqString(raw, "apiKey", 1000) };
+}
+
+function parseSendRequest(raw: unknown): AgentSendRequest {
+  if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
+  let sessionId: string | null | undefined;
+  if (raw.sessionId === undefined || raw.sessionId === null) sessionId = raw.sessionId;
+  else sessionId = reqId(raw, "sessionId");
+  if (typeof raw.text !== "string") throw badRequest("Falta «text».");
+  return { sessionId, text: raw.text };
+}
+
 function sendJson(req: IncomingMessage, res: ServerResponse, status: number, body: unknown): void {
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
@@ -246,10 +474,60 @@ function sendJson(req: IncomingMessage, res: ServerResponse, status: number, bod
   });
 }
 
+/** Conexión TCP a 127.0.0.1:<port>; rechaza si no conecta en `timeoutMs`. */
+function connectLocal(port: number, timeoutMs: number): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const sock = connect({ host: "127.0.0.1", port });
+    const fail = (): void => {
+      clearTimeout(timer);
+      sock.destroy();
+      reject(new Error("No se pudo conectar con el servidor VNC local."));
+    };
+    const timer = setTimeout(fail, timeoutMs);
+    sock.once("error", fail);
+    sock.once("connect", () => {
+      clearTimeout(timer);
+      sock.off("error", fail);
+      resolve(sock);
+    });
+  });
+}
+
+function vncUnavailableMessage(port: number): string {
+  return `No hay un servidor VNC en el portátil (puerto ${port}). Instala y arranca x11vnc.`;
+}
+
+/** Estado del escritorio remoto: pantalla activada y servidor VNC escuchando en 127.0.0.1:<vncPort>. */
+export async function vncInfo(paths: HostPaths): Promise<VncInfo> {
+  const port = readVncPort(paths);
+  if (!readScreenSettings(paths).enabled) return { available: false, port, reason: SCREEN_OFF_MESSAGE };
+  try {
+    const probe = await connectLocal(port, VNC_CONNECT_TIMEOUT_MS);
+    probe.destroy();
+    return { available: true, port };
+  } catch {
+    return { available: false, port, reason: vncUnavailableMessage(port) };
+  }
+}
+
+/** Respuesta HTTP en bruto, antes de cambiar de protocolo: JSON como el resto de errores, y se cierra. */
+function rawReply(socket: Duplex, status: number, body: { error: string; message: string }): void {
+  const text = JSON.stringify(body);
+  const head =
+    `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? "Error"}\r\n` +
+    "Content-Type: application/json; charset=utf-8\r\n" +
+    "Cache-Control: no-store\r\n" +
+    "Connection: close\r\n" +
+    `Content-Length: ${Buffer.byteLength(text)}\r\n\r\n`;
+  socket.end(head + text, () => socket.destroy());
+}
+
 export function startServer(deps: ServerDeps): Promise<Server> {
   const limiter = new PairLimiter();
   const pairQueue = new SerialQueue();
   const { ctx } = deps;
+  /** Túneles VNC abiertos (o reservados mientras conectan). */
+  let vncTunnels = 0;
 
   async function pairRoute(req: IncomingMessage): Promise<PairResponse> {
     const ip = req.socket.remoteAddress ?? "desconocida";
@@ -305,6 +583,7 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       }
       case "unpair": {
         const d = authenticate(deps, req);
+        if (d.id === BRAIN_DEVICE_ID) throw new HostError(403, "no_permitido", "El cerebro no se puede desemparejar.");
         await deps.devices.remove(d.id);
         log(`Dispositivo desemparejado: ${d.id}.`);
         return { ok: true };
@@ -352,6 +631,79 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         // Solo el nombre de la acción: nunca el texto escrito ni las coordenadas.
         log(`Pantalla: ${String(body.name).slice(0, 40)}.`);
         return out;
+      }
+      case "browser_action": {
+        authenticate(deps, req);
+        // Desactivado → 403 antes de leer el cuerpo.
+        deps.browser.assertEnabled();
+        const body = parseBrowserRequest(parseJsonBody(await readBody(req)));
+        const out = await deps.browser.action(body);
+        // Solo la acción: nunca las URLs, los textos escritos ni el contenido de la página.
+        log(`Navegador: ${body.action}.`);
+        return out;
+      }
+      case "vnc_info":
+        authenticate(deps, req);
+        return vncInfo(ctx.paths);
+      case "pair_new": {
+        const d = authenticate(deps, req);
+        const code = generatePairCode();
+        const expiresAt = await savePairCode(ctx.paths, code);
+        const out: PairCodeResponse = {
+          code: formatPairCode(code),
+          expiresAt,
+          expiresInMs: Math.max(0, expiresAt - Date.now()),
+          addresses: lanAddresses(),
+          port: ctx.port,
+          hostName: ctx.config.hostName,
+          fingerprint256: ctx.fingerprint,
+        };
+        log(`pair/new by ${d.name}`);
+        return out;
+      }
+      case "brain_status":
+        authenticate(deps, req);
+        return deps.brain.status();
+      case "brain_settings": {
+        authenticate(deps, req);
+        const patch = parseSettingsPatch(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+        return deps.brain.putSettings(patch);
+      }
+      case "brain_credentials": {
+        authenticate(deps, req);
+        if (req.method === "DELETE") return deps.brain.deleteCredentials();
+        const creds = parseCredentials(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+        return deps.brain.putCredentials(creds);
+      }
+      case "agent_sessions":
+        authenticate(deps, req);
+        return deps.brain.sessions();
+      case "agent_send": {
+        const d = authenticate(deps, req);
+        const body = parseSendRequest(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+        const out = await deps.brain.send(body);
+        // Solo el nombre del dispositivo: nunca el texto del mensaje.
+        log(`Mensaje al cerebro de ${d.name}.`);
+        return out;
+      }
+      case "agent_stop": {
+        authenticate(deps, req);
+        const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+        if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
+        deps.brain.stop(reqId(raw, "sessionId"));
+        return { ok: true };
+      }
+      case "agent_approval": {
+        authenticate(deps, req);
+        const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+        if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
+        const id = reqId(raw, "id");
+        const allow = optBool(raw, "allow");
+        if (allow === undefined) throw badRequest("Falta «allow».");
+        if (!deps.brain.approve(id, allow)) {
+          throw new HostError(404, "not_found", "Ese permiso ya no está pendiente.");
+        }
+        return { ok: true };
       }
     }
 
@@ -422,6 +774,154 @@ export function startServer(deps: ServerDeps): Promise<Server> {
     return { op: "write", path: abs, size: result.size, created: result.created };
   }
 
+  /**
+   * Eventos del cerebro (SSE). La respuesta no termina hasta que el cliente se va: el promise resuelve
+   * al cerrarse la conexión, para que el registro de la petición dure lo que la conexión.
+   */
+  async function handleAgentEvents(deps: ServerDeps, req: IncomingMessage, res: ServerResponse, url: URL): Promise<number> {
+    const device = authenticate(deps, req);
+    const afterParam = url.searchParams.get("after");
+    let after: number | undefined;
+    if (afterParam !== null) {
+      if (!/^\d{1,15}$/.test(afterParam)) throw badRequest("«after» debe ser un número entero mayor o igual que 0.");
+      after = Number(afterParam);
+    } else {
+      // EventSource reenvía el último id recibido en Last-Event-ID al reconectar. Si no es válido, se ignora.
+      const lastId = req.headers["last-event-id"];
+      if (typeof lastId === "string" && /^\d{1,15}$/.test(lastId.trim())) after = Number(lastId.trim());
+    }
+    const epochParam = url.searchParams.get("epoch");
+    const epoch = epochParam !== null && epochParam.length > 0 && epochParam.length <= 64 ? epochParam : undefined;
+
+    // Sin límite de petición: el flujo dura lo que dure la conexión.
+    req.setTimeout(0);
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    log(`Eventos del cerebro: abierto para ${device.name}.`);
+
+    return new Promise<number>((resolve) => {
+      let closed = false;
+      let sub: AgentSubscription | undefined;
+      let timer: NodeJS.Timeout | undefined;
+
+      const write = (chunk: string): void => {
+        if (closed) return;
+        const ok = res.write(chunk);
+        if (!ok && res.writableLength > SSE_MAX_BUFFER_BYTES) {
+          logError(`Eventos del cerebro: el cliente de ${device.name} no lee a tiempo; se corta la conexión.`);
+          res.destroy();
+        }
+      };
+      const send = (e: AgentEnvelope): void => {
+        write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
+      };
+      const finish = (): void => {
+        if (closed) return;
+        closed = true;
+        if (timer) clearInterval(timer);
+        sub?.close();
+        log(`Eventos del cerebro: cerrado para ${device.name}.`);
+        resolve(200);
+      };
+
+      // Solo res: en Node 16+ req emite «close» al consumirse el cuerpo, no al irse el cliente.
+      res.on("close", finish);
+      timer = setInterval(() => write(": ping\n\n"), AGENT_SSE_PING_MS);
+      write(": conectado\n\n");
+
+      sub = deps.brain.events.subscribe(after, epoch, send);
+      for (const e of sub.replay) send(e);
+    });
+  }
+
+  /** Túnel VNC: GET /v1/vnc/tunnel con «Upgrade: lemo-vnc». Tras el 101, bytes en bruto hasta x11vnc. */
+  async function handleVncUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    socket.on("error", () => socket.destroy());
+    const url = new URL(req.url ?? "/", "https://lemo-host.local");
+    const upgrade = typeof req.headers.upgrade === "string" ? req.headers.upgrade.trim().toLowerCase() : "";
+    if (req.method !== "GET" || url.pathname.replace(/\/+$/, "") !== "/v1/vnc/tunnel" || upgrade !== VNC_UPGRADE_PROTOCOL) {
+      rawReply(socket, 400, { error: "bad_request", message: "La conexión no es un túnel de escritorio remoto válido." });
+      return;
+    }
+
+    let device: DeviceRecord;
+    try {
+      device = authenticate(deps, req);
+    } catch (err) {
+      if (err instanceof HostError) {
+        rawReply(socket, err.status, { error: err.code, message: err.message });
+      } else {
+        logError(`Error interno en el túnel VNC (${describeError(err)}).`);
+        rawReply(socket, 500, { error: "interno", message: "Error interno del host." });
+      }
+      return;
+    }
+
+    if (!readScreenSettings(ctx.paths).enabled) {
+      rawReply(socket, 403, { error: "screen_disabled", message: SCREEN_OFF_MESSAGE });
+      return;
+    }
+    if (vncTunnels >= VNC_MAX_TUNNELS) {
+      rawReply(socket, 503, {
+        error: "vnc_busy",
+        message: `Ya hay ${VNC_MAX_TUNNELS} conexiones de escritorio remoto abiertas. Ciérrala y vuelve a intentarlo.`,
+      });
+      return;
+    }
+
+    // La plaza se reserva antes de esperar la conexión, para no pasar nunca del límite.
+    const port = readVncPort(ctx.paths);
+    vncTunnels++;
+    let released = false;
+    const release = (): void => {
+      if (!released) {
+        released = true;
+        vncTunnels--;
+      }
+    };
+
+    const vnc = await connectLocal(port, VNC_CONNECT_TIMEOUT_MS).catch((): null => null);
+    if (!vnc) {
+      release();
+      rawReply(socket, 409, { error: "vnc_unavailable", message: vncUnavailableMessage(port) });
+      return;
+    }
+    if (socket.destroyed) {
+      vnc.destroy();
+      release();
+      return;
+    }
+
+    const tls = socket as Socket;
+    const started = Date.now();
+    let closed = false;
+    const close = (): void => {
+      if (closed) return;
+      closed = true;
+      release();
+      socket.destroy();
+      vnc.destroy();
+      log(`VNC: túnel cerrado (${Math.round((Date.now() - started) / 1000)}s).`);
+    };
+    socket.on("error", close);
+    socket.on("close", close);
+    vnc.on("error", close);
+    vnc.on("close", close);
+
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: lemo-vnc\r\n\r\n");
+    tls.setTimeout(0);
+    tls.setNoDelay(true);
+    vnc.setNoDelay(true);
+    if (head.length > 0) vnc.write(head);
+    socket.pipe(vnc);
+    vnc.pipe(socket);
+    log(`VNC: túnel abierto para ${device.name}.`);
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const started = Date.now();
     const method = req.method ?? "GET";
@@ -441,13 +941,18 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         const payload = await handleUpload(deps, req, url);
         status = 200;
         sendJson(req, res, status, payload);
+      } else if (route.name === "agent_events") {
+        status = await handleAgentEvents(deps, req, res, url);
       } else {
         const payload = await dispatch(route, req, res);
-        status = 200;
+        status = route.name === "agent_send" ? 202 : 200;
         sendJson(req, res, status, payload);
       }
     } catch (err) {
       if (err instanceof HostError) {
+        status = err.status;
+        sendJson(req, res, status, { error: err.code, message: err.message });
+      } else if (err instanceof BrainError) {
         status = err.status;
         sendJson(req, res, status, { error: err.code, message: err.message });
       } else if (err instanceof ToolError) {
@@ -456,6 +961,9 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         sendJson(req, res, status, { error: err.code, message: err.message });
       } else if (err instanceof ScreenError) {
         status = screenErrorStatus(err.code);
+        sendJson(req, res, status, { error: err.code, message: err.message });
+      } else if (err instanceof BrowserError) {
+        status = err.status;
         sendJson(req, res, status, { error: err.code, message: err.message });
       } else {
         status = 500;
@@ -477,6 +985,11 @@ export function startServer(deps: ServerDeps): Promise<Server> {
   // Un comando puede tardar hasta EXEC_MAX_TIMEOUT_MS y una subida puede ser grande: sin límite de
   // petición (el de cabeceras sigue activo). Los procesos se matan al cortarse la conexión.
   server.requestTimeout = 0;
+
+  // Sin este listener, Node cierra las peticiones con «Upgrade». Solo el túnel VNC las usa.
+  server.on("upgrade", (req, socket, head) => {
+    void handleVncUpgrade(req, socket, head);
+  });
 
   return new Promise((resolve, reject) => {
     server.once("error", (err: NodeJS.ErrnoException) => {

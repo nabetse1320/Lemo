@@ -9,6 +9,8 @@ import { type IScreenRouter, type ScreenRouterDeps } from "./types";
 /** Como mucho un evento remote_screen cada este tiempo; el último siempre se envía. */
 const REMOTE_EVENT_INTERVAL_MS = 700;
 const DEFAULT_HOST_NAME = "Lemo Host";
+const PC_UNAVAILABLE_TEXT = "Ahora trabajo desde el portátil: no puedo usar tu PC desde aquí.";
+const NO_HOST_SCREEN_TEXT = "no hay un Lemo Host emparejado.";
 
 export class ScreenRouter implements IScreenRouter {
   private tgt: ScreenTarget = "pc";
@@ -24,6 +26,11 @@ export class ScreenRouter implements IScreenRouter {
 
   constructor(private readonly deps: ScreenRouterDeps) {}
 
+  /** false si este router no puede usar el PC (ver ScreenRouterDeps.pcAvailable). */
+  private get pcOk(): boolean {
+    return this.deps.pcAvailable !== false;
+  }
+
   target(): ScreenTarget {
     return this.tgt;
   }
@@ -37,6 +44,7 @@ export class ScreenRouter implements IScreenRouter {
   }
 
   async reset(): Promise<void> {
+    if (!this.pcOk) return this.resetHostOnly();
     try {
       this.info = null;
       this.unusable = null;
@@ -59,7 +67,27 @@ export class ScreenRouter implements IScreenRouter {
     }
   }
 
+  /** reset() sin PC: siempre el host; si no responde, se dice en promptSection. Nunca lanza. */
+  private async resetHostOnly(): Promise<void> {
+    this.info = null;
+    this.unusable = null;
+    this.setTarget("host", true);
+    try {
+      const client = this.deps.host.getClient();
+      if (!client) {
+        this.unusable = NO_HOST_SCREEN_TEXT;
+        return;
+      }
+      const info = await client.screenInfo();
+      this.info = info;
+      if (!(info.enabled && info.available)) this.unusable = unusableReason(info);
+    } catch (err) {
+      this.unusable = hostFailure(err, this.hostName()).message;
+    }
+  }
+
   promptSection(): string {
+    if (!this.pcOk) return this.hostOnlyPromptSection();
     const lines = ["## Pantalla"];
     const hasHost = this.deps.host.getClient() !== null;
     if (this.tgt === "host") {
@@ -87,8 +115,27 @@ export class ScreenRouter implements IScreenRouter {
     return lines.join("\n");
   }
 
+  /** Sección de pantalla sin PC: solo la del host, o el motivo por el que no se puede usar. */
+  private hostOnlyPromptSection(): string {
+    if (this.tgt === "host" && !this.unusable && this.info) {
+      return [
+        "## Pantalla",
+        `Ahora controlas la pantalla de ${this.hostName()} (portátil) (capturas de ${this.info.shotWidth}×${this.info.shotHeight} px). Las coordenadas son las de su última captura.`,
+        "En esa pantalla el usuario no la ve en directo: solo ve una vista previa pequeña en el chat. Cuando termines, di qué hiciste y qué se ve.",
+        "Antes de actuar, toma una captura de pantalla para ver el estado actual.",
+      ].join("\n");
+    }
+    return [
+      "## Pantalla",
+      `No puedo controlar la pantalla ahora: ${this.unusable ?? NO_HOST_SCREEN_TEXT} No intentes usar el mouse ni el teclado; dile al usuario qué pasa.`,
+    ].join("\n");
+  }
+
   async runSwitch(input: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
     const machine = input.machine;
+    if (machine === "pc" && !this.pcOk) {
+      return { text: PC_UNAVAILABLE_TEXT, isError: true };
+    }
     if (machine === "pc") {
       this.setTarget("pc", false);
       return { text: "Ahora controlas la pantalla de tu PC. Toma una captura antes de actuar.", isError: false };
@@ -128,6 +175,7 @@ export class ScreenRouter implements IScreenRouter {
 
   describe(name: string, input: Record<string, unknown>): string {
     if (this.tgt === "host" && this.deps.host.getClient()) return this.remoteFor().describe(name, input);
+    if (!this.pcOk) return this.deps.host.getClient() ? this.remoteFor().describe(name, input) : name;
     return this.deps.local.describe(name, input);
   }
 
@@ -135,13 +183,13 @@ export class ScreenRouter implements IScreenRouter {
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flushTimer = null;
     this.pendingShot = null;
-    this.deps.local.dispose();
+    if (this.pcOk) this.deps.local.dispose();
   }
 
   // ---------- Internos ----------
 
   private current(): IComputer {
-    return this.tgt === "pc" ? this.deps.local : this.remoteFor();
+    return this.tgt === "pc" && this.pcOk ? this.deps.local : this.remoteFor();
   }
 
   private hostName(): string {
@@ -156,7 +204,7 @@ export class ScreenRouter implements IScreenRouter {
       this.remote = new RemoteComputer({
         client,
         hostName: this.hostName(),
-        describeLocal: (name, input) => this.deps.local.describe(name, input),
+        describeLocal: (name, input) => (this.pcOk ? this.deps.local.describe(name, input) : name),
         onImage: (shot) => this.onHostShot(shot),
       });
       this.remoteClient = client;

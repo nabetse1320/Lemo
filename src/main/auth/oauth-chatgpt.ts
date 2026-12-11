@@ -1,5 +1,4 @@
 // "Sign in with ChatGPT" (OAuth + PKCE, registro dinámico de cliente) para Lemo.
-import { shell } from "electron";
 import { randomUUID } from "node:crypto";
 import { createPkce, randomToken } from "./pkce";
 import { startLoopback } from "./loopback";
@@ -42,6 +41,18 @@ const SESSION_EXPIRED_MSG = "Tu sesión de ChatGPT caducó; vuelve a conectarte 
 const NETWORK_REFRESH_MSG = "No pude renovar la sesión de ChatGPT (sin conexión).";
 
 type Raw = Record<string, unknown>;
+
+/**
+ * Abre la página de inicio de sesión en el navegador. Este módulo no importa Electron (Lemo Host
+ * lo usa para renovar tokens): main lo fija con setUrlOpener(shell.openExternal) al arrancar.
+ */
+let openUrl: (url: string) => Promise<void> = async () => {
+  throw new Error("No puedo abrir el navegador desde aquí.");
+};
+
+export function setUrlOpener(fn: (url: string) => Promise<void>): void {
+  openUrl = fn;
+}
 
 interface TokenSet {
   accessToken: string;
@@ -194,7 +205,7 @@ export const loginChatGPT: OAuthLogin = async (store, signal) => {
       code_challenge: pkce.challenge,
       code_challenge_method: "S256",
     }).toString();
-    await shell.openExternal(authorize.toString());
+    await openUrl(authorize.toString());
 
     const callback = await loop.waitForCallback();
     const callbackError = callback.get("error");

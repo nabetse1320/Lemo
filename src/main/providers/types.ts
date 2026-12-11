@@ -2,6 +2,7 @@
 import type { AssistantEvent, ProviderId, SessionTurn, Settings } from "../../shared/types";
 import type { IMemory } from "../memory/types";
 import type { IHands } from "../hands/types";
+import type { IBrowser } from "../browser/browser";
 import type { IScreenRouter } from "../screen/types";
 
 /** Credenciales resueltas para una petición. */
@@ -56,6 +57,14 @@ export interface EngineDeps {
    * cuentan para sus fallos.
    */
   hands: IHands;
+  /**
+   * Navegador del Lemo Host (herramienta browser, ver browser/browser.ts). Los motores, al empezar
+   * cada conversación (y en loadHistory), fijan si está activo con browser.isAvailable() (hay host
+   * emparejado) y, si lo está, toman browser.promptSection() una vez para el prompt de sistema. Lo
+   * ofrecen con o sin visión (es texto) y ejecutan sus llamadas con browser.run. Como las manos, no
+   * cuentan para la aprobación ni para los fallos del computer use. Opcional: sin él, no se ofrece.
+   */
+  browser?: IBrowser;
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */

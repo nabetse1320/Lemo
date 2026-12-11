@@ -11,6 +11,7 @@ import {
   memoryPromptSection,
 } from "../memory/tool";
 import { FILES_TOOL_NAME, COMMAND_TOOL_NAME } from "../hands/types";
+import { BROWSER_TOOL_DESCRIPTION, BROWSER_TOOL_NAME, BROWSER_TOOL_PARAMETERS } from "../browser/tool";
 import {
   COMMAND_TOOL_DESCRIPTION,
   COMMAND_TOOL_PARAMETERS,
@@ -84,6 +85,10 @@ export class ChatAssistant implements IAssistant {
   private handsSection = "";
   /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
   private handsPending = false;
+  /** Navegador del host fijado al empezar la conversación (hay host emparejado). */
+  private browserActive = false;
+  /** Sección «## Navegador del portátil» del prompt, fijada con browserActive. */
+  private browserSection = "";
   /** Sección "## Pantalla" del prompt, fijada al empezar la conversación (ver IScreenRouter.promptSection). */
   private screenSection = "";
   /** true cuando la pantalla de la conversación aún hay que elegir (reset) en la siguiente petición. */
@@ -154,6 +159,7 @@ export class ChatAssistant implements IAssistant {
         this.handsActive = this.deps.hands.isEnabled();
         this.handsSection = "";
         this.handsPending = this.handsActive;
+        this.fixBrowser();
         this.screenSection = "";
         this.screenPending = true;
       }
@@ -213,9 +219,18 @@ export class ChatAssistant implements IAssistant {
     this.handsActive = false;
     this.handsSection = "";
     this.handsPending = false;
+    this.browserActive = false;
+    this.browserSection = "";
     this.screenSection = "";
     this.screenPending = false;
     this.deps.emit({ type: "conversation_reset", reason });
+  }
+
+  /** Fija el navegador de la conversación (síncrono: disponibilidad y sección del prompt). */
+  private fixBrowser(): void {
+    const browser = this.deps.browser;
+    this.browserActive = browser?.isAvailable() ?? false;
+    this.browserSection = browser && this.browserActive ? browser.promptSection() : "";
   }
 
   /** Igual que reset(), pero en silencio y rellenando el historial con la conversación guardada. */
@@ -231,6 +246,7 @@ export class ChatAssistant implements IAssistant {
     this.handsActive = this.deps.hands.isEnabled();
     this.handsSection = "";
     this.handsPending = this.handsActive;
+    this.fixBrowser();
     // La pantalla se elige en la siguiente petición (reset es asíncrono).
     this.screenSection = "";
     this.screenPending = true;
@@ -349,6 +365,7 @@ export class ChatAssistant implements IAssistant {
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
       (vision && this.screenSection ? `\n\n${this.screenSection}` : "") +
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
+      (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
     const chatTools: ChatTool[] = [];
@@ -380,6 +397,13 @@ export class ChatAssistant implements IAssistant {
           description: MEMORY_TOOL_DESCRIPTION,
           parameters: MEMORY_TOOL_PARAMETERS,
         },
+      });
+    }
+    // Navegador del host: texto, así que con o sin visión.
+    if (this.browserActive) {
+      chatTools.push({
+        type: "function",
+        function: { name: BROWSER_TOOL_NAME, description: BROWSER_TOOL_DESCRIPTION, parameters: BROWSER_TOOL_PARAMETERS },
       });
     }
     // Manos: files y run_command, con o sin visión, según las fijadas al empezar la conversación.

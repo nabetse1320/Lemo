@@ -1,0 +1,66 @@
+// Contrato del cerebro de Lemo Host (fase 4): lo implementa src/host/brain/** y lo usan las rutas
+// de src/host/server.ts. Protocolo HTTP y tipos de datos: sección "Fase 4" de shared/host-protocol.ts.
+import type {
+  AgentEnvelope,
+  AgentSendRequest,
+  AgentSendResponse,
+  AgentSessionsResponse,
+  BrainCredentials,
+  BrainSettingsPatch,
+  BrainStatus,
+  BrainErrorCode,
+} from "../../shared/host-protocol";
+
+/** Error con código HTTP para las rutas del cerebro. message en español, para mostrar. */
+export class BrainError extends Error {
+  constructor(
+    readonly code: BrainErrorCode,
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "BrainError";
+  }
+}
+
+/** Suscripción al flujo de eventos (una por conexión SSE). */
+export interface AgentSubscription {
+  /** Eventos ya ocurridos con seq > after (o [resync] si `after` ya no está en el búfer o es de otro epoch). */
+  replay: AgentEnvelope[];
+  /** Deja de recibir eventos (al cerrarse la conexión). */
+  close(): void;
+}
+
+export interface AgentEventHub {
+  readonly epoch: string;
+  /**
+   * `after` = último seq que tiene el cliente (undefined = solo eventos nuevos). `epoch` = el que tenía
+   * el cliente: si no coincide con el actual, replay es [resync]. `listener` recibe cada evento nuevo.
+   */
+  subscribe(after: number | undefined, epoch: string | undefined, listener: (e: AgentEnvelope) => void): AgentSubscription;
+}
+
+/**
+ * El cerebro. Las rutas lo llaman tras autenticar; cualquier dispositivo emparejado puede usarlo.
+ * Todos los métodos que fallan por culpa de la petición lanzan BrainError.
+ */
+export interface IBrain {
+  readonly events: AgentEventHub;
+  status(): BrainStatus;
+  /** Valida y guarda (cifrado junto a las credenciales en ~/.lemo-host/brain.json). */
+  putSettings(patch: BrainSettingsPatch): Promise<BrainStatus>;
+  putCredentials(c: BrainCredentials): Promise<BrainStatus>;
+  /** Con ChatGPT revoca el refresh token (mejor esfuerzo) antes de olvidarlo. */
+  deleteCredentials(): Promise<BrainStatus>;
+  sessions(): AgentSessionsResponse;
+  /**
+   * Empieza a responder en segundo plano y devuelve enseguida el id de la conversación (nueva si
+   * sessionId es null/ausente). 409 brain_not_configured / busy, 404 not_found, 400 bad_request.
+   */
+  send(req: AgentSendRequest): Promise<AgentSendResponse>;
+  stop(sessionId: string): void;
+  /** false si ese permiso ya no estaba pendiente (la ruta responde 404). */
+  approve(id: string, allow: boolean): boolean;
+  /** Detiene todo (al parar el servicio). */
+  dispose(): void;
+}

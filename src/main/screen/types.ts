@@ -16,6 +16,11 @@ export interface ScreenRouterDeps {
   };
   /** Para emitir remote_screen (cada captura del host) y screen_target. */
   emit: (e: AssistantEvent) => void;
+  /**
+   * false = este cerebro no puede usar el PC (cerebro del Lemo Host): reset() usa siempre el host,
+   * runSwitch a "pc" falla y `local` nunca se llama. Por defecto true (la app de escritorio).
+   */
+  pcAvailable?: boolean;
 }
 
 /**

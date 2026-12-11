@@ -211,6 +211,10 @@ function applyKey(s: Settings, key: string, value: unknown, strict: boolean): vo
     case "webSearch":
       s.webSearch = parseBool(key, value);
       break;
+    case "vncViewerPath":
+      if (typeof value !== "string" || value.length > 1024) throw new Error("Ajuste no válido: vncViewerPath");
+      s.vncViewerPath = value.trim();
+      break;
     default:
       // Claves desconocidas (p. ej. `auth` que devuelve la UI) se ignoran.
       break;
@@ -349,6 +353,7 @@ export class SettingsStore {
       screenDefault: s.screenDefault,
       handsApprovalPc: s.handsApprovalPc,
       handsApprovalHost: s.handsApprovalHost,
+      vncViewerPath: s.vncViewerPath,
       webSearch: s.webSearch,
     };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });

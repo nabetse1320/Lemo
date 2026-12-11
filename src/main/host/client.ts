@@ -5,16 +5,24 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import https from "node:https";
+import type { Socket } from "node:net";
 import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import tls from "node:tls";
+import tls, { type TLSSocket } from "node:tls";
 import {
   EXEC_DEFAULT_TIMEOUT_MS,
   HOST_DEFAULT_PORT,
+  type BrainCredentials,
+  type BrainSettingsPatch,
+  type BrainStatus,
+  type PairCodeResponse,
   HOST_MAX_BODY_BYTES,
   HOST_PROTOCOL_VERSION,
   TRANSFER_MAX_BYTES,
   normalizePairCode,
+  BROWSER_ACTION_PATH,
+  type BrowserActionRequest,
+  type BrowserActionResponse,
   type DeleteRequest,
   type ExecRequest,
   type ExecResponse,
@@ -30,6 +38,8 @@ import {
   type ScreenActionResponse,
   type ScreenInfo,
   type ToolsInfo,
+  type VncInfo,
+  VNC_UPGRADE_PROTOCOL,
 } from "../../shared/host-protocol";
 import type { HostPairing } from "../auth/types";
 
@@ -50,6 +60,21 @@ const SCREEN_ACTION_TIMEOUT_MS = 30_000;
 /** Margen sobre la duración de hold_key/wait para que el host responda antes de que cortemos nosotros. */
 const SCREEN_HOLD_EXTRA_MS = 15_000;
 const SCREEN_OLD_MESSAGE = "Tu Lemo Host no controla pantallas: actualízalo.";
+const BRAIN_TIMEOUT_MS = 10_000;
+const BRAIN_OLD_MESSAGE = "Tu Lemo Host no tiene cerebro: actualízalo.";
+const BRAIN_STATUS_PATH = "/v1/brain/status";
+const BRAIN_SETTINGS_PATH = "/v1/brain/settings";
+const BRAIN_CREDENTIALS_PATH = "/v1/brain/credentials";
+const PAIR_NEW_PATH = "/v1/pair/new";
+const VNC_INFO_PATH = "/v1/vnc/info";
+const VNC_TUNNEL_PATH = "/v1/vnc/tunnel";
+const VNC_INFO_TIMEOUT_MS = 5_000;
+const VNC_TUNNEL_TIMEOUT_MS = 10_000;
+/** Tamaño máximo de las cabeceras de la respuesta del túnel (antes de la línea vacía). */
+const VNC_HEADER_MAX_BYTES = 8 * 1024;
+const VNC_OLD_MESSAGE = "Tu Lemo Host no tiene escritorio remoto: actualízalo.";
+const BROWSER_ACTION_TIMEOUT_MS = 60_000;
+const BROWSER_OLD_MESSAGE = "Tu Lemo Host no tiene navegador: actualízalo.";
 
 const CERT_MISMATCH_MESSAGE =
   "El certificado del host no coincide con el que se emparejó. Si reinstalaste el host, olvídalo y vuelve a emparejar.";
@@ -395,6 +420,59 @@ function toolFailure(err: unknown, path: string, address: string, signal?: Abort
   return e;
 }
 
+/** Error de las rutas del cerebro y de emparejar un móvil. Un 404 significa que el host es anterior al cerebro. */
+function brainFailure(err: unknown, address: string, signal?: AbortSignal): Error {
+  if (signal?.aborted) return new HostAbortedError(ABORTED_MESSAGE);
+  const e = toHostError(err, address);
+  if (e instanceof HostApiError && e.status === 404) return new HostApiError(BRAIN_OLD_MESSAGE, 404);
+  return e;
+}
+
+/** Error del navegador del host. Un 404 de /v1/browser/action significa que el host es anterior al navegador. */
+function browserFailure(err: unknown, address: string, signal?: AbortSignal): Error {
+  if (signal?.aborted) return new HostAbortedError(ABORTED_MESSAGE);
+  const e = toHostError(err, address);
+  if (e instanceof HostApiError && e.status === 404) {
+    return new HostApiError(BROWSER_OLD_MESSAGE, 404);
+  }
+  return e;
+}
+
+/** Error del escritorio remoto. Un 404 de /v1/vnc/* significa que el host es anterior a VNC. */
+function vncFailure(err: unknown, address: string): Error {
+  const e = toHostError(err, address);
+  if (e instanceof HostApiError && e.status === 404) return new HostApiError(VNC_OLD_MESSAGE, 404);
+  return e;
+}
+
+/** Cuerpo de una respuesta HTTP (Content-Length o chunked). complete = ya llegó entero. */
+function httpBody(headers: string, rest: Buffer): { body: Buffer; complete: boolean } {
+  const length = /^content-length:\s*(\d+)/im.exec(headers);
+  if (length) {
+    const n = Number(length[1]);
+    return { body: rest.subarray(0, n), complete: rest.length >= n };
+  }
+  if (/^transfer-encoding:\s*chunked/im.test(headers)) return dechunk(rest);
+  return { body: rest, complete: false };
+}
+
+function dechunk(data: Buffer): { body: Buffer; complete: boolean } {
+  const parts: Buffer[] = [];
+  let pos = 0;
+  for (;;) {
+    const lineEnd = data.indexOf("\r\n", pos, "latin1");
+    if (lineEnd === -1) return { body: Buffer.concat(parts), complete: false };
+    const size = Number.parseInt(data.subarray(pos, lineEnd).toString("latin1").split(";")[0].trim(), 16);
+    // Tamaño no válido: se da por terminado y el JSON fallará con un mensaje genérico.
+    if (!Number.isFinite(size) || size < 0) return { body: Buffer.concat(parts), complete: true };
+    pos = lineEnd + 2;
+    if (size === 0) return { body: Buffer.concat(parts), complete: true };
+    if (data.length < pos + size + 2) return { body: Buffer.concat(parts), complete: false };
+    parts.push(data.subarray(pos, pos + size));
+    pos += size + 2;
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -432,6 +510,135 @@ export class HostClient {
   constructor(private readonly pairing: HostPairing) {
     this.address = displayAddress(pairing.address, pairing.port);
     this.pinned = normalizeFingerprint(pairing.fingerprint256);
+  }
+
+  /** Estado del escritorio remoto del host (funciona aunque la pantalla esté desactivada). 5 s como máximo. */
+  async vncInfo(): Promise<VncInfo> {
+    let data: unknown;
+    try {
+      data = await this.call<unknown>("GET", VNC_INFO_PATH, undefined, VNC_INFO_TIMEOUT_MS);
+    } catch (err) {
+      throw vncFailure(err, this.address);
+    }
+    if (!isRecord(data) || typeof data.available !== "boolean" || typeof data.port !== "number") {
+      throw new HostApiError("Respuesta no válida del host.", 200);
+    }
+    return data as unknown as VncInfo;
+  }
+
+  /**
+   * Túnel hacia el servidor VNC del host: TLS con la huella fijada y petición de cambio de protocolo
+   * «lemo-vnc». Resuelve con el socket en modo bruto (bytes VNC en los dos sentidos). Timeout 10 s.
+   * El socket llega en pausa: quien lo use lo reanuda (pipe() o resume()) y escucha 'error'.
+   * Nunca registra el contenido del túnel.
+   */
+  async openVncTunnel(): Promise<Socket> {
+    let socket: TLSSocket;
+    try {
+      socket = await openTls({
+        host: this.pairing.address,
+        port: this.pairing.port,
+        method: "GET",
+        path: VNC_TUNNEL_PATH,
+        headers: {},
+        timeoutMs: VNC_TUNNEL_TIMEOUT_MS,
+        pin: this.pinned,
+      });
+    } catch (err) {
+      throw vncFailure(err, this.address);
+    }
+
+    const lines = [`GET ${VNC_TUNNEL_PATH} HTTP/1.1`, `Host: ${this.address}`];
+    if (this.pairing.token !== "") lines.push(`Authorization: Bearer ${this.pairing.token}`);
+    lines.push("Connection: Upgrade", `Upgrade: ${VNC_UPGRADE_PROTOCOL}`);
+    const request = `${lines.join("\r\n")}\r\n\r\n`;
+
+    return new Promise<Socket>((resolve, reject) => {
+      let buf: Buffer = Buffer.alloc(0);
+      let headEnd = -1;
+      let headers = "";
+      let status = 0;
+      let done = false;
+
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        socket.removeListener("data", onData);
+        socket.removeListener("end", onEnd);
+        socket.removeListener("error", onError);
+        socket.removeListener("close", onClose);
+      };
+      const fail = (err: unknown): void => {
+        if (done) return;
+        done = true;
+        cleanup();
+        socket.destroy();
+        reject(vncFailure(err, this.address));
+      };
+      // Respuesta que no es 101: se interpreta con el mismo criterio que el resto de rutas.
+      const finish = (atEnd: boolean): void => {
+        const { body, complete } = httpBody(headers, buf.subarray(headEnd + 4));
+        if (!complete && !atEnd) return;
+        let error: unknown = new HostApiError("Respuesta no válida del host.", status);
+        try {
+          parseResponse<unknown>({ status, body: body.toString("utf8"), peerRaw: undefined }, this.address);
+        } catch (err) {
+          error = err;
+        }
+        fail(error);
+      };
+      const onData = (chunk: Buffer): void => {
+        buf = Buffer.concat([buf, chunk]);
+        if (headEnd === -1) {
+          headEnd = buf.indexOf("\r\n\r\n");
+          if (headEnd === -1) {
+            if (buf.length > VNC_HEADER_MAX_BYTES) fail(new HostApiError("Respuesta no válida del host.", 0));
+            return;
+          }
+          headers = buf.subarray(0, headEnd).toString("latin1");
+          status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(headers)?.[1] ?? 0);
+          if (status === 101) {
+            done = true;
+            clearTimeout(timer);
+            socket.removeListener("data", onData);
+            socket.removeListener("end", onEnd);
+            socket.removeListener("close", onClose);
+            // onError se queda: un error entre este punto y el primer listener del quien lo usa no debe
+            // tumbar el proceso (fail ya no hace nada tras done). Quien usa el túnel escucha 'error'.
+            // Los bytes que llegaron tras la cabecera ya son del túnel: vuelven al socket.
+            socket.pause();
+            const rest = buf.subarray(headEnd + 4);
+            if (rest.length > 0) socket.unshift(rest);
+            resolve(socket);
+            return;
+          }
+          if (status === 0) {
+            fail(new HostApiError("Respuesta no válida del host.", 0));
+            return;
+          }
+        }
+        if (buf.length - headEnd - 4 > ERROR_BODY_MAX_BYTES) {
+          fail(Object.assign(new Error("respuesta demasiado grande"), { code: "RESPONSE_TOO_LARGE" }));
+          return;
+        }
+        finish(false);
+      };
+      const onEnd = (): void => {
+        if (headEnd === -1) fail(Object.assign(new Error("conexión cerrada"), { code: "ECONNRESET" }));
+        else finish(true);
+      };
+      const onError = (err: Error): void => fail(err);
+      const onClose = (): void => fail(Object.assign(new Error("conexión cerrada"), { code: "ECONNRESET" }));
+      const timer = setTimeout(
+        () => fail(Object.assign(new Error("tiempo agotado"), { code: "ETIMEDOUT" })),
+        VNC_TUNNEL_TIMEOUT_MS,
+      );
+
+      socket.on("data", onData);
+      socket.on("end", onEnd);
+      socket.on("error", onError);
+      socket.on("close", onClose);
+      socket.write(request);
+    });
   }
 
   /** Índice de una colección (registros vivos y lápidas). */
@@ -506,6 +713,63 @@ export class HostClient {
       return await this.call<ScreenActionResponse>("POST", SCREEN_ACTION_PATH, req, timeoutMs, signal);
     } catch (err) {
       throw screenFailure(err, this.address, signal);
+    }
+  }
+
+  /**
+   * Una acción del navegador del host (Firefox propio del host). 60 s: una carga de página puede
+   * tardar. Si se cancela, el host corta la acción al cerrarse la conexión.
+   */
+  async browserAction(req: BrowserActionRequest, signal?: AbortSignal): Promise<BrowserActionResponse> {
+    try {
+      return await this.call<BrowserActionResponse>("POST", BROWSER_ACTION_PATH, req, BROWSER_ACTION_TIMEOUT_MS, signal);
+    } catch (err) {
+      throw browserFailure(err, this.address, signal);
+    }
+  }
+
+  /** Estado del cerebro del host (conexión con la IA, modelo, permisos pendientes). 10 s como máximo. */
+  async brainStatus(): Promise<BrainStatus> {
+    try {
+      return await this.call<BrainStatus>("GET", BRAIN_STATUS_PATH, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Envía los ajustes del cerebro (sin secretos). Devuelve el estado resultante. */
+  async putBrainSettings(patch: BrainSettingsPatch): Promise<BrainStatus> {
+    try {
+      return await this.call<BrainStatus>("PUT", BRAIN_SETTINGS_PATH, patch, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Guarda las credenciales de la IA del cerebro (cifradas en el host). Devuelve el estado. */
+  async putBrainCredentials(credentials: BrainCredentials): Promise<BrainStatus> {
+    try {
+      return await this.call<BrainStatus>("PUT", BRAIN_CREDENTIALS_PATH, credentials, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Olvida las credenciales del cerebro (con ChatGPT, el host revoca su sesión). Devuelve el estado. */
+  async deleteBrainCredentials(): Promise<BrainStatus> {
+    try {
+      return await this.call<BrainStatus>("DELETE", BRAIN_CREDENTIALS_PATH, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Pide un código para emparejar otro dispositivo (el móvil). Válido 10 minutos, un solo uso. */
+  async newPairCode(): Promise<PairCodeResponse> {
+    try {
+      return await this.call<PairCodeResponse>("POST", PAIR_NEW_PATH, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw brainFailure(err, this.address);
     }
   }
 

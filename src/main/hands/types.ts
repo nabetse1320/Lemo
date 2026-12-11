@@ -35,6 +35,11 @@ export interface HandsDeps {
    * y emite { type: "file_shared", file } a la respuesta en curso.
    */
   shareFile: (file: SharedFile) => void;
+  /**
+   * false = este equipo no es un PC que pueda usarse desde aquí (el cerebro del Lemo Host): solo
+   * actúa el host. Por defecto true (la app de escritorio).
+   */
+  pcAvailable?: boolean;
 }
 
 /**

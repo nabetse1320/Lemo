@@ -5,6 +5,7 @@ import { getProvider } from "../../shared/types";
 import type { ToolOutput } from "../computer/types";
 import { READ_ONLY_ACTIONS } from "../computer/types";
 import { HANDS_TOOL_NAMES } from "../hands/types";
+import { BROWSER_TOOL_NAME } from "../browser/tool";
 import { MEMORY_TOOL_NAME, parseMemoryArgs, runMemoryCall } from "../memory/tool";
 import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
 import { SCREEN_TOOL_NAME } from "../screen";
@@ -414,6 +415,25 @@ export async function runComputerCalls(
       deps.emit({ type: "state", state: "working" });
       const handsResult = await deps.hands.run(call.name, input, signal);
       results.push({ id: call.id, text: handsResult.text, isError: handsResult.isError });
+      continue;
+    }
+    // Navegador del host (browser): no es una acción de pantalla. Sin "trabajando", sin captura y sin
+    // contar como fallo. Comparte la aprobación de esta petición (ctx.approved, como computer use).
+    if (call.name === BROWSER_TOOL_NAME) {
+      const input = parseObjectArgs(call.argumentsJson);
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      const browser = deps.browser;
+      if (!browser) {
+        results.push({ id: call.id, text: UNKNOWN_TOOL, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: browser.describe(input) });
+      deps.emit({ type: "state", state: "working" });
+      const browserResult = await browser.run(input, signal, ctx);
+      results.push({ id: call.id, text: browserResult.text, isError: browserResult.isError });
       continue;
     }
     if (call.name !== "computer") {

@@ -46,6 +46,22 @@ await Promise.all([
     platform: "browser",
     format: "iife",
   }),
+  // Ventana «Pantalla de <host>»: su preload (solo VIEWER_IPC) y su página.
+  build({
+    ...common,
+    entryPoints: ["src/preload/viewer.ts"],
+    outfile: "dist/viewer-preload.js",
+    platform: "node",
+    format: "cjs",
+    external: ["electron"],
+  }),
+  build({
+    ...common,
+    entryPoints: ["src/renderer/screen-view.ts"],
+    outfile: "dist/screen-view.js",
+    platform: "browser",
+    format: "iife",
+  }),
   // Lemo Host: servicio sin interfaz para Node (sin Electron). Todo va dentro del bundle salvo builtins.
   build({
     entryPoints: ["src/host/main.ts"],
@@ -71,6 +87,7 @@ await Promise.all([
 
 cpSync("src/renderer/index.html", "dist/index.html");
 cpSync("src/renderer/styles.css", "dist/styles.css");
+cpSync("src/renderer/screen-view.html", "dist/screen-view.html");
 
 mkdirSync(join("dist", "ort"), { recursive: true });
 for (const file of ORT_FILES) {

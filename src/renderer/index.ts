@@ -4,6 +4,7 @@ import { Character } from "./character";
 import { ChatPanel } from "./chat";
 import { Dictation, SttHolder } from "./dictation";
 import { setLayout } from "./layout";
+import { trackOverlayRegions } from "./overlay";
 import { cancelSpeech, setSpeechListener, speak } from "./voice";
 
 /** Entrada del renderer: conecta el personaje, el chat, la voz (lectura, dictado y llamadas) y los eventos de main. */
@@ -107,7 +108,7 @@ const character = new Character(stage, {
   onClick: () => chat.toggle(),
 });
 
-// ---------- Actividad y click-through ----------
+// ---------- Actividad y regiones de la ventana ----------
 
 let lastActivity = 0;
 function touchActivity(): void {
@@ -121,26 +122,20 @@ for (const type of ["keydown", "pointerdown", "wheel"] as const) {
   document.addEventListener(type, touchActivity, { capture: true, passive: true });
 }
 
-// La ventana ignora el mouse salvo sobre elementos .interactive (o mientras se arrastra a Lemo).
-let overInteractive = false;
-document.addEventListener(
-  "mousemove",
-  (e) => {
-    const target = e.target instanceof Element ? e.target.closest(".interactive") : null;
-    const over = target !== null || character.isDragging();
-    if (over !== overInteractive) {
-      overInteractive = over;
-      window.lemo.setInteractive(over);
-    }
-    if (target) touchActivity();
-  },
-  { passive: true },
-);
-document.documentElement.addEventListener("mouseleave", () => {
-  if (character.isDragging()) return;
-  overInteractive = false;
-  window.lemo.setInteractive(false);
-});
+document.addEventListener("pointermove", touchActivity, { passive: true });
+const updateOverlay = trackOverlayRegions(stage, character.el, chat.el, chat.tail);
+
+// Los botones, las barras y el personaje funcionan con el mouse aunque el juego conserve el foco.
+const keyboardFields = "textarea:not([readonly]), select, input:is(:not([type]), [type=text], [type=search], [type=password], [type=number]):not([readonly])";
+stage.addEventListener("pointerdown", (e) => {
+  // No se mira document.hasFocus(): con la ventana no enfocable Chromium puede creer que tiene el
+  // foco aunque Windows se lo haya dado a otra app (p. ej. tras usar Lemo el mouse y el teclado del
+  // PC). Main decide; pedirlo de más no cuesta nada.
+  if (e.button !== 0 || !(e.target instanceof Element)) return;
+  const target = e.target.closest("input, textarea, select, label");
+  const control = target instanceof HTMLLabelElement ? target.control : target;
+  if (control?.matches(keyboardFields) && !control.matches(":disabled")) window.lemo.focusForKeyboard();
+}, { capture: true });
 
 // ---------- Lemo Host: avisos de cambio de estado ----------
 
@@ -151,6 +146,8 @@ let hostPrev: HostStatus["state"] | null = null;
 let hostWasDown = false;
 
 function onHostStatusChange(s: HostStatus): void {
+  // El botón de escritorio remoto depende solo de si hay host emparejado (también en "paused").
+  chat.setDesktopAvailable(s.state !== "unpaired");
   const prev = hostPrev;
   hostPrev = s.state;
   if (prev === s.state) return;
@@ -244,7 +241,9 @@ async function hideAnimated(): Promise<void> {
   chat.close();
   cancelSpeech();
   try {
-    await character.playDisappear();
+    const disappearance = character.playDisappear();
+    updateOverlay();
+    await disappearance;
   } finally {
     window.lemo.hideDone();
   }
@@ -253,11 +252,11 @@ async function hideAnimated(): Promise<void> {
 window.lemo.onWindowEvent((e: WindowEvent) => {
   switch (e.type) {
     case "appear":
-      // Si el usuario llama a Lemo es para pedirle algo: abre el chat listo para escribir.
       void character.playAppear().then(() => {
         if (!chat.isOpen()) chat.open(false);
-        chat.focusInput();
+        if (e.focusInput && document.hasFocus()) chat.focusInput();
       });
+      updateOverlay();
       break;
     case "disappear":
       void hideAnimated();
@@ -277,10 +276,14 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
       setLayout(e);
       character.applyLayout(e);
       chat.scheduleUpdate();
+      updateOverlay();
       if (stage.classList.contains("relayouting")) {
         // Se muestra en el mismo fotograma en que el chat se recoloca (rAF en el mismo orden).
         requestAnimationFrame(() => stage.classList.remove("relayouting"));
       }
+      break;
+    case "update_status":
+      chat.setUpdateStatus(e.status);
       break;
     case "relayout_prepare":
       // Oculta el contenido y avisa cuando ya se pintó oculto; main moverá entonces la ventana.
@@ -299,6 +302,15 @@ async function init(): Promise<void> {
   try {
     settings = await window.lemo.getSettings();
     chat.showWelcome(settings);
+    // El estado del host llega también por evento; esta lectura inicial no debe bloquear ni dar error.
+    window.lemo.checkForUpdate().then(
+      (status) => chat.setUpdateStatus(status),
+      () => undefined,
+    );
+    window.lemo.getHostStatus().then(
+      (host) => chat.setDesktopAvailable(host.state !== "unpaired"),
+      () => undefined,
+    );
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     chat.showError(`No se pudieron cargar los ajustes: ${detail}`);

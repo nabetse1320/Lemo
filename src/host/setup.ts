@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { generate } from "selfsigned";
-import { HOST_DEFAULT_PORT } from "../shared/host-protocol";
+import { HOST_DEFAULT_PORT, VNC_DEFAULT_PORT } from "../shared/host-protocol";
 import { dataHome, ensureDir, isRecord, isNotFound, log, writeFileAtomic } from "./util";
 
 export interface HostConfig {
@@ -241,6 +241,18 @@ export function readScreenSettings(paths: HostPaths): ScreenSettings {
     display: /^[A-Za-z0-9.:_-]{1,64}$/.test(display) ? display : DEFAULT_SCREEN_DISPLAY,
     xauthority: xauth === "" ? join(homedir(), ".Xauthority") : xauth.replace(/^~(?=\/|$)/, homedir()),
   };
+}
+
+/** Puerto del servidor VNC local (x11vnc en 127.0.0.1). Lee `vncPort` de config.json en cada llamada; no válido → 5900. */
+export function readVncPort(paths: HostPaths): number {
+  try {
+    const text = readOptional(paths.config);
+    const parsed: unknown = text === undefined ? undefined : JSON.parse(text);
+    const port = isRecord(parsed) ? parsed.vncPort : undefined;
+    return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : VNC_DEFAULT_PORT;
+  } catch {
+    return VNC_DEFAULT_PORT;
+  }
 }
 
 /** Cambia `screen` en config.json conservando el resto de campos. */

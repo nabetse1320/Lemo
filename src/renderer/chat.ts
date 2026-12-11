@@ -3,7 +3,7 @@ import { SettingsPanel } from "./settings";
 import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
-import type { PublicSettings, ScreenTarget, Session, SharedFile } from "../shared/types";
+import type { PublicSettings, ScreenTarget, Session, SharedFile, UpdateStatus } from "../shared/types";
 import { computePanelPlacement, getLayout } from "./layout";
 import type { NoticeAction, VoiceUi } from "./dictation";
 import type { CallUi } from "./call";
@@ -38,16 +38,27 @@ export interface ChatHooks {
 }
 
 const MAX_MESSAGES = 60;
+/** Principio del error de main cuando no hay TigerVNC (ver NO_VIEWER_MESSAGE en main/vnc.ts). */
+const NO_VIEWER_START = "No encuentro TigerVNC";
 const DEFAULT_PLACEHOLDER = "Pídele algo a Lemo…";
 
 const SEND_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11.6 20.2 4 15 20.5l-3.6-6.7z" fill="currentColor"/></svg>';
 const STOP_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="currentColor"/></svg>';
+const MONITOR_ICON =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9 20h6M12 16.5V20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
 const MIC_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
 const PHONE_ICON =
-  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 3.5 9.3 3l1.6 4.2-2 1.6a11 11 0 0 0 5.3 5.3l1.6-2 4.2 1.6-.5 2.7c-.2 1-1 1.7-2 1.7A15.5 15.5 0 0 1 4.9 5.5c0-1 .7-1.8 1.7-2z" fill="currentColor"/></svg>';
+  '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5.2 4h3.1l1.6 4.3-2.1 1.4a11 11 0 0 0 6.5 6.5l1.4-2.1 4.3 1.6v3.1a2 2 0 0 1-2.2 2A16.5 16.5 0 0 1 3.2 6.2 2 2 0 0 1 5.2 4z"/></svg>';
+// Iconos de la cabecera: trazo de 2 px en 24×24, del mismo estilo que el monitor y el teléfono.
+const LIST_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="0.6" fill="currentColor"/><circle cx="4.5" cy="12" r="0.6" fill="currentColor"/><circle cx="4.5" cy="18" r="0.6" fill="currentColor"/></svg>';
+const NEW_CHAT_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M17.6 3.4a2 2 0 0 1 2.9 2.9L12 14.8l-3.6.8.8-3.6z"/></svg>';
+const SETTINGS_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>';
+const HIDE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
+const UPDATE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/></svg>';
+const CLOSE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
 
 const KEY_LABELS: Record<string, string> = {
   CommandOrControl: "Ctrl",
@@ -88,7 +99,9 @@ function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", tex
 }
 
 function iconButton(symbol: string, label: string): HTMLButtonElement {
-  const btn = make("button", "icon-btn interactive", symbol);
+  const btn = make("button", "icon-btn interactive");
+  if (symbol.startsWith("<svg")) btn.innerHTML = symbol;
+  else btn.textContent = symbol;
   btn.type = "button";
   btn.title = label;
   btn.setAttribute("aria-label", label);
@@ -133,6 +146,7 @@ function cleanErrorText(err: unknown): string {
 
 export class ChatPanel implements VoiceUi, CallUi {
   readonly el: HTMLElement;
+  readonly tail: HTMLElement;
   private readonly hooks: ChatHooks;
   private readonly mainView: HTMLElement;
   private readonly list: HTMLElement;
@@ -148,6 +162,10 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly stopBtn: HTMLButtonElement;
   private readonly micBtn: HTMLButtonElement;
   private readonly callBtn: HTMLButtonElement;
+  /** «Tomar el control del portátil»: solo visible con un host emparejado. */
+  private readonly desktopBtn: HTMLButtonElement;
+  /** Solo visible cuando hay una versión nueva de Lemo. */
+  private readonly updateBtn: HTMLButtonElement;
   private readonly callBar: HTMLElement;
   private readonly callStatusEl: HTMLElement;
   private readonly callMeterFill: HTMLElement;
@@ -190,6 +208,8 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.hooks = hooks;
     this.el = make("section", "chat-panel interactive");
     this.el.setAttribute("aria-label", "Chat con Lemo");
+    this.tail = make("span", "chat-tail");
+    this.tail.setAttribute("aria-hidden", "true");
 
     // Cabecera
     const header = make("header", "chat-header");
@@ -199,13 +219,19 @@ export class ChatPanel implements VoiceUi, CallUi {
     heading.append(make("span", "chat-name", "Lemo"), this.subtitle);
     title.append(make("span", "status-dot"), heading);
     const actions = make("div", "chat-actions");
-    const sessionsBtn = iconButton("☰", "Conversaciones");
-    const resetBtn = iconButton("⟲", "Nueva conversación");
+    const sessionsBtn = iconButton(LIST_ICON, "Conversaciones");
+    const resetBtn = iconButton(NEW_CHAT_ICON, "Nueva conversación");
     this.callBtn = iconButton("", "Llamar a Lemo");
     this.callBtn.innerHTML = PHONE_ICON;
-    const settingsBtn = iconButton("⚙", "Ajustes");
-    const hideBtn = iconButton("⌄", "Esconder a Lemo");
-    actions.append(sessionsBtn, resetBtn, this.callBtn, settingsBtn, hideBtn);
+    this.desktopBtn = iconButton("", "Tomar el control del portátil");
+    this.desktopBtn.innerHTML = MONITOR_ICON;
+    this.desktopBtn.hidden = true;
+    this.updateBtn = iconButton(UPDATE_ICON, "Actualizar Lemo");
+    this.updateBtn.classList.add("update-btn");
+    this.updateBtn.hidden = true;
+    const settingsBtn = iconButton(SETTINGS_ICON, "Ajustes");
+    const hideBtn = iconButton(HIDE_ICON, "Esconder a Lemo");
+    actions.append(this.updateBtn, sessionsBtn, resetBtn, this.callBtn, this.desktopBtn, settingsBtn, hideBtn);
     header.append(title, actions);
 
     // Vista principal de chat
@@ -234,6 +260,8 @@ export class ChatPanel implements VoiceUi, CallUi {
     callHangBtn.addEventListener("click", () => this.hooks.onCallHangUp());
     this.callInterruptBtn.addEventListener("click", () => this.hooks.onCallInterrupt());
     this.callBtn.addEventListener("click", () => this.hooks.onCallToggle());
+    this.desktopBtn.addEventListener("click", () => void this.openHostDesktop());
+    this.updateBtn.addEventListener("click", () => void this.installUpdate());
 
     this.statusEl = make("div", "status-line");
     this.spinner = make("span", "spinner");
@@ -282,26 +310,31 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.stopBtn.hidden = true;
     row.append(this.input, this.micBtn, this.sendBtn, this.stopBtn);
 
-    // Vista previa de la pantalla que controla Lemo: fijada arriba, sin desplazarse con la conversación.
+    // Pantalla que controla Lemo: una tira de una línea fijada arriba (miniatura, nombre y «Ver en
+    // grande»). La imagen grande va en su propia ventana para no quitarle sitio al chat ni a los permisos.
     this.screenPreview = make("div", "screen-preview interactive");
     this.screenPreview.hidden = true;
-    const screenHead = make("div", "screen-preview-head");
-    const screenDot = make("span", "screen-preview-dot");
-    screenDot.setAttribute("aria-hidden", "true");
-    this.screenCaption = make("span", "screen-preview-caption", "Pantalla");
-    const screenClose = iconButton("×", "Ocultar la vista previa de la pantalla");
-    screenClose.classList.add("screen-preview-close");
-    screenHead.append(screenDot, this.screenCaption, screenClose);
     this.screenThumb = make("button", "screen-preview-thumb interactive");
     this.screenThumb.type = "button";
-    this.screenThumb.title = "Ampliar";
-    this.screenThumb.setAttribute("aria-expanded", "false");
+    this.screenThumb.title = "Ver en grande";
     this.screenImg = make("img", "screen-preview-img");
     this.screenImg.alt = "";
     this.screenThumb.append(this.screenImg);
-    this.screenPreview.append(screenHead, this.screenThumb);
+    const screenText = make("div", "screen-preview-text");
+    this.screenCaption = make("span", "screen-preview-caption", "Pantalla");
+    const screenLive = make("span", "screen-preview-live");
+    const screenDot = make("span", "screen-preview-dot");
+    screenDot.setAttribute("aria-hidden", "true");
+    screenLive.append(screenDot, make("span", "screen-preview-live-on", "En directo"), make("span", "screen-preview-live-off", "Última imagen"));
+    screenText.append(this.screenCaption, screenLive);
+    const screenOpen = make("button", "btn btn-small interactive", "Ver en grande");
+    screenOpen.type = "button";
+    const screenClose = iconButton(CLOSE_ICON, "Ocultar la pantalla");
+    screenClose.classList.add("screen-preview-close");
+    this.screenPreview.append(this.screenThumb, screenText, screenOpen, screenClose);
     screenClose.addEventListener("click", () => this.hideScreenPreview());
-    this.screenThumb.addEventListener("click", () => this.toggleScreenZoom());
+    this.screenThumb.addEventListener("click", () => window.lemo.openScreenViewer());
+    screenOpen.addEventListener("click", () => window.lemo.openScreenViewer());
 
     this.mainView.append(this.callBar, this.screenPreview, this.list, this.statusEl, this.approvalEl, row);
 
@@ -322,7 +355,7 @@ export class ChatPanel implements VoiceUi, CallUi {
       },
     });
 
-    this.el.append(header, this.mainView, this.settings.el, this.sessions.el);
+    this.el.append(header, this.mainView, this.settings.el, this.sessions.el, this.tail);
     parent.appendChild(this.el);
 
     // Si el contenido cambia de tamaño (mensajes nuevos, ajustes), recoloca el panel.
@@ -457,7 +490,7 @@ export class ChatPanel implements VoiceUi, CallUi {
 
   toggle(): void {
     if (this.isOpen()) this.close();
-    else this.open();
+    else this.open(document.hasFocus());
   }
 
   focusInput(): void {
@@ -765,6 +798,58 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.focusInput();
   }
 
+  /** Estado de las actualizaciones: botón en la cabecera y sección de Ajustes. */
+  setUpdateStatus(status: UpdateStatus): void {
+    const available = status.state === "available";
+    this.updateBtn.hidden = !available;
+    const label = available ? `Actualizar Lemo a la versión ${status.latest ?? ""} (se reinicia)` : "Actualizar Lemo";
+    this.updateBtn.title = label;
+    this.updateBtn.setAttribute("aria-label", label);
+    this.settings.setUpdateStatus(status);
+  }
+
+  private async installUpdate(): Promise<void> {
+    if (this.updateBtn.disabled) return;
+    this.updateBtn.disabled = true;
+    try {
+      await window.lemo.installUpdate();
+      this.showNotice("Actualizando: Lemo se cerrará y volverá en unos segundos.");
+    } catch (err) {
+      this.showNotice(cleanErrorText(err));
+      this.updateBtn.disabled = false;
+    }
+  }
+
+  /** Muestra el botón de escritorio remoto solo si hay un host emparejado. */
+  setDesktopAvailable(on: boolean): void {
+    this.desktopBtn.hidden = !on;
+  }
+
+  /**
+   * Abre TigerVNC contra el escritorio del host. Un error va como aviso en el chat; si falta TigerVNC,
+   * además se abre Ajustes → General → Pantalla para indicar dónde está.
+   */
+  private async openHostDesktop(): Promise<void> {
+    if (this.desktopBtn.disabled) return;
+    this.desktopBtn.disabled = true;
+    try {
+      await window.lemo.openHostDesktop();
+    } catch (err) {
+      const text = cleanErrorText(err);
+      this.showNotice(text);
+      if (text.startsWith(NO_VIEWER_START)) this.openScreenSettings();
+    } finally {
+      this.desktopBtn.disabled = false;
+    }
+  }
+
+  /** Ajustes en General, en el bloque «Escritorio remoto» de Pantalla. */
+  private openScreenSettings(): void {
+    this.showSettings();
+    this.settings.openTab("general");
+    this.settings.revealDesktopControl();
+  }
+
   /** Añade una nota informativa al final de la conversación, sin borrarla. */
   showNotice(text: string): void {
     this.notice(text);
@@ -801,7 +886,6 @@ export class ChatPanel implements VoiceUi, CallUi {
     const name = hostName || "tu host";
     this.screenCaption.textContent = `Pantalla de ${name}`;
     this.screenImg.alt = `Lo que ve Lemo en la pantalla de ${name}`;
-    this.screenImg.style.aspectRatio = width > 0 && height > 0 ? `${width} / ${height}` : "";
     this.screenImg.src = dataUrl;
     this.screenPreview.hidden = false;
   }
@@ -817,18 +901,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.screenDismissed = false;
     this.screenTarget = null;
     this.screenPreview.hidden = true;
-    this.screenPreview.classList.remove("is-expanded");
-    this.screenThumb.setAttribute("aria-expanded", "false");
-    this.screenThumb.title = "Ampliar";
     this.screenImg.removeAttribute("src");
-  }
-
-  /** Clic en la miniatura: alterna entre tamaño de vista previa y ampliado (ancho del panel). */
-  private toggleScreenZoom(): void {
-    const on = !this.screenPreview.classList.contains("is-expanded");
-    this.screenPreview.classList.toggle("is-expanded", on);
-    this.screenThumb.setAttribute("aria-expanded", String(on));
-    this.screenThumb.title = on ? "Reducir" : "Ampliar";
   }
 
   openSettings(tab: "ia"): void {

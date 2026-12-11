@@ -20,6 +20,7 @@ import {
   FILES_TOOL_PARAMETERS,
 } from "../hands/tool";
 import { SCREEN_TOOL_DESCRIPTION, SCREEN_TOOL_NAME, SCREEN_TOOL_PARAMETERS } from "../screen";
+import { BROWSER_TOOL_DESCRIPTION, BROWSER_TOOL_NAME, BROWSER_TOOL_PARAMETERS } from "../browser/tool";
 import { normalizeTurns } from "../sessions/turns";
 import { SYSTEM_PROMPT } from "./prompt";
 
@@ -57,6 +58,10 @@ export class Assistant implements IAssistant {
   private handsActive = false;
   /** Sección de manos del prompt de sistema; se calcula una vez por conversación. */
   private handsSection = "";
+  /** Navegador del host fijado al empezar la conversación (hay host emparejado). */
+  private browserActive = false;
+  /** Sección «## Navegador del portátil» del prompt, fijada con browserActive. */
+  private browserSection = "";
   /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
   private handsPending = false;
   /** Sección "## Pantalla" del prompt, fijada al empezar la conversación (ver IScreenRouter.promptSection). */
@@ -129,6 +134,7 @@ export class Assistant implements IAssistant {
         this.handsActive = this.deps.hands.isEnabled();
         this.handsSection = "";
         this.handsPending = this.handsActive;
+        this.fixBrowser();
         this.screenSection = "";
         this.screenPending = true;
       }
@@ -175,6 +181,26 @@ export class Assistant implements IAssistant {
     }
   }
 
+  /** Fija el navegador de la conversación (síncrono: disponibilidad y sección del prompt). */
+  private fixBrowser(): void {
+    const browser = this.deps.browser;
+    this.browserActive = browser?.isAvailable() ?? false;
+    this.browserSection = browser && this.browserActive ? browser.promptSection() : "";
+  }
+
+  /** Aprobación del navegador ligada a la de computer use de esta petición (`approved`). */
+  private get browserApproval(): { approved: boolean } {
+    const self = this;
+    return {
+      get approved() {
+        return self.approved;
+      },
+      set approved(value: boolean) {
+        self.approved = value;
+      },
+    };
+  }
+
   /** Aborta la petición en curso. El cierre del historial ocurre en el finally de send(). */
   stop(): void {
     const abort = this.abort;
@@ -190,6 +216,8 @@ export class Assistant implements IAssistant {
     this.handsActive = false;
     this.handsSection = "";
     this.handsPending = false;
+    this.browserActive = false;
+    this.browserSection = "";
     this.screenSection = "";
     this.screenPending = false;
     this.containerId = undefined;
@@ -209,6 +237,7 @@ export class Assistant implements IAssistant {
     this.handsActive = this.deps.hands.isEnabled();
     this.handsSection = "";
     this.handsPending = this.handsActive;
+    this.fixBrowser();
     // La pantalla se elige en la siguiente petición (reset es asíncrono).
     this.screenSection = "";
     this.screenPending = true;
@@ -327,6 +356,7 @@ export class Assistant implements IAssistant {
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
       (this.screenSection ? `\n\n${this.screenSection}` : "") +
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
+      (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     // Los tools personalizados no llevan toolset_name. cache_control va en la última herramienta.
     const memoryTool: BetaTool = {
@@ -349,6 +379,10 @@ export class Assistant implements IAssistant {
         { name: FILES_TOOL_NAME, description: FILES_TOOL_DESCRIPTION, input_schema: FILES_TOOL_PARAMETERS },
         { name: COMMAND_TOOL_NAME, description: COMMAND_TOOL_DESCRIPTION, input_schema: COMMAND_TOOL_PARAMETERS },
       );
+    }
+    // Navegador del host: texto, así que con o sin visión.
+    if (this.browserActive) {
+      tools.push({ name: BROWSER_TOOL_NAME, description: BROWSER_TOOL_DESCRIPTION, input_schema: BROWSER_TOOL_PARAMETERS });
     }
     if (this.webSearchActive) {
       // Herramientas de servidor: Anthropic las ejecuta; sus resultados llegan como bloques en el mensaje.
@@ -433,7 +467,8 @@ export class Assistant implements IAssistant {
       // Herramientas personalizadas (memoria y manos): no son acciones de computer use.
       const handsCall = HANDS_TOOL_NAMES.has(block.name) && !block.toolset_name;
       const screenCall = block.name === SCREEN_TOOL_NAME && !block.toolset_name;
-      const custom = handsCall || screenCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+      const browserCall = block.name === BROWSER_TOOL_NAME && !block.toolset_name;
+      const custom = handsCall || screenCall || browserCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let content: ToolOutput;
       let isError = false;
 
@@ -453,6 +488,19 @@ export class Assistant implements IAssistant {
         const result = await this.deps.hands.run(block.name, input, signal);
         content = result.text;
         isError = result.isError;
+      } else if (browserCall) {
+        // Sin captura y sin contar como fallo. La aprobación es la de esta petición (como computer use).
+        const browser = this.deps.browser;
+        if (!browser) {
+          content = UNKNOWN_TOOL;
+          isError = true;
+        } else {
+          this.deps.emit({ type: "action", label: browser.describe(input) });
+          this.setState("working");
+          const result = await browser.run(input, signal, this.browserApproval);
+          content = result.text;
+          isError = result.isError;
+        }
       } else if (custom) {
         // Sin aprobación, sin estado "trabajando" y sin bloquear por fallos de acciones previas.
         const result = await runMemoryCall(this.deps.memory, input, this.deps.getSettings().memory);
