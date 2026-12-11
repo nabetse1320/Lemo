@@ -79,7 +79,12 @@ const VNC_TUNNEL_TIMEOUT_MS = 10_000;
 /** Tamaño máximo de las cabeceras de la respuesta del túnel (antes de la línea vacía). */
 const VNC_HEADER_MAX_BYTES = 8 * 1024;
 const VNC_OLD_MESSAGE = "Tu Lemo Host no tiene escritorio remoto: actualízalo.";
-const BROWSER_ACTION_TIMEOUT_MS = 60_000;
+/**
+ * Una acción del navegador puede esperar una descarga (hasta 2 min tras el asentamiento) y una descarga
+ * directa puede tardar bastante más.
+ */
+const BROWSER_ACTION_TIMEOUT_MS = 180_000;
+const BROWSER_DOWNLOAD_TIMEOUT_MS = 31 * 60_000;
 const BROWSER_OLD_MESSAGE = "Tu Lemo Host no tiene navegador: actualízalo.";
 
 const CERT_MISMATCH_MESSAGE =
@@ -738,7 +743,8 @@ export class HostClient {
    */
   async browserAction(req: BrowserActionRequest, signal?: AbortSignal): Promise<BrowserActionResponse> {
     try {
-      return await this.call<BrowserActionResponse>("POST", BROWSER_ACTION_PATH, req, BROWSER_ACTION_TIMEOUT_MS, signal);
+      const timeout = req.action === "download" ? BROWSER_DOWNLOAD_TIMEOUT_MS : BROWSER_ACTION_TIMEOUT_MS;
+      return await this.call<BrowserActionResponse>("POST", BROWSER_ACTION_PATH, req, timeout, signal);
     } catch (err) {
       throw browserFailure(err, this.address, signal);
     }

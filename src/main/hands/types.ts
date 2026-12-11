@@ -1,6 +1,6 @@
 // Contrato de las "manos" de Lemo: herramientas de archivos (files) y comandos (run_command)
 // comunes a todos los motores. Actúan en el host emparejado (por defecto) o en este PC.
-import type { SharedFile, Settings } from "../../shared/types";
+import type { RequestApproval, SharedFile, Settings } from "../../shared/types";
 import type { HostClient } from "../host/client";
 
 export const FILES_TOOL_NAME = "files";
@@ -20,7 +20,7 @@ export interface HandsCallResult {
 export interface HandsDeps {
   getSettings: () => Settings;
   /** Pide permiso al usuario (tarjeta de aprobación del chat). Resuelve true/false. */
-  requestApproval: (summary: string) => Promise<boolean>;
+  requestApproval: RequestApproval;
   /** Acceso al host emparejado. */
   host: {
     /** Cliente fijado al host, o null si no hay host emparejado. */

@@ -101,7 +101,11 @@ data class PendingApproval(
     val sessionId: String = "",
     val summary: String = "",
     val at: Long = 0L,
-)
+    /** "handoff": el usuario tiene que hacer algo en el portátil; "" = permiso normal. */
+    val kind: String = "",
+) {
+    val isHandoff: Boolean get() = kind == "handoff"
+}
 
 /** Estado del cerebro del host (GET /v1/brain/status). */
 @Serializable

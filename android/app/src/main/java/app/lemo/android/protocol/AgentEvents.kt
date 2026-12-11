@@ -35,7 +35,8 @@ sealed interface AgentEvent {
     data class Progress(val text: String) : AgentEvent
     data class Action(val label: String) : AgentEvent
     data class MessageDone(val text: String) : AgentEvent
-    data class ApprovalRequest(val id: String, val summary: String) : AgentEvent
+    /** kind "handoff": Lemo necesita que el usuario haga algo en el portátil (iniciar sesión, captcha…). */
+    data class ApprovalRequest(val id: String, val summary: String, val kind: String = "") : AgentEvent
     data class RemoteScreen(val dataUrl: String, val hostName: String, val width: Int, val height: Int) : AgentEvent
     data class ScreenTarget(val target: String, val label: String) : AgentEvent
     data class FileShared(val file: SharedFile) : AgentEvent
@@ -73,7 +74,7 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             "progress" -> AgentEvent.Progress(obj.str("text"))
             "action" -> AgentEvent.Action(obj.str("label"))
             "message_done" -> AgentEvent.MessageDone(obj.str("text"))
-            "approval_request" -> AgentEvent.ApprovalRequest(obj.str("id"), obj.str("summary"))
+            "approval_request" -> AgentEvent.ApprovalRequest(obj.str("id"), obj.str("summary"), obj.str("kind"))
             "remote_screen" -> AgentEvent.RemoteScreen(
                 dataUrl = obj.str("dataUrl"),
                 hostName = obj.str("hostName"),

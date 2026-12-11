@@ -25,8 +25,10 @@ import {
   PROVIDERS,
   WINDOW_SIZE,
   getProvider,
+  type ApprovalOptions,
   type AssistantEvent,
   type DownloadResult,
+  HANDOFF_APPROVAL_TIMEOUT_MS,
   type HostStatus,
   type OverlayRegion,
   type ProviderAuthState,
@@ -298,6 +300,10 @@ async function start(): Promise<void> {
       hostName: () => hostManager.hostName(),
     },
     requestApproval,
+    shareFile: (file: SharedFile) => {
+      sharedFiles.set(file.id, file);
+      emit({ type: "file_shared", file });
+    },
     emit,
   });
 
@@ -944,7 +950,7 @@ function checkIdle(): void {
 
 // ---------- Aprobaciones y parada ----------
 
-function requestApproval(summary: string): Promise<boolean> {
+function requestApproval(summary: string, opts?: ApprovalOptions): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     // Hay que poder pulsar «Permitir»: aunque Lemo acabe de usar el mouse, vuelve a aceptar clics.
     endComputerAction();
@@ -954,9 +960,13 @@ function requestApproval(summary: string): Promise<boolean> {
       clearTimeout(timer);
       if (pendingApprovals.delete(id)) resolve(approved);
     };
-    const timer = setTimeout(() => finish(false), APPROVAL_TIMEOUT_MS);
+    // Un handoff espera a que el usuario haga algo en el host: más tiempo que un permiso normal.
+    const timer = setTimeout(
+      () => finish(false),
+      opts?.kind === "handoff" ? HANDOFF_APPROVAL_TIMEOUT_MS : APPROVAL_TIMEOUT_MS,
+    );
     pendingApprovals.set(id, finish);
-    emit({ type: "approval_request", id, summary });
+    emit({ type: "approval_request", id, summary, ...(opts?.kind ? { kind: opts.kind } : {}) });
   });
 }
 

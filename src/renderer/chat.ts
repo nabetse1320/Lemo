@@ -154,6 +154,9 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly spinner: HTMLElement;
   private readonly statusText: HTMLElement;
   private readonly approvalEl: HTMLElement;
+  private readonly approvalControlBtn: HTMLButtonElement;
+  private readonly approvalDenyBtn: HTMLButtonElement;
+  private readonly approvalAllowBtn: HTMLButtonElement;
   private readonly approvalText: HTMLElement;
   /** Detalles de la aprobación (líneas 2 y siguientes del resumen): comando, rutas… */
   private readonly approvalDetail: HTMLPreElement;
@@ -278,11 +281,19 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.approvalDetail = make("pre", "approval-detail interactive");
     this.approvalDetail.hidden = true;
     const approvalActions = make("div", "approval-actions");
+    // «Tomar el control» solo en las peticiones de ayuda (handoff): iniciar sesión, captchas…
+    this.approvalControlBtn = make("button", "btn btn-ghost approval-control interactive", "Tomar el control");
+    this.approvalControlBtn.type = "button";
+    this.approvalControlBtn.title = "Abre el escritorio del portátil en TigerVNC";
+    this.approvalControlBtn.hidden = true;
+    this.approvalControlBtn.addEventListener("click", () => void this.openHostDesktop());
     const denyBtn = make("button", "btn btn-ghost interactive", "No");
     denyBtn.type = "button";
     const allowBtn = make("button", "btn btn-primary interactive", "Permitir");
     allowBtn.type = "button";
-    approvalActions.append(denyBtn, allowBtn);
+    this.approvalDenyBtn = denyBtn;
+    this.approvalAllowBtn = allowBtn;
+    approvalActions.append(this.approvalControlBtn, denyBtn, allowBtn);
     this.approvalEl.append(this.approvalText, this.approvalDetail, approvalActions);
 
     const row = make("div", "input-row");
@@ -688,9 +699,15 @@ export class ChatPanel implements VoiceUi, CallUi {
    * Muestra la tarjeta de aprobación. La primera línea del resumen es la frase; las siguientes
    * (comando, rutas…) van en un bloque monoespaciado. Un resumen de una línea se ve igual que antes.
    */
-  showApproval(id: string, summary: string): void {
+  /** kind "handoff": Lemo necesita que el usuario haga algo en el portátil (iniciar sesión…). */
+  showApproval(id: string, summary: string, kind?: "handoff"): void {
     this.closeOverlays();
     this.approvalId = id;
+    const handoff = kind === "handoff";
+    this.approvalEl.classList.toggle("is-handoff", handoff);
+    this.approvalControlBtn.hidden = !handoff;
+    this.approvalDenyBtn.textContent = handoff ? "Cancelar" : "No";
+    this.approvalAllowBtn.textContent = handoff ? "Ya terminé" : "Permitir";
     const [first = "", ...rest] = summary.split("\n");
     const detail = rest.join("\n").replace(/\s+$/, "");
     this.approvalText.textContent = first;

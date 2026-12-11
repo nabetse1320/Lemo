@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -257,16 +258,22 @@ fun FileCard(
     }
 }
 
-/** Tarjeta de permiso: qué quiere hacer Lemo, los detalles en monoespaciado y «No» / «Permitir». */
+/**
+ * Tarjeta de permiso: qué quiere hacer Lemo, los detalles en monoespaciado y «No» / «Permitir».
+ * Si es una petición de ayuda (handoff: iniciar sesión, captcha…), «Cancelar» / «Ya terminé» y el
+ * detalle como texto normal.
+ */
 @Composable
 fun ApprovalCard(approval: PendingApproval, onAnswer: (id: String, allow: Boolean) -> Unit) {
     val lines = approval.summary.lines()
     val first = lines.firstOrNull().orEmpty()
     val detail = lines.drop(1).joinToString("\n").trimEnd()
+    val handoff = approval.isHandoff
+    val accent = if (handoff) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
         shadowElevation = 2.dp,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
@@ -276,26 +283,37 @@ fun ApprovalCard(approval: PendingApproval, onAnswer: (id: String, allow: Boolea
                     Modifier
                         .size(28.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
+                        .background(
+                            if (handoff) MaterialTheme.colorScheme.tertiaryContainer
+                            else MaterialTheme.colorScheme.primaryContainer,
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        Icons.Filled.Lock,
+                        if (handoff) Icons.Filled.Person else Icons.Filled.Lock,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        tint = if (handoff) MaterialTheme.colorScheme.onTertiaryContainer
+                        else MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.size(16.dp),
                     )
                 }
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    "Lemo pide permiso",
+                    if (handoff) "Lemo necesita tu ayuda" else "Lemo pide permiso",
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = accent,
                 )
             }
             Spacer(Modifier.height(10.dp))
             Text(first, style = MaterialTheme.typography.titleMedium)
-            if (detail.isNotEmpty()) {
+            if (detail.isNotEmpty() && handoff) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    detail,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else if (detail.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -321,10 +339,10 @@ fun ApprovalCard(approval: PendingApproval, onAnswer: (id: String, allow: Boolea
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedButton(onClick = { onAnswer(approval.id, false) }, modifier = Modifier.weight(1f).height(46.dp)) {
-                    Text("No")
+                    Text(if (handoff) "Cancelar" else "No")
                 }
                 Button(onClick = { onAnswer(approval.id, true) }, modifier = Modifier.weight(1f).height(46.dp)) {
-                    Text("Permitir")
+                    Text(if (handoff) "Ya terminé" else "Permitir")
                 }
             }
         }

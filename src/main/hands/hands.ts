@@ -297,7 +297,7 @@ function dec(x: number): string {
   return x.toFixed(1).replace(".", ",");
 }
 
-function fmtSize(n: number): string {
+export function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${dec(n / 1024)} KB`;
   if (n < 1024 * 1024 * 1024) return `${dec(n / 1024 / 1024)} MB`;

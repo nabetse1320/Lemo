@@ -1,5 +1,5 @@
 // Contrato de los motores de conversación. Todos exponen la misma interfaz a main.
-import type { AssistantEvent, ProviderId, SessionTurn, Settings } from "../../shared/types";
+import type { AssistantEvent, ProviderId, RequestApproval, SessionTurn, Settings } from "../../shared/types";
 import type { IMemory } from "../memory/types";
 import type { IHands } from "../hands/types";
 import type { IBrowser } from "../browser/browser";
@@ -26,7 +26,7 @@ export interface EngineDeps {
   computer: IScreenRouter;
   emit: (e: AssistantEvent) => void;
   /** Pide permiso al usuario para usar mouse/teclado. Resuelve true/false. */
-  requestApproval: (summary: string) => Promise<boolean>;
+  requestApproval: RequestApproval;
   /** true al empezar la primera acción de entrada de una petición; false al terminar la petición. */
   onWorkingChange?: (working: boolean) => void;
   /**

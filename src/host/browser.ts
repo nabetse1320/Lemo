@@ -10,12 +10,23 @@ import {
   BROWSER_ACTIONS,
   BROWSER_IDLE_MS,
   BROWSER_KEYS,
+  BROWSER_MAX_TABS,
   BROWSER_MAX_TEXT,
   type BrowserActionName,
   type BrowserActionRequest,
   type BrowserActionResponse,
   type BrowserKey,
 } from "../shared/host-protocol";
+import {
+  browserDownloadDir,
+  collectNewDownloads,
+  cookiesFromBidi,
+  DownloadError,
+  downloadToFolder,
+  snapshotFolder,
+  type BrowserCookie,
+  type DownloadedFile,
+} from "./browser-downloads";
 import { x11Env } from "./screen";
 import { readScreenSettings, type HostPaths, type ScreenSettings } from "./setup";
 import { ensureDir, isRecord, SerialQueue, writeFileAtomic } from "./util";
@@ -28,7 +39,8 @@ export type BrowserErrorCode =
   | "browser_unavailable"
   | "bad_request"
   | "ref_not_found"
-  | "password_field";
+  | "password_field"
+  | "download_failed";
 
 /** Error del navegador con código del protocolo, estado HTTP y mensaje en español. */
 export class BrowserError extends Error {
@@ -125,10 +137,34 @@ const USER_PREFS: Readonly<Record<string, string | number | boolean>> = {
   "browser.cache.disk.capacity": 262144,
   "media.autoplay.default": 5,
   "toolkit.cosmeticAnimations.enabled": false,
-  "browser.download.useDownloadDir": true,
   "browser.translations.automaticallyPopup": false,
   "signon.rememberSignons": true,
 };
+
+/** Fallback del agente de usuario si la página no lo da (Firefox ESR, Linux). */
+const FALLBACK_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+
+/**
+ * user.js: USER_PREFS más las descargas silenciosas a la carpeta de Lemo. El visor de PDF de Firefox
+ * se mantiene (no se toca pdfjs.disabled): leer PDFs en la página es útil.
+ */
+function userJs(downloadDir: string): string {
+  const prefs: Record<string, string | number | boolean> = {
+    ...USER_PREFS,
+    "browser.download.folderList": 2,
+    "browser.download.dir": downloadDir,
+    "browser.download.useDownloadDir": true,
+    "browser.download.always_ask_before_handling_new_types": false,
+    "browser.download.manager.showWhenStarting": false,
+    "browser.download.alwaysOpenPanel": false,
+    "browser.download.start_downloads_in_tmp_dir": false,
+  };
+  return (
+    Object.entries(prefs)
+      .map(([key, value]) => `user_pref(${JSON.stringify(key)}, ${JSON.stringify(value)});`)
+      .join("\n") + "\n"
+  );
+}
 
 /** Valores WebDriver de las teclas de BROWSER_KEYS (los caracteres de uso privado de la norma). */
 const KEY_VALUES: Record<BrowserKey, string> = {
@@ -160,8 +196,8 @@ function isBrowserKey(v: unknown): v is BrowserKey {
   return typeof v === "string" && (BROWSER_KEYS as readonly string[]).includes(v);
 }
 
-function parseUrl(v: unknown): string {
-  if (typeof v !== "string" || v.trim() === "") throw badRequest("Falta la dirección («url») que abrir.");
+function parseUrl(v: unknown, missing = "Falta la dirección («url») que abrir."): string {
+  if (typeof v !== "string" || v.trim() === "") throw badRequest(missing);
   const s = v.trim();
   if (s.length > MAX_URL_CHARS) throw badRequest("La dirección es demasiado larga (máximo 2048 caracteres).");
   // Sin esquema se antepone https://; «localhost:8080» también cae aquí y se valida igual.
@@ -191,6 +227,13 @@ function parseBool(v: unknown, name: string): boolean {
   return v;
 }
 
+function parseTab(v: unknown): number {
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) {
+    throw badRequest("«tab» es el número de la pestaña en la última lista (acción tabs).");
+  }
+  return v;
+}
+
 function parseOffset(v: unknown): number {
   if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) {
     throw badRequest("«offset» debe ser un número entero mayor o igual que 0.");
@@ -210,6 +253,20 @@ export function parseBrowserRequest(raw: unknown): BrowserActionRequest {
   switch (action) {
     case "open":
       req.url = parseUrl(raw.url);
+      break;
+    case "new_tab":
+      req.url = parseUrl(raw.url, "Falta la dirección («url») de la pestaña nueva.");
+      break;
+    case "download":
+      if (raw.ref !== undefined) req.ref = parseRef(raw.ref);
+      else if (raw.url !== undefined) req.url = parseUrl(raw.url, "Falta la dirección («url») del archivo.");
+      else throw badRequest("Falta «ref» (el enlace) o «url» (la dirección) del archivo que descargar.");
+      break;
+    case "switch_tab":
+      req.tab = parseTab(raw.tab);
+      break;
+    case "close_tab":
+      if (raw.tab !== undefined) req.tab = parseTab(raw.tab);
       break;
     case "click":
       req.ref = parseRef(raw.ref);
@@ -449,6 +506,11 @@ const INSPECT_FN = String.raw`(el, wanted) => {
 
 const PAGE_INFO_FN = "() => [location.href, document.title, document.readyState]";
 
+/** Dirección absoluta de un enlace (su href resuelto), o "" si el elemento no es un enlace. */
+const HREF_FN = "(el) => (el.localName === 'a' && typeof el.href === 'string' ? el.href : '')";
+
+const USER_AGENT_FN = "() => navigator.userAgent";
+
 const VIEWPORT_FN = "() => [Math.round(innerWidth * devicePixelRatio), Math.round(innerHeight * devicePixelRatio)]";
 
 /** Desplaza una pantalla (menos un poco de solape) y devuelve [antes, después]. */
@@ -656,14 +718,6 @@ function findFirefox(): string | undefined {
     }
   }
   return undefined;
-}
-
-function userJs(): string {
-  return (
-    Object.entries(USER_PREFS)
-      .map(([key, value]) => `user_pref(${JSON.stringify(key)}, ${JSON.stringify(value)});`)
-      .join("\n") + "\n"
-  );
 }
 
 function firefoxArgs(profile: string, port: number): string[] {
@@ -906,6 +960,8 @@ async function readOut(t: Target, offset: number, preview: boolean | undefined):
 
 /** Estado de la página justo antes de un click, Enter o tecla. */
 interface Before {
+  /** Archivos de la carpeta de descargas antes de la acción (para detectar las nuevas). */
+  files: Map<string, number>;
   url: string;
   /** Marca puesta en window: si desaparece, se cargó otro documento (aunque la URL sea la misma, p. ej. un POST). */
   mark: string;
@@ -925,14 +981,25 @@ async function before(t: Target): Promise<Before> {
   const page = await pageInfo(t);
   await evaluate(t, MARK_FN, [{ type: "string", value: mark }]);
   t.proc.newTab = null;
-  return { url: page.url, mark, navigations: t.proc.navigations, loads: t.proc.loads };
+  return { url: page.url, mark, navigations: t.proc.navigations, loads: t.proc.loads, files: snapshotFolder(browserDownloadDir()) };
 }
 
 /**
  * Tras click, Enter o tecla: si empieza una navegación se espera a que cargue; si se abrió una pestaña
  * nueva se pasa a ella. Si cambió el documento (URL o marca), lectura completa; si no, «Hecho».
  */
+/**
+ * Tras click, Enter o tecla: lo de siempre (afterPage) y, además, los archivos que la acción empezó a
+ * bajar (downloads). Esperar la descarga no cambia el texto de la página.
+ */
 async function afterInteraction(t: Target, b: Before, preview: boolean | undefined): Promise<BrowserActionResponse> {
+  const out = await afterPage(t, b, preview);
+  const downloads = await collectNewDownloads(browserDownloadDir(), b.files).catch(() => [] as DownloadedFile[]);
+  if (downloads.length > 0) out.downloads = downloads;
+  return out;
+}
+
+async function afterPage(t: Target, b: Before, preview: boolean | undefined): Promise<BrowserActionResponse> {
   const startDeadline = Date.now() + NAV_START_WAIT_MS;
   while (Date.now() < startDeadline && t.proc.navigations === b.navigations && !t.proc.newTab) await sleep(100);
   if (t.proc.newTab) {
@@ -1097,7 +1164,7 @@ async function typeInto(t: Target, req: BrowserActionRequest): Promise<BrowserAc
     throw new BrowserError(
       "password_field",
       409,
-      "Es un campo de contraseña: Lemo no escribe contraseñas. Pide al usuario que la escriba él.",
+      "Es un campo de contraseña: Lemo no escribe contraseñas. Usa la acción handoff para que el usuario inicie sesión él.",
     );
   }
   if (probe.kind === "select") {
@@ -1147,8 +1214,140 @@ async function travel(t: Target, delta: -1 | 1, req: BrowserActionRequest): Prom
   return readOut(t, 0, req.preview);
 }
 
+/** Pestañas de nivel superior, en el orden de browsingContext.getTree (ese orden es la numeración). */
+async function topLevelTabs(proc: FirefoxProcess): Promise<string[]> {
+  const tree = await proc.command("browsingContext.getTree", { maxDepth: 0 });
+  const list: unknown = isRecord(tree) ? tree.contexts : undefined;
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((c) =>
+    isRecord(c) && typeof c.context === "string" && c.parent == null ? [c.context] : [],
+  );
+}
+
+/** Pone una pestaña delante y la hace la actual de Lemo. */
+async function focusTab(t: Target, id: string): Promise<void> {
+  t.proc.context = id;
+  t.context = id;
+  await t.proc.command("browsingContext.activate", { context: id }).catch(() => undefined);
+}
+
+async function listTabs(t: Target, req: BrowserActionRequest): Promise<BrowserActionResponse> {
+  const ids = await topLevelTabs(t.proc);
+  const lines: string[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i] ?? "";
+    let url = "";
+    let title = "";
+    try {
+      const v = remoteStrings(await evaluate({ proc: t.proc, context: id }, PAGE_INFO_FN, []));
+      url = v[0] ?? "";
+      title = collapse(v[1] ?? "");
+    } catch {
+      // Una pestaña que no responde se lista sin datos.
+    }
+    const mark = id === t.context ? " (actual)" : "";
+    lines.push(`[${i + 1}] ${title || "(sin título)"} — ${url}${mark}`);
+  }
+  if (lines.length === 0) return finish(t, "No hay pestañas abiertas.", req.preview);
+  return finish(t, lines.join("\n"), req.preview);
+}
+
+async function newTab(t: Target, req: BrowserActionRequest): Promise<BrowserActionResponse> {
+  const count = (await topLevelTabs(t.proc)).length;
+  if (count >= BROWSER_MAX_TABS) {
+    throw badRequest(`Ya hay ${BROWSER_MAX_TABS} pestañas abiertas: cierra una con close_tab antes de abrir otra.`);
+  }
+  const created = await t.proc.command("browsingContext.create", { type: "tab" }, CMD_TIMEOUT_MS);
+  const id = isRecord(created) && typeof created.context === "string" ? created.context : undefined;
+  if (!id) throw unavailable("Firefox no pudo abrir una pestaña nueva.");
+  // La pestaña es nuestra: su evento de creación no es un enlace que haya que seguir.
+  t.proc.newTab = null;
+  await focusTab(t, id);
+  return openUrl(t, req);
+}
+
+async function switchTab(t: Target, req: BrowserActionRequest): Promise<BrowserActionResponse> {
+  const n = req.tab ?? 0;
+  const id = (await topLevelTabs(t.proc))[n - 1];
+  if (!id) throw badRequest(`No hay una pestaña [${n}]. Mira la lista con tabs.`);
+  await focusTab(t, id);
+  return readOut(t, 0, req.preview);
+}
+
+async function closeTab(t: Target, req: BrowserActionRequest): Promise<BrowserActionResponse> {
+  const ids = await topLevelTabs(t.proc);
+  if (ids.length <= 1) throw badRequest("No cierro la última pestaña: Firefox debe quedarse con una.");
+  const current = ids.indexOf(t.context);
+  const idx = req.tab !== undefined ? req.tab - 1 : current >= 0 ? current : 0;
+  const target = ids[idx];
+  if (target === undefined) throw badRequest(`No hay una pestaña [${req.tab ?? 0}]. Mira la lista con tabs.`);
+  await t.proc.command("browsingContext.close", { context: target, promptUnload: false }, CMD_TIMEOUT_MS);
+  if (target !== t.context) return finish(t, `Cerré la pestaña [${idx + 1}].`, req.preview);
+  // Se cerró la actual: pasa a la anterior (o a la siguiente si era la primera) y se lee.
+  const next = idx > 0 ? ids[idx - 1] : ids[idx + 1];
+  if (next === undefined) throw unavailable(CLOSED_MESSAGE);
+  await focusTab(t, next);
+  return readOut(t, 0, req.preview);
+}
+
+/** Cookies del navegador para la descarga: las de la pestaña; si Firefox no las da, ninguna. */
+async function readCookies(t: Target): Promise<BrowserCookie[]> {
+  try {
+    return cookiesFromBidi(await t.proc.command("storage.getCookies", { partition: { type: "context", context: t.context } }));
+  } catch {
+    try {
+      return cookiesFromBidi(await t.proc.command("storage.getCookies", {}));
+    } catch {
+      return [];
+    }
+  }
+}
+
+/**
+ * Descarga el archivo de un enlace (ref) o de una dirección (url) con Node, como lo haría el navegador:
+ * mismas cookies (de la pestaña), agente de usuario de Firefox y Referer la página actual.
+ */
+async function downloadFile(t: Target, req: BrowserActionRequest): Promise<BrowserActionResponse> {
+  let href = req.url ?? "";
+  if (req.ref !== undefined) {
+    const sharedId = await locate(t, req.ref);
+    href = remoteString(await evaluate(t, HREF_FN, [{ sharedId }])) ?? "";
+    if (!href) throw badRequest(`El elemento [${req.ref}] no es un enlace: indícalo con su dirección («url»).`);
+  }
+  const source = new URL(parseUrl(href, "Falta la dirección («url») del archivo."));
+  const page = await pageInfo(t);
+  const userAgent = remoteString(await evaluate(t, USER_AGENT_FN, [])) ?? FALLBACK_USER_AGENT;
+  const cookies = await readCookies(t);
+  let file: DownloadedFile;
+  try {
+    file = await downloadToFolder({
+      url: source,
+      referer: /^https?:\/\//i.test(page.url) ? page.url : undefined,
+      userAgent,
+      cookies,
+      dir: browserDownloadDir(),
+    });
+  } catch (err) {
+    if (err instanceof DownloadError) throw new BrowserError("download_failed", 502, err.message);
+    throw err;
+  }
+  const out = await finish(t, `Descarga lista: ${file.name}.`, req.preview, page);
+  out.downloads = [file];
+  return out;
+}
+
 async function perform(t: Target, req: BrowserActionRequest): Promise<BrowserActionResponse> {
   switch (req.action) {
+    case "download":
+      return downloadFile(t, req);
+    case "tabs":
+      return listTabs(t, req);
+    case "new_tab":
+      return newTab(t, req);
+    case "switch_tab":
+      return switchTab(t, req);
+    case "close_tab":
+      return closeTab(t, req);
     case "open":
       return openUrl(t, req);
     case "read":
@@ -1253,7 +1452,7 @@ export class HostBrowser {
     if (!bin) throw unavailable("No encuentro Firefox en el host (instala firefox-esr).");
     const profile = join(this.opts.paths.home, "browser", "profile");
     ensureDir(profile);
-    await writeFileAtomic(join(profile, "user.js"), userJs());
+    await writeFileAtomic(join(profile, "user.js"), userJs(browserDownloadDir()));
     const started = await startFirefox(bin, profile, x11Env(settings));
     let ws: WebSocket;
     try {

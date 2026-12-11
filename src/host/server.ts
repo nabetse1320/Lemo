@@ -5,6 +5,7 @@ import { connect, type Socket } from "node:net";
 import { timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import type { Duplex } from "node:stream";
+import { realpath } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import {
   AGENT_SSE_PING_MS,
@@ -29,6 +30,7 @@ import {
 } from "../shared/host-protocol";
 import { BrainError, type AgentSubscription, type IBrain } from "./brain/types";
 import {
+  isInside,
   openForDownload,
   resolveForTransfer,
   runExec,
@@ -48,10 +50,11 @@ import {
   savePairCode,
   sha256,
 } from "./pairing";
-import { lanAddresses, readScreenSettings, readVncPort, type HostContext, type HostPaths } from "./setup";
+import { lanAddresses, readScreenSettings, readToolsEnabled, readVncPort, type HostContext, type HostPaths } from "./setup";
 import type { HostStorage, RecordCollection } from "./storage";
 import { parseActionBody, ScreenController, ScreenError, screenErrorStatus } from "./screen";
 import { BrowserError, HostBrowser, parseBrowserRequest } from "./browser";
+import { browserDownloadDir } from "./browser-downloads";
 import { execContextFor, fsContextFor, hostFlavor, requireToolsEnabled, toolsInfo } from "./tools";
 import { describeError, HOST_VERSION, HostError, isRecord, log, logError, SerialQueue } from "./util";
 
@@ -786,10 +789,24 @@ export function startServer(deps: ServerDeps): Promise<Server> {
   /** Descarga en streaming: bytes crudos. Los errores anteriores a la cabecera salen como JSON. */
   async function handleDownload(deps: ServerDeps, req: IncomingMessage, res: ServerResponse, url: URL): Promise<number> {
     authenticate(deps, req);
-    const workspace = requireToolsEnabled(deps.ctx.paths);
     const raw = url.searchParams.get("path");
     if (!raw) throw new ToolError("bad_request", "Falta el parámetro «path».");
-    const abs = resolveForTransfer(raw, { workspace, home: homedir(), flavor: hostFlavor() });
+    let abs: string;
+    if (readToolsEnabled(deps.ctx.paths)) {
+      const workspace = requireToolsEnabled(deps.ctx.paths);
+      abs = resolveForTransfer(raw, { workspace, home: homedir(), flavor: hostFlavor() });
+    } else {
+      // Sin herramientas, solo se descargan los archivos de la carpeta de descargas del navegador (Lemo).
+      abs = resolveForTransfer(raw, { workspace: browserDownloadDir(), home: homedir(), flavor: hostFlavor() });
+      const real = await insideBrowserDownloads(abs);
+      if (!real) {
+        throw new ToolError(
+          "tools_disabled",
+          "Las herramientas están desactivadas en este host. Un administrador debe ejecutar «lemo-host tools on».",
+        );
+      }
+      abs = real;
+    }
     const { size, stream } = await openForDownload(abs);
     res.writeHead(200, {
       "Content-Type": "application/octet-stream",
@@ -800,6 +817,20 @@ export function startServer(deps: ServerDeps): Promise<Server> {
     log(`Descarga: ${abs} (${size} bytes).`);
     await pipeline(stream, res).catch(() => undefined);
     return 200;
+  }
+
+  /**
+   * Ruta real del archivo si está dentro de la carpeta de descargas del navegador (sigue enlaces
+   * simbólicos en ambos lados); undefined si no, o si no existe.
+   */
+  async function insideBrowserDownloads(abs: string): Promise<string | undefined> {
+    try {
+      const real = await realpath(abs);
+      const base = await realpath(browserDownloadDir());
+      return isInside(real, base, hostFlavor()) ? real : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** Subida en streaming: cuerpo crudo con Content-Length; no pasa por el lector JSON. */

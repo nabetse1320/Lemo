@@ -21,6 +21,8 @@ import {
   type ProviderId,
   type Session,
   type SessionTurn,
+  type ApprovalOptions,
+  HANDOFF_APPROVAL_TIMEOUT_MS,
   type Settings,
   type SharedFile,
 } from "../../shared/types";
@@ -128,6 +130,8 @@ interface PendingApproval {
   sessionId: string;
   summary: string;
   at: number;
+  /** handoff: el usuario tiene que hacer algo en el host (ver AssistantEvent approval_request). */
+  kind?: "handoff";
   timer: ReturnType<typeof setTimeout>;
   resolve: (allow: boolean) => void;
 }
@@ -225,7 +229,13 @@ export class Brain implements IBrain, TaskRunner {
       ...(account ? { account } : {}),
       ...(configured ? {} : { reason: `Conecta el portátil a ${getProvider(provider).label} desde Lemo en tu PC.` }),
       busy: [...this.running],
-      approvals: [...this.pending.values()].map((p) => ({ id: p.id, sessionId: p.sessionId, summary: p.summary, at: p.at })),
+      approvals: [...this.pending.values()].map((p) => ({
+        id: p.id,
+        sessionId: p.sessionId,
+        summary: p.summary,
+        at: p.at,
+        ...(p.kind ? { kind: p.kind } : {}),
+      })),
     };
   }
 
@@ -497,7 +507,8 @@ export class Brain implements IBrain, TaskRunner {
     const browser = new HostBrowserTool({
       getSettings: () => this.config.effectiveSettings(),
       host,
-      requestApproval: (summary) => this.requestApproval(sessionId, summary),
+      requestApproval: (summary, opts) => this.requestApproval(sessionId, summary, opts),
+      shareFile: (file: SharedFile) => emit({ type: "file_shared", file }),
       emit,
     });
     // Aviso al móvil desde la herramienta notify_user: marca la ejecución de la tarea (si la hay).
@@ -509,7 +520,7 @@ export class Brain implements IBrain, TaskRunner {
       getSettings: () => this.config.effectiveSettings(),
       computer: screen,
       emit,
-      requestApproval: (summary) => this.requestApproval(sessionId, summary),
+      requestApproval: (summary, opts) => this.requestApproval(sessionId, summary, opts),
       onWorkingChange: () => undefined,
       getCredentials: (provider: ProviderId) => getCredentials(this.config, provider),
       memory: this.memory,
@@ -607,15 +618,17 @@ export class Brain implements IBrain, TaskRunner {
     conv.screen.dispose();
   }
 
-  private requestApproval(sessionId: string, summary: string): Promise<boolean> {
+  private requestApproval(sessionId: string, summary: string, opts?: ApprovalOptions): Promise<boolean> {
     if (this.disposed) return Promise.resolve(false);
     const id = randomBytes(9).toString("base64url");
+    const kind = opts?.kind;
     return new Promise<boolean>((resolve) => {
+      // Un handoff espera a que el usuario haga algo en el host, aunque no haya nadie mirando: más tiempo.
       const timer = setTimeout(() => {
         this.settle(id, false);
-      }, this.approvalTimeoutMs);
-      this.pending.set(id, { id, sessionId, summary, at: Date.now(), timer, resolve });
-      this.events.publish(sessionId, { type: "approval_request", id, summary });
+      }, kind === "handoff" ? HANDOFF_APPROVAL_TIMEOUT_MS : this.approvalTimeoutMs);
+      this.pending.set(id, { id, sessionId, summary, at: Date.now(), timer, resolve, ...(kind ? { kind } : {}) });
+      this.events.publish(sessionId, { type: "approval_request", id, summary, ...(kind ? { kind } : {}) });
     });
   }
 

@@ -8,8 +8,10 @@ import {
   type BrowserActionRequest,
   type BrowserKey,
 } from "../../shared/host-protocol";
-import type { AssistantEvent, Settings } from "../../shared/types";
+import { randomBytes } from "node:crypto";
+import type { AssistantEvent, RequestApproval, Settings, SharedFile } from "../../shared/types";
 import { HostAbortedError, type HostClient } from "../host/client";
+import { fmtSize } from "../hands/hands";
 
 /** Aprobación compartida por las llamadas de una misma petición (como `approved` del computer use). */
 export interface BrowserApproval {
@@ -21,7 +23,7 @@ export interface IBrowser {
   isAvailable(): boolean;
   /** Sección «## Navegador del portátil» del prompt de sistema. */
   promptSection(): string;
-  /** Etiqueta para la línea de estado: "Abriendo example.com", "Leyendo la página", "Haciendo clic en [12]", "Escribiendo en [3]", "Pulsando Enter", "Bajando la página", "Volviendo atrás", "Adelante". */
+  /** Etiqueta para la línea de estado: "Abriendo example.com", "Leyendo la página", "Haciendo clic en [12]", "Escribiendo en [3]", "Pulsando Enter", "Bajando la página", "Volviendo atrás", "Adelante", "Descargando", "Mirando las pestañas"… */
   describe(input: Record<string, unknown>): string;
   /** Ejecuta una llamada. Nunca lanza: errores con isError. */
   run(input: Record<string, unknown>, signal: AbortSignal, approval: BrowserApproval): Promise<{ text: string; isError: boolean }>;
@@ -33,8 +35,10 @@ export interface HostBrowserToolDeps {
     getClient: () => HostClient | null;
     hostName: () => string | undefined;
   };
-  /** Pide permiso al usuario (tarjeta de aprobación del chat). Resuelve true/false. */
-  requestApproval: (summary: string) => Promise<boolean>;
+  /** Pide permiso al usuario (tarjeta de aprobación del chat). Resuelve true/false. handoff: el usuario hace algo en el host. */
+  requestApproval: RequestApproval;
+  /** Comparte en el chat un archivo descargado en el host (como hands al usar share). */
+  shareFile: (file: SharedFile) => void;
   /** Para emitir remote_screen (la vista previa de la página del host). */
   emit: (e: AssistantEvent) => void;
 }
@@ -48,6 +52,10 @@ const APPROVAL_ACTIONS: ReadonlySet<string> = new Set(["click", "type", "key"]);
 const BROWSER_ACTION_SET: ReadonlySet<string> = new Set<string>(BROWSER_ACTIONS);
 const BROWSER_KEY_SET: ReadonlySet<string> = new Set<string>(BROWSER_KEYS);
 
+/** Longitud máxima de la frase de un handoff en la tarjeta de aprobación. */
+const HANDOFF_TEXT_MAX = 300;
+const HANDOFF_HINT = "Hazlo en la pantalla del portátil (o con «Tomar el control» desde el PC) y pulsa «Ya terminé».";
+
 const PROMPT_SECTION = [
   "## Navegador del portátil",
   "Tienes un navegador Firefox propio en el portátil del usuario (herramienta browser). Úsalo para todo lo que sea web " +
@@ -55,8 +63,12 @@ const PROMPT_SECTION = [
     "El usuario lo ve en la pantalla del portátil.",
   "- Empieza con open; para buscar usa https://html.duckduckgo.com/html/?q=<búsqueda>. Los elementos de la página llevan " +
     "números [n] para click y type; vuelve a leer (read) tras cambios grandes.",
-  "- Nunca escribas contraseñas ni datos de pago. Si una página pide iniciar sesión, pide al usuario que lo haga él " +
-    "(en el portátil o con «Tomar el control del portátil») y espera; la sesión queda guardada en ese navegador.",
+  "- Descargas: download (ref de un enlace o url) baja el archivo y lo comparte solo en el chat; si un clic descarga " +
+    "algo, también se comparte. No necesitas otra herramienta para compartirlo.",
+  "- Pestañas: tabs las lista; new_tab abre una nueva (máximo 8); switch_tab y close_tab cambian o cierran una.",
+  "- Inicios de sesión, captchas, códigos de verificación o cualquier cosa que exija al usuario: usa handoff con text " +
+    "(qué debe hacer, p. ej. «Inicia sesión en Amazon») y espera. Nunca pidas contraseñas ni códigos en el chat, " +
+    "nunca escribas contraseñas ni datos de pago.",
   "- Antes de enviar, comprar, publicar o borrar algo en una web, confírmalo con el usuario.",
 ].join("\n");
 
@@ -100,6 +112,8 @@ function toRequest(input: Record<string, unknown>): BrowserActionRequest | strin
   if (direction === "up" || direction === "down") req.direction = direction;
   const offset = int(input, "offset", 0);
   if (offset !== undefined) req.offset = offset;
+  const tab = int(input, "tab", 1);
+  if (tab !== undefined) req.tab = tab;
   return req;
 }
 
@@ -141,6 +155,20 @@ export class HostBrowserTool implements IBrowser {
         return "Volviendo atrás";
       case "forward":
         return "Adelante";
+      case "download":
+        return "Descargando un archivo";
+      case "tabs":
+        return "Mirando las pestañas";
+      case "new_tab": {
+        const url = str(input, "url");
+        return url ? `Abriendo ${hostOf(url)} en una pestaña nueva` : "Abriendo una pestaña nueva";
+      }
+      case "switch_tab":
+        return "Cambiando de pestaña";
+      case "close_tab":
+        return "Cerrando una pestaña";
+      case "handoff":
+        return "Esperando a que el usuario termine";
       default:
         return "Usando el navegador";
     }
@@ -165,6 +193,7 @@ export class HostBrowserTool implements IBrowser {
     signal: AbortSignal,
     approval: BrowserApproval,
   ): Promise<{ text: string; isError: boolean }> {
+    if (input.action === "handoff") return this.handoff(input, signal);
     const req = toRequest(input);
     if (typeof req === "string") return { text: req, isError: true };
     const client = this.deps.host.getClient();
@@ -187,6 +216,36 @@ export class HostBrowserTool implements IBrowser {
         height: res.preview.height,
       });
     }
-    return { text: res.text, isError: false };
+    let text = res.text;
+    const shared = (res.downloads ?? []).map((d) => {
+      this.deps.shareFile({
+        id: randomBytes(12).toString("base64url"),
+        name: d.name,
+        size: d.size,
+        machine: "host",
+        path: d.path,
+        hostName: this.deps.host.hostName() ?? DEFAULT_HOST_NAME,
+      });
+      return `Descargué ${d.name} (${fmtSize(d.size)}) y lo compartí en el chat.`;
+    });
+    if (shared.length > 0) text = [text, ...shared].join("\n");
+    return { text, isError: false };
+  }
+
+  /**
+   * El usuario tiene que hacer algo en el host (iniciar sesión, un captcha…). No llama al host: pide al
+   * usuario que pulse «Ya terminé» (o «Cancelar») en la tarjeta del chat.
+   */
+  private async handoff(input: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string; isError: boolean }> {
+    if (!this.deps.host.getClient()) return { text: NO_HOST_TEXT, isError: true };
+    const what = (str(input, "text") ?? "").replace(/\s+/g, " ").trim();
+    if (what === "") return { text: "Falta «text»: di qué debe hacer el usuario.", isError: true };
+    if (signal.aborted) return { text: ABORTED_TEXT, isError: true };
+    const first = what.length > HANDOFF_TEXT_MAX ? what.slice(0, HANDOFF_TEXT_MAX) + "…" : what;
+    const done = await this.deps.requestApproval([first, HANDOFF_HINT].join("\n"), { kind: "handoff" });
+    return {
+      text: done ? "El usuario terminó; sigue." : "El usuario no lo hizo; no sigas con eso y explícaselo.",
+      isError: false,
+    };
   }
 }

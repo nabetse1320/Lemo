@@ -777,6 +777,30 @@ select {
   gap: 8px;
 }
 
+/* Petición de ayuda (iniciar sesión, captcha…): «Tomar el control» a la izquierda, el detalle como texto. */
+.approval-actions .approval-control {
+  margin-right: auto;
+}
+
+.approval.is-handoff {
+  background: rgba(255, 184, 77, 0.16);
+  border-color: rgba(214, 140, 31, 0.4);
+}
+
+.approval.is-handoff .approval-text {
+  font-weight: 600;
+}
+
+.approval.is-handoff .approval-detail {
+  padding: 0;
+  max-height: none;
+  font-family: inherit;
+  font-size: 12.5px;
+  color: var(--muted);
+  background: none;
+  border: 0;
+}
+
 .input-row {
   display: flex;
   align-items: flex-end;

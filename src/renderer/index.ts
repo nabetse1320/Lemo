@@ -207,7 +207,7 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       else if (settings?.voice) speakReply(e.text, settings);
       break;
     case "approval_request":
-      chat.showApproval(e.id, e.summary);
+      chat.showApproval(e.id, e.summary, e.kind);
       call.onApprovalRequested();
       break;
     case "file_shared":

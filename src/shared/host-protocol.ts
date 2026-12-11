@@ -384,8 +384,8 @@ export interface BrainStatus {
   reason?: string;
   /** Conversaciones que están respondiendo ahora. */
   busy: string[];
-  /** Permisos pendientes (para mostrarlos al abrir la app). */
-  approvals: Array<{ id: string; sessionId: string; summary: string; at: number }>;
+  /** Permisos pendientes (para mostrarlos al abrir la app). kind handoff: el usuario tiene que hacer algo en el host. */
+  approvals: Array<{ id: string; sessionId: string; summary: string; at: number; kind?: "handoff" }>;
 }
 
 export interface PairCodeResponse {
@@ -526,7 +526,11 @@ export interface VncInfo {
 //   503 browser_unavailable no hay Firefox o no arranca (sin sesión gráfica…).
 //   400 bad_request         acción o argumentos no válidos.
 //   409 ref_not_found       ese número de elemento ya no existe: hay que volver a leer la página.
-//   409 password_field      type sobre un campo de contraseña: Lemo nunca escribe contraseñas.
+//   409 password_field      type sobre un campo de contraseña: Lemo nunca escribe contraseñas (hay que usar handoff).
+//   400 bad_request         también: no hay una pestaña con ese número, o ya hay 8 pestañas abiertas,
+//                           o se intenta cerrar la última.
+//   502 download_failed     la descarga directa (download) falló: el servidor respondió un error, demasiado
+//                           grande, sin red, etc. El mensaje en español dice el motivo.
 //
 // Lectura de la página (texto para el modelo), p. ej.:
 //   Página: Example Domain
@@ -544,7 +548,10 @@ export interface VncInfo {
 
 export const BROWSER_ACTION_PATH = "/v1/browser/action";
 
-export const BROWSER_ACTIONS = ["open", "read", "click", "type", "key", "scroll", "back", "forward"] as const;
+export const BROWSER_ACTIONS = [
+  "open", "read", "click", "type", "key", "scroll", "back", "forward",
+  "download", "tabs", "new_tab", "switch_tab", "close_tab",
+] as const;
 export type BrowserActionName = (typeof BROWSER_ACTIONS)[number];
 
 /** Teclas que acepta la acción key. */
@@ -559,14 +566,16 @@ export type BrowserKey = (typeof BROWSER_KEYS)[number];
 export const BROWSER_MAX_TEXT = 12_000;
 /** Firefox se cierra tras este tiempo sin acciones. */
 export const BROWSER_IDLE_MS = 30 * 60_000;
+/** Pestañas (de nivel superior) abiertas como máximo; new_tab por encima de esto da error. */
+export const BROWSER_MAX_TABS = 8;
 /** Lado mayor de la vista previa (JPEG). */
 export const BROWSER_PREVIEW_MAX_SIDE = 1024;
 
 export interface BrowserActionRequest {
   action: BrowserActionName;
-  /** open: dirección. Sin esquema se antepone https:// («example.com» → https://example.com). */
+  /** open, new_tab, download: dirección. Sin esquema se antepone https:// («example.com» → https://example.com). download solo acepta http y https. */
   url?: string;
-  /** click / type: número del elemento en la última lectura ([12] → 12). */
+  /** click / type / download: número del elemento en la última lectura ([12] → 12). download: el enlace (su dirección). */
   ref?: number;
   /** type: texto que REEMPLAZA el contenido del campo (máx. 5000 caracteres). */
   text?: string;
@@ -578,6 +587,8 @@ export interface BrowserActionRequest {
   direction?: "up" | "down";
   /** read: carácter desde el que seguir en páginas largas (lo indica la lectura anterior). */
   offset?: number;
+  /** switch_tab: número de pestaña de la última lista (tabs). close_tab: número; si falta, la pestaña actual. */
+  tab?: number;
   /** true: la respuesta trae una captura de la página (vista previa para el usuario, no para el modelo). */
   preview?: boolean;
 }
@@ -590,6 +601,14 @@ export interface BrowserActionRequest {
  * - type sin submit: «Escrito en [n].».
  * - scroll: «Bajé la página.» / «Subí la página.» y, si ya estaba al final/principio, lo dice.
  * - read: la lectura desde `offset`.
+ * - download: «Descarga lista: <nombre>.» (no lee la página). El archivo va en `downloads`.
+ *   click / type con submit / key: si además empezó una descarga, el texto es el de siempre y `downloads`
+ *   trae el archivo (espera hasta 20 s, o más si sigue bajando, máximo 2 min).
+ * - tabs: «[n] Título — url» por línea, con «(actual)» en la pestaña en uso. Numeración = orden de
+ *   browsingContext.getTree (solo pestañas de nivel superior).
+ * - new_tab: abre url en una pestaña nueva, la hace la actual y devuelve la lectura completa.
+ * - switch_tab: pasa a la pestaña `tab` y devuelve su lectura completa.
+ * - close_tab: cierra `tab` (o la actual; tras cerrar la actual pasa a la anterior y la lee). Nunca cierra la última.
  */
 export interface BrowserActionResponse {
   text: string;
@@ -598,6 +617,12 @@ export interface BrowserActionResponse {
   title: string;
   /** Solo si preview: captura de la zona visible tal cual (JPEG, sin reescalar); width y height son su tamaño real en píxeles. */
   preview?: { data: string; mediaType: "image/jpeg"; width: number; height: number };
+  /**
+   * Archivos que se descargaron con esta acción: download, o click / type con submit / key que
+   * empezaron una descarga (se detectan en la carpeta de descargas de Lemo). Rutas absolutas en el host.
+   * El archivo ya está completo y no se borra: el engine lo comparte en el chat.
+   */
+  downloads?: Array<{ path: string; name: string; size: number }>;
 }
 
 // ======================================================================================

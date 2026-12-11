@@ -61,7 +61,7 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
                     showNotice(live.sessionId, event)
                 }
             is AgentEvent.ApprovalRequest ->
-                if (!repo.isForeground) showApproval(live.sessionId, event.id, event.summary)
+                if (!repo.isForeground) showApproval(live.sessionId, event.id, event.summary, event.kind == "handoff")
             // Resuelto en cualquier sitio (también en la app): el aviso ya no hace falta.
             is AgentEvent.ApprovalResolved -> cancelApproval(app, event.id)
             else -> Unit
@@ -83,17 +83,19 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
         post(TAG_NOTICE + event.id, NOTICE_ID, notification)
     }
 
-    private fun showApproval(sessionId: String, id: String, summary: String) {
+    private fun showApproval(sessionId: String, id: String, summary: String, handoff: Boolean = false) {
         if (!canPost() || !markSeen(TAG_APPROVAL + id)) return
         val text = summary.ifBlank { "Toca para responder en Lemo." }
+        // Petición de ayuda (iniciar sesión, captcha…): otro título y «Ya terminé» / «Cancelar».
+        val title = if (handoff) TITLE_HANDOFF else TITLE_APPROVAL
         // En la pantalla de bloqueo solo se ve el título genérico, no el texto del permiso.
         val genericVersion = NotificationCompat.Builder(app, LemoChannels.ALERTS)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(TITLE_APPROVAL)
+            .setContentTitle(title)
             .build()
         val notification = NotificationCompat.Builder(app, LemoChannels.ALERTS)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(TITLE_APPROVAL)
+            .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -102,8 +104,8 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(genericVersion)
             .setContentIntent(openAppIntent(sessionId))
-            .addAction(0, "Permitir", answerIntent(id, allow = true))
-            .addAction(0, "No", answerIntent(id, allow = false))
+            .addAction(0, if (handoff) "Ya terminé" else "Permitir", answerIntent(id, allow = true))
+            .addAction(0, if (handoff) "Cancelar" else "No", answerIntent(id, allow = false))
             .build()
         post(TAG_APPROVAL + id, APPROVAL_NOTIFICATION_ID, notification)
     }
@@ -173,6 +175,7 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
         private const val TAG_NOTICE = "notice:"
         private const val TAG_APPROVAL = "approval:"
         private const val TITLE_APPROVAL = "Lemo necesita permiso"
+        private const val TITLE_HANDOFF = "Lemo necesita tu ayuda"
 
         /** Quita el aviso de un permiso (respondido, resuelto o ya no pendiente). */
         fun cancelApproval(context: Context, id: String) {

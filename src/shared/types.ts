@@ -440,6 +440,18 @@ export type HandsApprovalPc = "all" | "changes" | "none";
 export type ScreenTarget = "host" | "pc";
 export type HandsApprovalHost = "standard" | "outside" | "none";
 
+/** Opciones de una petición de permiso (ver AssistantEvent approval_request). */
+export interface ApprovalOptions {
+  /** handoff: el usuario debe hacer algo en el host y avisar («Ya terminé»); espera más tiempo. */
+  kind?: "handoff";
+}
+
+/** Pide permiso al usuario en el chat. Resuelve true si lo concede; false si lo rechaza o caduca. */
+export type RequestApproval = (summary: string, opts?: ApprovalOptions) => Promise<boolean>;
+
+/** Un «handoff» (el usuario hace algo en el host) espera hasta 15 minutos antes de darse por cancelado. */
+export const HANDOFF_APPROVAL_TIMEOUT_MS = 15 * 60_000;
+
 /** Archivo que Lemo compartió en el chat (herramienta files, acción share). */
 export interface SharedFile {
   /** Id aleatorio; solo sirve para descargar este archivo durante la sesión de la app. */
@@ -510,7 +522,12 @@ export type AssistantEvent =
   /** Fin de la respuesta completa a un mensaje del usuario. `text` es todo el texto visible. */
   | { type: "message_done"; text: string }
   /** Lemo pide permiso para controlar mouse/teclado. Responder con respondApproval(id, ...). */
-  | { type: "approval_request"; id: string; summary: string }
+  /**
+   * Lemo pide permiso (o pide que el usuario haga algo). kind "handoff": el usuario tiene que hacer
+   * algo en la pantalla del host (iniciar sesión, resolver un captcha…); la UI muestra «Ya terminé» y
+   * «Cancelar» en vez de «Permitir». Sin kind, es un permiso normal.
+   */
+  | { type: "approval_request"; id: string; summary: string; kind?: "handoff" }
   /**
    * Nueva captura de la pantalla del HOST tomada por Lemo (no se emite para este PC): el chat
    * muestra una miniatura en vivo mientras trabaja. dataUrl = "data:image/jpeg;base64,…".

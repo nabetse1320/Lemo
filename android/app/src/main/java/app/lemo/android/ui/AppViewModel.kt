@@ -554,7 +554,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             AgentEvent.Resumed -> refreshAll()
             is AgentEvent.SessionUpdated -> onSessionUpdated(event.session)
             is AgentEvent.ApprovalRequest -> _approvals.update {
-                it + (event.id to PendingApproval(event.id, live.sessionId, event.summary, System.currentTimeMillis()))
+                it + (event.id to PendingApproval(event.id, live.sessionId, event.summary, System.currentTimeMillis(), event.kind))
             }
             is AgentEvent.ApprovalResolved -> _approvals.update { it - event.id }
             // Los avisos y los cambios de tareas no van al chat (los avisos los muestra el sistema).
