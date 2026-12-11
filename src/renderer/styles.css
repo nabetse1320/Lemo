@@ -1098,6 +1098,33 @@ select {
   color: var(--ink);
 }
 
+/* La lista desplegable es nativa y no admite fondos translúcidos: sin esto sale gris con texto claro. */
+.settings-form select option,
+.settings-form select optgroup {
+  background-color: #ffffff;
+  color: #0f1b2a;
+}
+
+.settings-form select option:checked,
+.settings-form select option:hover {
+  background-color: #e9ddff;
+  color: #0f1b2a;
+}
+
+@media (prefers-color-scheme: dark) {
+  .settings-form select option,
+  .settings-form select optgroup {
+    background-color: #1d222b;
+    color: #e8f0fa;
+  }
+
+  .settings-form select option:checked,
+  .settings-form select option:hover {
+    background-color: #4a2f8f;
+    color: #ffffff;
+  }
+}
+
 .hint-row {
   display: flex;
   align-items: flex-start;
