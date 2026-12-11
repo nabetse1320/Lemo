@@ -837,11 +837,11 @@ export class SettingsPanel {
     );
     this.historyInput = document.createElement("input");
     this.historyInput.id = "lemo-history";
-    const historyRow = checkbox(this.historyInput, "Guardar mis conversaciones en este equipo");
+    const historyRow = checkbox(this.historyInput, "Guardar el historial de conversaciones");
     const historyNote = make(
       "p",
       "hint",
-      "Se guardan cifradas, solo el texto (nunca capturas de pantalla). Las ves con el botón ☰ del chat.",
+      "Se guardan cifradas, solo el texto (nunca capturas de pantalla), donde elijas arriba en «Dónde se guardan». Las ves con el botón ☰ del chat. Si lo desactivas, no se guardan en ningún sitio: al empezar otra conversación, la anterior se pierde.",
     );
 
     const aiPanel = this.panel(
