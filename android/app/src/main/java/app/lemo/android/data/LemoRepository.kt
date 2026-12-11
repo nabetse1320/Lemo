@@ -1,0 +1,342 @@
+package app.lemo.android.data
+
+import android.content.Context
+import android.os.Build
+import app.lemo.android.LemoApp
+import app.lemo.android.files.FileDownloader
+import app.lemo.android.files.SavedFile
+import app.lemo.android.net.LemoApi
+import app.lemo.android.net.LemoConnection
+import app.lemo.android.net.LemoException
+import app.lemo.android.net.PinnedTrustManager
+import app.lemo.android.net.ProbeTrustManager
+import app.lemo.android.net.newHostClient
+import app.lemo.android.protocol.AgentEvent
+import app.lemo.android.protocol.BrainStatus
+import app.lemo.android.protocol.EventCursor
+import app.lemo.android.protocol.HOST_PROTOCOL_VERSION
+import app.lemo.android.protocol.HostAddress
+import app.lemo.android.protocol.LemoJson
+import app.lemo.android.protocol.PairRequest
+import app.lemo.android.protocol.ReconnectBackoff
+import app.lemo.android.protocol.SessionDetail
+import app.lemo.android.protocol.SessionSummary
+import app.lemo.android.protocol.SharedFile
+import app.lemo.android.protocol.parseAgentEvent
+import app.lemo.android.protocol.parseEnvelope
+import app.lemo.android.protocol.normalizePairCode
+import app.lemo.android.protocol.AgentEnvelope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.sse.EventSource
+import okhttp3.sse.EventSourceListener
+import okhttp3.sse.EventSources
+import java.util.concurrent.TimeUnit
+
+/** Evento del host ya tipado, con la conversación a la que pertenece ("" = global). */
+data class LiveEvent(val sessionId: String, val event: AgentEvent)
+
+/** Estado de la conexión SSE, para mostrarlo en la lista de conversaciones. */
+sealed interface LinkState {
+    /** La app está en segundo plano o no hay portátil emparejado. */
+    data object Stopped : LinkState
+    data object Connecting : LinkState
+    data object Live : LinkState
+
+    /** Sin conexión: se reintenta dentro de `seconds` segundos. */
+    data class Retrying(val seconds: Int) : LinkState
+}
+
+/** Resultado del sondeo: dirección, nombre y huella del certificado que se mostró al usuario. */
+data class ProbeResult(val address: HostAddress, val hostName: String, val fingerprint: String)
+
+/**
+ * Único punto de acceso a Lemo Host: emparejamiento, llamadas REST y el flujo SSE de eventos.
+ * Guarda la configuración cifrada (token y huella) y mantiene una sola conexión de eventos.
+ */
+class LemoRepository(context: Context, private val scope: CoroutineScope) {
+    private val appContext = context.applicationContext
+    private val store = SecureStore(appContext)
+    private val downloader = FileDownloader(appContext)
+
+    private val _config = MutableStateFlow(loadConfig())
+
+    /** Configuración de emparejamiento; null si no hay portátil emparejado. */
+    val config: StateFlow<HostConfig?> = _config.asStateFlow()
+
+    private val _link = MutableStateFlow<LinkState>(LinkState.Stopped)
+    val link: StateFlow<LinkState> = _link.asStateFlow()
+
+    private val _events = MutableSharedFlow<LiveEvent>(
+        extraBufferCapacity = 512,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /** Eventos del host en orden. Un Resync/Resumed indica que hay que recargar. */
+    val events: SharedFlow<LiveEvent> = _events.asSharedFlow()
+
+    private val cursor = EventCursor()
+    private var foreground = false
+    private var running = false
+    private var source: EventSource? = null
+    private var retryJob: Job? = null
+    private var attempt = 0
+
+    /** Clientes con el pin de la huella ya usada (se reutilizan para la conexión keep-alive). */
+    private var clientCache: Pair<String, OkHttpClient>? = null
+
+    // ---------- Emparejamiento ----------
+
+    /** Sondeo sin confianza previa: obtiene la huella para que el usuario la compare. */
+    suspend fun probe(address: HostAddress): ProbeResult = withContext(Dispatchers.IO) {
+        val trust = ProbeTrustManager()
+        val client = newHostClient(trust, readTimeoutMs = 15_000L)
+        val ping = try {
+            LemoApi.ping(LemoConnection(address.baseUrl, null, client))
+        } finally {
+            // El cliente del sondeo es de un solo uso: se cierran sus conexiones.
+            client.connectionPool.evictAll()
+        }
+        if (ping.app != "lemo-host") {
+            throw LemoException("Esa dirección no parece ser Lemo Host.")
+        }
+        if (ping.protocol > HOST_PROTOCOL_VERSION) {
+            throw LemoException("Lemo Host es más nuevo que esta app. Actualiza Lemo para Android.")
+        }
+        val fingerprint = trust.fingerprint
+            ?: throw LemoException("No se pudo leer el certificado del portátil.")
+        ProbeResult(address, ping.hostName, fingerprint)
+    }
+
+    /** Empareja con el código de un solo uso; guarda la configuración cifrada. */
+    suspend fun pair(probe: ProbeResult, code: String): HostConfig = withContext(Dispatchers.IO) {
+        val connection = LemoConnection(probe.address.baseUrl, null, pinnedClient(probe.fingerprint))
+        val response = LemoApi.pair(
+            connection,
+            PairRequest(code = normalizePairCode(code), deviceName = deviceName()),
+        )
+        val config = HostConfig(
+            address = probe.address.host,
+            port = probe.address.port,
+            token = response.token,
+            fingerprint = probe.fingerprint,
+            hostName = response.hostName.ifBlank { probe.hostName },
+            hostId = response.hostId,
+            deviceId = response.deviceId,
+        )
+        store.put(CONFIG_KEY, LemoJson.encodeToString(HostConfig.serializer(), config))
+        cursor.reset()
+        _config.value = config
+        startEvents()
+        config
+    }
+
+    /** Revoca el token en el host y borra la configuración local. */
+    suspend fun unpair() {
+        try {
+            authed { LemoApi.unpair(it) }
+        } catch (e: LemoException) {
+            // Si no hay red, se olvida igual en este móvil.
+        } finally {
+            forgetLocal()
+        }
+    }
+
+    // ---------- Llamadas REST (con token) ----------
+
+    suspend fun brainStatus(): BrainStatus = authed { LemoApi.brainStatus(it) }
+
+    suspend fun listSessions(): List<SessionSummary> = authed { LemoApi.listSessions(it) }
+
+    suspend fun getSession(id: String): SessionDetail = authed { LemoApi.getSession(it, id) }
+
+    suspend fun deleteSession(id: String) = authed { LemoApi.deleteSession(it, id, System.currentTimeMillis()) }
+
+    suspend fun sendMessage(sessionId: String?, text: String): String =
+        authed { LemoApi.send(it, sessionId, text) }
+
+    suspend fun stop(sessionId: String) = authed { LemoApi.stop(it, sessionId) }
+
+    suspend fun respondApproval(id: String, allow: Boolean) = authed { LemoApi.respondApproval(it, id, allow) }
+
+    /** Descarga un archivo compartido a Descargas (o a la carpeta privada en Android 8-9). */
+    suspend fun download(file: SharedFile, onProgress: (Float) -> Unit): SavedFile =
+        authed { downloader.download(it, file, onProgress) }
+
+    // ---------- Flujo de eventos (SSE) ----------
+
+    /** La app está en primer plano (true) o en segundo plano (false). Llamado desde LemoApp. */
+    fun setForeground(value: Boolean) {
+        foreground = value
+        if (value) startEvents() else stopEvents()
+    }
+
+    /** Abre el flujo de eventos si la app está en primer plano y hay portátil emparejado. */
+    private fun startEvents() {
+        if (running || !foreground || _config.value == null) return
+        running = true
+        attempt = 0
+        // Al volver a primer plano se refrescan permisos pendientes y la lista (llegan eventos perdidos).
+        _events.tryEmit(LiveEvent("", AgentEvent.Resumed))
+        connect()
+    }
+
+    /** Cierra el flujo (app en segundo plano). El cursor se conserva para reconectar después. */
+    fun stopEvents() {
+        running = false
+        retryJob?.cancel()
+        retryJob = null
+        source?.cancel()
+        source = null
+        _link.value = LinkState.Stopped
+    }
+
+    private fun connect() {
+        val config = _config.value ?: return
+        val connection = connectionFor(config)
+        val events = connection.client.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
+        val request = Request.Builder()
+            .url(connection.baseUrl + "/v1/agent/events" + cursor.query())
+            .header("Authorization", "Bearer ${config.token}")
+            .header("Accept", "text/event-stream")
+            .build()
+        _link.value = LinkState.Connecting
+        source = EventSources.createFactory(events).newEventSource(request, listener)
+    }
+
+    private val listener = object : EventSourceListener() {
+        override fun onOpen(eventSource: EventSource, response: Response) {
+            attempt = 0
+            _link.value = LinkState.Live
+        }
+
+        override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+            handleData(data)
+        }
+
+        override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+            source = null
+            if (response?.code == 401) {
+                forgetLocal()
+                return
+            }
+            if (running) scheduleReconnect()
+        }
+
+        override fun onClosed(eventSource: EventSource) {
+            source = null
+            if (running) scheduleReconnect()
+        }
+    }
+
+    /** Aplica un mensaje SSE: descarta duplicados y avisa de reinicios del host. */
+    internal fun handleData(data: String) {
+        val envelope: AgentEnvelope = try {
+            parseEnvelope(data)
+        } catch (e: Exception) {
+            return
+        }
+        when (cursor.accept(envelope)) {
+            EventCursor.Verdict.FRESH -> _events.tryEmit(
+                LiveEvent(envelope.sessionId, parseAgentEvent(envelope.event)),
+            )
+            EventCursor.Verdict.EPOCH_CHANGED -> _events.tryEmit(LiveEvent("", AgentEvent.Resync))
+            EventCursor.Verdict.DUPLICATE -> Unit
+        }
+    }
+
+    private fun scheduleReconnect() {
+        val delayMs = ReconnectBackoff.delayMs(attempt)
+        attempt++
+        _link.value = LinkState.Retrying(((delayMs + 999) / 1000).toInt())
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            delay(delayMs)
+            if (running) connect()
+        }
+    }
+
+    // ---------- Internos ----------
+
+    /** Ejecuta una llamada con el token; un 401 desemparejra este móvil. */
+    private suspend fun <T> authed(block: suspend (LemoConnection) -> T): T {
+        val config = _config.value
+            ?: throw LemoException("No estás emparejado con ningún portátil.", status = 401)
+        return try {
+            block(connectionFor(config))
+        } catch (e: LemoException) {
+            if (e.status == 401) forgetLocal()
+            throw e
+        }
+    }
+
+    private fun connectionFor(config: HostConfig): LemoConnection =
+        LemoConnection(config.baseUrl, config.token, pinnedClient(config.fingerprint))
+
+    @Synchronized
+    private fun pinnedClient(fingerprint: String): OkHttpClient {
+        clientCache?.takeIf { it.first == fingerprint }?.let { return it.second }
+        val client = newHostClient(PinnedTrustManager(fingerprint))
+        clientCache = fingerprint to client
+        return client
+    }
+
+    /** Borra la configuración local y para el flujo de eventos. */
+    private fun forgetLocal() {
+        stopEvents()
+        store.remove(CONFIG_KEY)
+        cursor.reset()
+        clientCache = null
+        _config.value = null
+    }
+
+    private fun loadConfig(): HostConfig? {
+        val raw = store.get(CONFIG_KEY) ?: return null
+        return try {
+            LemoJson.decodeFromString(HostConfig.serializer(), raw)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun deviceName(): String {
+        val maker = Build.MANUFACTURER.orEmpty().replaceFirstChar { it.uppercaseChar() }
+        return "$maker ${Build.MODEL}".trim()
+    }
+
+    private companion object {
+        const val CONFIG_KEY = "host_config"
+    }
+}
+
+/** Nombre del portátil y dirección a la que se emparejó este móvil. */
+@kotlinx.serialization.Serializable
+data class HostConfig(
+    val address: String,
+    val port: Int,
+    val token: String,
+    /** Huella SHA-256 del certificado ("AB:CD:…"): el pin. */
+    val fingerprint: String,
+    val hostName: String,
+    val hostId: String,
+    val deviceId: String,
+) {
+    val baseUrl: String get() = HostAddress(address, port).baseUrl
+}
+
+/** Acceso a la aplicación desde el repositorio (para los ViewModels). */
+fun appRepository(context: Context): LemoRepository = (context.applicationContext as LemoApp).repository

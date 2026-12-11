@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- La cabeza de Lemo (el personaje del escritorio, src/renderer/character.ts), dentro de la zona segura. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="25.20" android:translateY="31.32" android:scaleX="0.36" android:scaleY="0.36">
+        <path android:fillColor="#8C98AA" android:pathData="M80.0,15 H80.00000000000001 A1.6,1.6 0 0 1 81.60000000000001,16.6 V28.4 A1.6,1.6 0 0 1 80.00000000000001,30 H80.0 A1.6,1.6 0 0 1 78.4,28.4 V16.6 A1.6,1.6 0 0 1 80.0,15 Z" />
+        <path android:fillColor="#7FD8FF" android:pathData="M75.4,11 A4.6,4.6 0 1,0 84.6,11 A4.6,4.6 0 1,0 75.4,11 Z" />
+        <path android:fillColor="#B3BECD" android:pathData="M14,60 H16 A4,4 0 0 1 20,64 V82 A4,4 0 0 1 16,86 H14 A4,4 0 0 1 10,82 V64 A4,4 0 0 1 14,60 Z" />
+        <path android:fillColor="#B3BECD" android:pathData="M144,60 H146 A4,4 0 0 1 150,64 V82 A4,4 0 0 1 146,86 H144 A4,4 0 0 1 140,82 V64 A4,4 0 0 1 144,60 Z" />
+        <path android:fillColor="#A7B2C1" android:pathData="M36.0,27.4 H124.0 A20.6,20.6 0 0 1 144.6,48.0 V102.0 A20.6,20.6 0 0 1 124.0,122.6 H36.0 A20.6,20.6 0 0 1 15.4,102.0 V48.0 A20.6,20.6 0 0 1 36.0,27.4 Z" />
+        <path android:pathData="M36,28 H124 A20,20 0 0 1 144,48 V102 A20,20 0 0 1 124,122 H36 A20,20 0 0 1 16,102 V48 A20,20 0 0 1 36,28 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="0" android:startY="28" android:endX="0" android:endY="122">
+                    <item android:offset="0" android:color="#FFF5F8FC" />
+                    <item android:offset="1" android:color="#FFC3CDDA" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path android:fillColor="#0E1828" android:pathData="M39,40 H121 A11,11 0 0 1 132,51 V99 A11,11 0 0 1 121,110 H39 A11,11 0 0 1 28,99 V51 A11,11 0 0 1 39,40 Z" />
+        <path android:fillColor="#46C2FF" android:pathData="M55,59 H55 A8,8 0 0 1 63,67 V73 A8,8 0 0 1 55,81 H55 A8,8 0 0 1 47,73 V67 A8,8 0 0 1 55,59 Z" />
+        <path android:fillColor="#46C2FF" android:pathData="M105,59 H105 A8,8 0 0 1 113,67 V73 A8,8 0 0 1 105,81 H105 A8,8 0 0 1 97,73 V67 A8,8 0 0 1 105,59 Z" />
+        <path android:fillColor="#E8F8FF" android:pathData="M54.0,62.5 H54.0 A2.5,2.5 0 0 1 56.5,65.0 V66.5 A2.5,2.5 0 0 1 54.0,69.0 H54.0 A2.5,2.5 0 0 1 51.5,66.5 V65.0 A2.5,2.5 0 0 1 54.0,62.5 Z" />
+        <path android:fillColor="#E8F8FF" android:pathData="M104.0,62.5 H104.0 A2.5,2.5 0 0 1 106.5,65.0 V66.5 A2.5,2.5 0 0 1 104.0,69.0 H104.0 A2.5,2.5 0 0 1 101.5,66.5 V65.0 A2.5,2.5 0 0 1 104.0,62.5 Z" />
+        <path android:strokeColor="#46C2FF" android:strokeWidth="3.6" android:strokeLineCap="round" android:pathData="M71,92 Q80,100 89,92" />
+    </group>
+</vector>

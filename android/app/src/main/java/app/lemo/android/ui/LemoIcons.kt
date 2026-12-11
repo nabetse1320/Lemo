@@ -1,0 +1,108 @@
+package app.lemo.android.ui
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.unit.dp
+
+/**
+ * Iconos que no están en material-icons-core (la caché local no tiene el paquete extendido).
+ * Se dibujan con trazos y rellenos sencillos en un viewport de 24x24.
+ */
+object LemoIcons {
+    val Mic: ImageVector by lazy {
+        icon("Mic") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(9f, 5f)
+                arcTo(3f, 3f, 0f, false, true, 15f, 5f)
+                lineTo(15f, 11f)
+                arcTo(3f, 3f, 0f, false, true, 9f, 11f)
+                close()
+            }
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
+                moveTo(5f, 11f)
+                arcTo(7f, 7f, 0f, false, false, 19f, 11f)
+                moveTo(12f, 18f)
+                lineTo(12f, 21f)
+            }
+        }
+    }
+
+    val Stop: ImageVector by lazy {
+        icon("Stop") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(7f, 7f)
+                lineTo(17f, 7f)
+                lineTo(17f, 17f)
+                lineTo(7f, 17f)
+                close()
+            }
+        }
+    }
+
+    val VolumeUp: ImageVector by lazy {
+        icon("VolumeUp") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(3f, 9f)
+                lineTo(7f, 9f)
+                lineTo(12f, 5f)
+                lineTo(12f, 19f)
+                lineTo(7f, 15f)
+                lineTo(3f, 15f)
+                close()
+            }
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
+                moveTo(15.5f, 8.5f)
+                arcTo(4f, 4f, 0f, false, true, 15.5f, 15.5f)
+            }
+        }
+    }
+
+    val VolumeOff: ImageVector by lazy {
+        icon("VolumeOff") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(3f, 9f)
+                lineTo(7f, 9f)
+                lineTo(12f, 5f)
+                lineTo(12f, 19f)
+                lineTo(7f, 15f)
+                lineTo(3f, 15f)
+                close()
+            }
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
+                moveTo(16f, 9f)
+                lineTo(21f, 15f)
+                moveTo(21f, 9f)
+                lineTo(16f, 15f)
+            }
+        }
+    }
+
+    /** Documento con esquina doblada (tarjeta de archivo). */
+    val File: ImageVector by lazy {
+        icon("File") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round) {
+                moveTo(6f, 3f)
+                lineTo(14f, 3f)
+                lineTo(19f, 8f)
+                lineTo(19f, 21f)
+                lineTo(6f, 21f)
+                close()
+                moveTo(14f, 3f)
+                lineTo(14f, 8f)
+                lineTo(19f, 8f)
+            }
+        }
+    }
+
+    private fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
+        ImageVector.Builder(
+            name = name,
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply(block).build()
+}

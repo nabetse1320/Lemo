@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Tema base sin barra de acción; Compose pinta los colores (Material 3). El fondo coincide con
+         el de Compose para que no haya destello al abrir. forceDarkAllowed=false: algunas capas
+         (HyperOS/MIUI) oscurecen a la fuerza las apps claras e invierten sus colores; la app ya
+         tiene su propio modo oscuro. -->
+    <style name="Theme.Lemo" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/lemo_background</item>
+        <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
+    </style>
+</resources>
