@@ -3,6 +3,7 @@ import OpenAI from "openai";
 import type { CharacterState, ProviderId, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
 import { normalizeTurns } from "../sessions/turns";
+import type { McpToolset } from "../mcp/toolset";
 import type { EngineDeps, Credentials, IAssistant } from "./types";
 import {
   MEMORY_TOOL_DESCRIPTION,
@@ -107,6 +108,10 @@ export class ChatAssistant implements IAssistant {
   private screenSection = "";
   /** true cuando la pantalla de la conversación aún hay que elegir (reset) en la siguiente petición. */
   private screenPending = false;
+  /** Servicios conectados (MCP) de la conversación, fijados al empezarla (ver mcp/toolset.ts). */
+  private mcp: McpToolset | null = null;
+  /** true cuando las herramientas MCP aún hay que prepararlas (en la siguiente petición). */
+  private mcpPending = false;
   private client: OpenAI | null = null;
   private clientSig = "";
   private abort: AbortController | null = null;
@@ -177,6 +182,12 @@ export class ChatAssistant implements IAssistant {
         this.fixTasks();
         this.screenSection = "";
         this.screenPending = true;
+        this.mcp = null;
+        this.mcpPending = this.deps.mcp !== undefined;
+      }
+      if (this.mcpPending) {
+        this.mcp = (await this.deps.mcp?.toolset().catch(() => null)) ?? null;
+        this.mcpPending = false;
       }
       if (this.handsPending) {
         this.handsSection = await this.deps.hands.promptSection();
@@ -190,6 +201,7 @@ export class ChatAssistant implements IAssistant {
       }
       history.push({ role: "user", content: text });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
+      ctx.mcp = this.mcp;
       this.setState("thinking");
 
       await this.runLoop(client, settings, history, ctx);
@@ -241,6 +253,8 @@ export class ChatAssistant implements IAssistant {
     this.tasksSection = "";
     this.screenSection = "";
     this.screenPending = false;
+    this.mcp = null;
+    this.mcpPending = false;
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
@@ -276,6 +290,9 @@ export class ChatAssistant implements IAssistant {
     // La pantalla se elige en la siguiente petición (reset es asíncrono).
     this.screenSection = "";
     this.screenPending = true;
+    // Las herramientas MCP se preparan en la siguiente petición (es asíncrono).
+    this.mcp = null;
+    this.mcpPending = this.deps.mcp !== undefined;
   }
 
   // ---------------------------------------------------------------------------
@@ -393,6 +410,7 @@ export class ChatAssistant implements IAssistant {
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
+      (this.mcp ? `\n\n${this.mcp.section}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
     const chatTools: ChatTool[] = [];
@@ -462,6 +480,13 @@ export class ChatAssistant implements IAssistant {
           },
         },
       );
+    }
+    // Servicios conectados (MCP): texto, así que con o sin visión.
+    for (const tool of this.mcp?.tools ?? []) {
+      chatTools.push({
+        type: "function",
+        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+      });
     }
     // Búsqueda web: con herramienta nativa (OpenRouter) va como complemento; con Tavily, como función propia.
     let webPlugins: OpenRouterWebExtra | undefined;

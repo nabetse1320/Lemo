@@ -33,6 +33,7 @@ import {
   tasksPromptSection,
 } from "../tasks/tool";
 import { normalizeTurns } from "../sessions/turns";
+import type { McpToolset } from "../mcp/toolset";
 import { SYSTEM_PROMPT } from "./prompt";
 
 type BetaMessageParam = Anthropic.Beta.BetaMessageParam;
@@ -84,6 +85,10 @@ export class Assistant implements IAssistant {
   private screenSection = "";
   /** true cuando la pantalla de la conversación aún hay que elegir (reset) en la siguiente petición. */
   private screenPending = false;
+  /** Servicios conectados (MCP) de la conversación, fijados al empezarla (ver mcp/toolset.ts). */
+  private mcp: McpToolset | null = null;
+  /** true cuando las herramientas MCP aún hay que prepararlas (en la siguiente petición). */
+  private mcpPending = false;
   /**
    * Contenedor del entorno de ejecución que Anthropic crea para las herramientas de servidor
    * (búsqueda/lectura web). Se reenvía en las peticiones siguientes de la misma conversación.
@@ -101,6 +106,8 @@ export class Assistant implements IAssistant {
   private requestText = "";
   private visibleTurns: string[] = [];
   private talking = false;
+  /** Herramientas MCP aprobadas en esta petición. */
+  private mcpApproved = new Set<string>();
 
   constructor(private readonly deps: EngineDeps) {}
 
@@ -132,6 +139,7 @@ export class Assistant implements IAssistant {
     this.requestText = text;
     this.visibleTurns = [];
     this.talking = false;
+    this.mcpApproved = new Set();
 
     let history: BetaMessageParam[] | null = null;
     try {
@@ -154,6 +162,12 @@ export class Assistant implements IAssistant {
         this.fixTasks();
         this.screenSection = "";
         this.screenPending = true;
+        this.mcp = null;
+        this.mcpPending = this.deps.mcp !== undefined;
+      }
+      if (this.mcpPending) {
+        this.mcp = (await this.deps.mcp?.toolset().catch(() => null)) ?? null;
+        this.mcpPending = false;
       }
       if (this.handsPending) {
         this.handsSection = await this.deps.hands.promptSection();
@@ -247,6 +261,8 @@ export class Assistant implements IAssistant {
     this.tasksSection = "";
     this.screenSection = "";
     this.screenPending = false;
+    this.mcp = null;
+    this.mcpPending = false;
     this.containerId = undefined;
     this.deps.emit({ type: "conversation_reset", reason });
   }
@@ -269,6 +285,9 @@ export class Assistant implements IAssistant {
     // La pantalla se elige en la siguiente petición (reset es asíncrono).
     this.screenSection = "";
     this.screenPending = true;
+    // Las herramientas MCP se preparan en la siguiente petición (es asíncrono).
+    this.mcp = null;
+    this.mcpPending = this.deps.mcp !== undefined;
     this.containerId = undefined;
   }
 
@@ -386,6 +405,7 @@ export class Assistant implements IAssistant {
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
+      (this.mcp ? `\n\n${this.mcp.section}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     // Los tools personalizados no llevan toolset_name. cache_control va en la última herramienta.
     const memoryTool: BetaTool = {
@@ -419,6 +439,14 @@ export class Assistant implements IAssistant {
     // Navegador del host: texto, así que con o sin visión.
     if (this.browserActive) {
       tools.push({ name: BROWSER_TOOL_NAME, description: BROWSER_TOOL_DESCRIPTION, input_schema: BROWSER_TOOL_PARAMETERS });
+    }
+    // Servicios conectados (MCP): texto, así que con o sin visión.
+    for (const tool of this.mcp?.tools ?? []) {
+      tools.push({
+        name: tool.name,
+        description: tool.description,
+        input_schema: tool.parameters as BetaTool["input_schema"],
+      });
     }
     if (this.webSearchActive) {
       // Herramientas de servidor: Anthropic las ejecuta; sus resultados llegan como bloques en el mensaje.
@@ -505,7 +533,9 @@ export class Assistant implements IAssistant {
       const screenCall = block.name === SCREEN_TOOL_NAME && !block.toolset_name;
       const browserCall = block.name === BROWSER_TOOL_NAME && !block.toolset_name;
       const tasksCall = isTasksToolName(block.name) && !block.toolset_name;
-      const custom = handsCall || screenCall || browserCall || tasksCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+      const mcpCall = !block.toolset_name && (this.mcp?.has(block.name) ?? false);
+      const custom =
+        handsCall || screenCall || browserCall || tasksCall || mcpCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let content: ToolOutput;
       let isError = false;
 
@@ -538,6 +568,13 @@ export class Assistant implements IAssistant {
           content = result.text;
           isError = result.isError;
         }
+      } else if (mcpCall && this.mcp) {
+        // Servicios conectados: su propia aprobación (por herramienta), sin captura y sin contar como fallo.
+        this.deps.emit({ type: "action", label: this.mcp.describe(block.name) });
+        this.setState("working");
+        const result = await this.mcp.run(block.name, input, signal, this.mcpApproved);
+        content = result.text;
+        isError = result.isError;
       } else if (tasksCall) {
         // Tareas programadas y avisos: sin aprobación, sin captura y sin contar como fallo.
         const result = await runTasksTool(block.name, input, this.deps);

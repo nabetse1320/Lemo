@@ -3,6 +3,7 @@ import OpenAI from "openai";
 import type { CharacterState, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
 import { normalizeTurns } from "../sessions/turns";
+import type { McpToolset } from "../mcp/toolset";
 import type { EngineDeps, IAssistant } from "./types";
 import {
   MEMORY_TOOL_DESCRIPTION,
@@ -90,6 +91,10 @@ export class ResponsesAssistant implements IAssistant {
   private screenSection = "";
   /** true cuando la pantalla de la conversación aún hay que elegir (reset) en la siguiente petición. */
   private screenPending = false;
+  /** Servicios conectados (MCP) de la conversación, fijados al empezarla (ver mcp/toolset.ts). */
+  private mcp: McpToolset | null = null;
+  /** true cuando las herramientas MCP aún hay que prepararlas (en la siguiente petición). */
+  private mcpPending = false;
   private client: OpenAI | null = null;
   private clientKey = "";
   private abort: AbortController | null = null;
@@ -157,6 +162,12 @@ export class ResponsesAssistant implements IAssistant {
         this.fixTasks();
         this.screenSection = "";
         this.screenPending = true;
+        this.mcp = null;
+        this.mcpPending = this.deps.mcp !== undefined;
+      }
+      if (this.mcpPending) {
+        this.mcp = (await this.deps.mcp?.toolset().catch(() => null)) ?? null;
+        this.mcpPending = false;
       }
       if (this.handsPending) {
         this.handsSection = await this.deps.hands.promptSection();
@@ -170,6 +181,7 @@ export class ResponsesAssistant implements IAssistant {
       }
       history.push({ role: "user", content: [{ type: "input_text", text }] });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
+      ctx.mcp = this.mcp;
       this.setState("thinking");
 
       await this.runLoop(settings, history, ctx, label);
@@ -221,6 +233,8 @@ export class ResponsesAssistant implements IAssistant {
     this.tasksSection = "";
     this.screenSection = "";
     this.screenPending = false;
+    this.mcp = null;
+    this.mcpPending = false;
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
@@ -262,6 +276,9 @@ export class ResponsesAssistant implements IAssistant {
     // La pantalla se elige en la siguiente petición (reset es asíncrono).
     this.screenSection = "";
     this.screenPending = true;
+    // Las herramientas MCP se preparan en la siguiente petición (es asíncrono).
+    this.mcp = null;
+    this.mcpPending = this.deps.mcp !== undefined;
   }
 
   // ---------------------------------------------------------------------------
@@ -445,6 +462,16 @@ export class ResponsesAssistant implements IAssistant {
         },
       );
     }
+    // Servicios conectados (MCP): texto, así que con o sin visión.
+    for (const tool of this.mcp?.tools ?? []) {
+      tools.push({
+        type: "function",
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        strict: false,
+      });
+    }
     // Búsqueda web nativa de OpenAI: herramienta "web_search" del propio proveedor.
     if (this.webSearchActive) {
       tools.push({ type: "web_search" });
@@ -456,6 +483,7 @@ export class ResponsesAssistant implements IAssistant {
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
+      (this.mcp ? `\n\n${this.mcp.section}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
 
     // No se envían max_output_tokens, temperature, top_p, truncation, metadata, user ni previous_response_id

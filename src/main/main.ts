@@ -81,6 +81,7 @@ import { Updater } from "./updates";
 import { ScreenViewer } from "./screen-viewer";
 import { WindowsSpeech } from "./stt/windows";
 import { transcribeWithOpenAI } from "./stt/openai";
+import { McpManager } from "./mcp/manager";
 
 /** Dominios (y sus subdominios) a los que Lemo puede abrir enlaces. */
 const OPENABLE_DOMAINS: readonly string[] = [
@@ -136,6 +137,8 @@ let computer: Computer;
 /** Pantalla que controla Lemo: este PC o el host emparejado (los motores la usan como IComputer). */
 let screenRouter: ScreenRouter;
 let assistant: IAssistant;
+/** Servicios conectados (MCP). */
+let mcp: McpManager;
 /** Archivos compartidos en el chat durante la sesión de la app (id -> archivo). */
 const sharedFiles = new Map<string, SharedFile>();
 /** Rutas guardadas en este PC con downloadSharedFile: solo se pueden abrir o mostrar estas. */
@@ -350,6 +353,16 @@ async function start(): Promise<void> {
   };
   const tasks = new HostTasks(tasksBackend);
 
+  // Servicios conectados (MCP): servidores guardados cifrados en secrets.json. Sus herramientas
+  // piden permiso por su cuenta (requestApproval), según lo elegido para cada servicio.
+  mcp = new McpManager({
+    secrets,
+    requestApproval,
+    openExternal: (url: string) => shell.openExternal(url),
+    onChange: (servers) => sendToRenderer(IPC.mcpStatus, servers),
+    clientVersion: app.getVersion(),
+  });
+
   assistant = new AssistantRouter({
     getSettings: () => store.get(),
     computer: screenRouter,
@@ -360,6 +373,7 @@ async function start(): Promise<void> {
     hands,
     browser,
     tasks,
+    mcp,
     getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
     onWorkingChange: (working: boolean) => {
       if (!working) endComputerAction();
@@ -373,6 +387,7 @@ async function start(): Promise<void> {
   registerHotkeys(store.get());
   hostManager.start();
   hostAlerts.refresh();
+  mcp.startBackground();
   void repointStartAtLogin();
   setTimeout(() => void updater.check(), 8_000);
   setInterval(() => void updater.check(), UPDATE_CHECK_MS);
@@ -765,10 +780,12 @@ function createWindow(): void {
         .then((img) => fs.writeFileSync(path.join(debugDir, "lemo-window.png"), img.toPNG()))
         .catch(() => undefined);
     }, 1000);
-    // LEMO_DEBUG_SETTINGS=1: abre los ajustes al arrancar para revisarlos sin hacer clic.
-    if (process.env.LEMO_DEBUG_SETTINGS === "1") {
+    // LEMO_DEBUG_SETTINGS=1 (o el id de una pestaña, p. ej. connectors): abre los ajustes al arrancar.
+    const debugSettings = process.env.LEMO_DEBUG_SETTINGS;
+    if (debugSettings) {
       w.webContents.once("did-finish-load", () => {
-        setTimeout(() => sendWindowEvent({ type: "open_settings" }), 1500);
+        const tab = debugSettings === "1" ? undefined : debugSettings;
+        setTimeout(() => sendWindowEvent({ type: "open_settings", tab }), 1500);
       });
     }
     // LEMO_DEBUG_POS=<x>,<y>: coloca al personaje en ese punto de pantalla (DIP) al arrancar.
@@ -1558,6 +1575,28 @@ function registerIpc(): void {
     shell.openExternal(parsed).catch(() => undefined);
   });
 
+  // Servicios conectados (MCP). Las vistas nunca llevan valores de variables ni cabeceras.
+  handleIpc(IPC.mcpList, () => mcp.views());
+  handleIpc(IPC.mcpSave, (input) => mcp.save(input));
+  handleIpc(IPC.mcpRemove, (id) => {
+    if (typeof id !== "string") throw new Error("Servicio no válido.");
+    return mcp.remove(id);
+  });
+  handleIpc(IPC.mcpSetEnabled, (id, enabled) => {
+    if (typeof id !== "string" || typeof enabled !== "boolean") throw new Error("Servicio no válido.");
+    return mcp.setEnabled(id, enabled);
+  });
+  handleIpc(IPC.mcpConnect, (id) => {
+    if (typeof id !== "string") throw new Error("Servicio no válido.");
+    bumpActivity();
+    return mcp.connect(id);
+  });
+  handleIpc(IPC.mcpSignOut, (id) => {
+    if (typeof id !== "string") throw new Error("Servicio no válido.");
+    return mcp.signOut(id);
+  });
+  onIpc(IPC.mcpCancelAuth, () => mcp.cancelAuth());
+
   onIpc(IPC.activity, () => bumpActivity());
   onIpc(IPC.focusForKeyboard, () => focusLemoForKeyboard());
 
@@ -1612,5 +1651,7 @@ function quitApp(): void {
   // El router libera también el Computer local (computer) que le pasamos.
   screenRouter.dispose();
   windowsSpeech.dispose();
+  // Cierra las conexiones MCP y los programas de los servidores locales.
+  void mcp.closeAll();
   app.quit();
 }

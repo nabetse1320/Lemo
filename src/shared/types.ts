@@ -567,7 +567,7 @@ export type WindowEvent =
   /** Reproducir animación de esconderse y luego llamar a lemo.hideDone(). */
   | { type: "disappear" }
   /** Abrir el panel de ajustes (p. ej. desde la bandeja). */
-  | { type: "open_settings" }
+  | { type: "open_settings"; /** Pestaña que abrir (id de Ajustes); sin ella, la última. */ tab?: string }
   /** Se pulsó el atajo global de detener: callar la voz, colgar la llamada y cortar el dictado. */
   | { type: "stop" }
   /**
@@ -805,6 +805,19 @@ export interface LemoAPI {
   openTigerVncDownload(): void;
   /** Cambios de estado del host (main -> renderer). */
   onHostStatus(cb: (s: HostStatus) => void): () => void;
+  /** Servicios conectados (MCP), sin secretos. */
+  mcpList(): Promise<McpServerView[]>;
+  /** Añade o cambia un servidor. Lanza Error en español si algo no es válido. */
+  mcpSave(input: McpServerInput): Promise<McpServerView[]>;
+  mcpRemove(id: string): Promise<McpServerView[]>;
+  mcpSetEnabled(id: string, enabled: boolean): Promise<McpServerView[]>;
+  /** Conecta (y abre el inicio de sesión en el navegador si el servicio lo pide). */
+  mcpConnect(id: string): Promise<McpServerView[]>;
+  /** Borra la sesión OAuth guardada del servidor. */
+  mcpSignOut(id: string): Promise<McpServerView[]>;
+  mcpCancelAuth(): void;
+  /** Cambios de estado de los servidores MCP (main -> renderer). */
+  onMcpStatus(cb: (servers: McpServerView[]) => void): () => void;
   /** Reinicia el contador de inactividad. Llamar en cada interacción del usuario. */
   notifyActivity(): void;
   /** Activa el teclado para el campo que el usuario está intentando editar. */
@@ -829,6 +842,76 @@ export interface LemoAPI {
 }
 
 /** Nombres de canales IPC. */
+// ---------- Servicios conectados (MCP) ----------
+
+/** Cómo llega Lemo al servidor MCP: por URL (Streamable HTTP, o SSE en servidores antiguos) o con un programa local (stdio). */
+export type McpTransport = "http" | "stdio";
+
+/**
+ * Cuándo pide permiso una herramienta del servicio:
+ * - writes: las que pueden cambiar algo (todas menos las que el servidor marca como de solo lectura).
+ * - always: todas.
+ * - never: ninguna.
+ * Una herramienta aprobada no vuelve a preguntar durante la misma petición.
+ */
+export type McpApproval = "writes" | "always" | "never";
+export const MCP_APPROVALS: readonly McpApproval[] = ["writes", "always", "never"];
+
+/** Estado de la conexión con un servidor MCP. */
+export type McpStatus = "off" | "connecting" | "connected" | "needs_auth" | "authorizing" | "error";
+
+/** Herramienta de un servidor, para mostrarla en Ajustes. */
+export interface McpToolInfo {
+  name: string;
+  title?: string;
+  description?: string;
+  /** El servidor la marca como de solo lectura (annotations.readOnlyHint). */
+  readOnly: boolean;
+}
+
+/** Servidor MCP tal como lo ve la interfaz. Nunca lleva los valores de las variables ni de las cabeceras. */
+export interface McpServerView {
+  id: string;
+  name: string;
+  /** Prefijo de sus herramientas para el modelo ("gmail" → gmail__search). */
+  prefix: string;
+  transport: McpTransport;
+  url?: string;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  /** Nombres de las variables de entorno guardadas (stdio). */
+  envKeys: string[];
+  /** Nombres de las cabeceras HTTP guardadas (http). */
+  headerKeys: string[];
+  enabled: boolean;
+  approval: McpApproval;
+  status: McpStatus;
+  /** Explicación en español si status es error o needs_auth. */
+  error?: string;
+  /** true si hay una sesión OAuth guardada. */
+  signedIn: boolean;
+  tools: McpToolInfo[];
+}
+
+/**
+ * Alta o cambio de un servidor. Sin id = nuevo. En env y headers, un valor null conserva el valor
+ * guardado de esa clave (la interfaz no los conoce); las claves que no aparecen se borran.
+ */
+export interface McpServerInput {
+  id?: string;
+  name: string;
+  transport: McpTransport;
+  url?: string;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string | null>;
+  headers?: Record<string, string | null>;
+  enabled?: boolean;
+  approval?: McpApproval;
+}
+
 export const IPC = {
   sendMessage: "lemo:send-message", // send(text, options?: SendOptions)
   stop: "lemo:stop", // send()
@@ -893,6 +976,14 @@ export const IPC = {
   hideDone: "lemo:hide-done", // send()
   requestHide: "lemo:request-hide", // send()
   quit: "lemo:quit", // send()
+  mcpList: "lemo:mcp-list", // invoke() -> McpServerView[]
+  mcpSave: "lemo:mcp-save", // invoke(McpServerInput) -> McpServerView[]
+  mcpRemove: "lemo:mcp-remove", // invoke(id) -> McpServerView[]
+  mcpSetEnabled: "lemo:mcp-set-enabled", // invoke(id, enabled) -> McpServerView[]
+  mcpConnect: "lemo:mcp-connect", // invoke(id) -> McpServerView[] (inicia sesión si hace falta)
+  mcpSignOut: "lemo:mcp-sign-out", // invoke(id) -> McpServerView[]
+  mcpCancelAuth: "lemo:mcp-cancel-auth", // send()
+  mcpStatus: "lemo:mcp-status", // main -> renderer (McpServerView[])
 } as const;
 
 declare global {

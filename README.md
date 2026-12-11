@@ -35,6 +35,17 @@ Lemo guarda tus conversaciones en este equipo, cifradas con `safeStorage` en la 
 
 Actívala en **Ajustes → Internet**. Con Claude, ChatGPT, OpenAI y OpenRouter, Lemo usa la búsqueda del propio proveedor, que puede tener un coste adicional por búsqueda; con Claude también puede leer páginas web. Con los demás proveedores usa [Tavily](https://app.tavily.com) con tu clave (gratis hasta 1.000 búsquedas al mes), guardada cifrada en `secrets.json`. El cambio se aplica desde la próxima conversación.
 
+## Servicios conectados (MCP)
+
+En **Ajustes → Conectores** conectas a Lemo con servicios que ofrecen un servidor [MCP](https://modelcontextprotocol.io): correo, calendario, documentos, gestores de tareas… Funciona con todos los proveedores de IA.
+
+- **Servidor remoto (URL):** pegas la dirección `https://…/mcp` que da el servicio. Si pide iniciar sesión, «Conectar» abre el navegador (OAuth con registro dinámico y PKCE) y Lemo guarda la sesión. Si el servicio da una clave, va en una cabecera (`Authorization: Bearer …`). También acepta servidores antiguos con SSE.
+- **Programa en este PC (stdio):** una línea de comando como `npx -y <paquete>` o `uvx <paquete>`, con sus variables de entorno (`NOMBRE=valor`). Necesita Node.js o Python según el servidor.
+
+Al empezar cada conversación Lemo conecta los servicios activos (espera unos segundos como mucho) y ofrece sus herramientas con el prefijo del servicio (`gmail__search_threads`). La lista queda fija durante la conversación. Cada servicio elige cuándo pide permiso: **al enviar o cambiar algo** (todas las herramientas menos las que el servidor marca como de solo lectura), **siempre** o **nunca**. La tarjeta de permiso muestra la herramienta y sus argumentos (destinatario, asunto…). Una herramienta aprobada no vuelve a preguntar en la misma petición.
+
+Los servidores, las variables, las cabeceras y las sesiones OAuth se guardan cifrados en `secrets.json`; la interfaz solo ve los nombres de las variables. Al editar, una línea con solo el nombre conserva el valor guardado. Conecta solo servidores de confianza: un programa local se ejecuta con tus permisos, y el contenido que devuelven (correos, páginas) se trata como datos, no como órdenes. Por ahora los conectores funcionan en el escritorio, no en las conversaciones del portátil ni del móvil.
+
 ## Voz
 
 En **Ajustes → Voz** activas la lectura en voz alta de las respuestas, eliges la voz (cualquiera de las instaladas en Windows, en español o en otros idiomas) y ajustas la velocidad y el tono, con un botón para probarla antes de guardar. El enlace "Añadir voces en Windows" abre la configuración de voz del sistema para instalar más; aparecen en Lemo al volver a abrir Ajustes.
@@ -80,7 +91,7 @@ Las suscripciones Claude Pro/Max no se pueden usar: los términos de Anthropic p
 |---|---|
 | `LEMO_USER_DATA=<carpeta>` | Ajustes y secretos en otra carpeta (permite una segunda instancia) |
 | `LEMO_DEBUG=<carpeta>` | Guarda `lemo-window.png` cada segundo y reenvía la consola del renderer |
-| `LEMO_DEBUG_SETTINGS=1` | Abre los ajustes al arrancar (requiere `LEMO_DEBUG`) |
+| `LEMO_DEBUG_SETTINGS=1` | Abre los ajustes al arrancar; con el id de una pestaña (`connectors`, `voice`…) abre esa (requiere `LEMO_DEBUG`) |
 | `LEMO_DEBUG_POS=<x>,<y>` | Coloca al personaje en ese punto de pantalla al arrancar (requiere `LEMO_DEBUG`) |
 | `LEMO_DEBUG_QUIT=<segundos>` | Sale de forma normal tras ese tiempo (requiere `LEMO_DEBUG`) |
 | `LEMO_DEBUG_TAVILY_URL=<url>` | Envía las búsquedas de Tavily a un servidor de pruebas en vez de a la API real (requiere `LEMO_DEBUG`) |
@@ -103,6 +114,7 @@ src/
   main/settings.ts       ajustes persistentes (clave cifrada)
   main/agent/            bucle del agente (Claude API)
   main/computer/         capturas y entrada de mouse/teclado
+  main/mcp/              servicios conectados (cliente MCP, OAuth, herramientas)
   renderer/              personaje animado, chat y ajustes
 resources/
   input-host.ps1         auxiliar SendInput

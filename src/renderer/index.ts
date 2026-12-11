@@ -2,6 +2,7 @@ import type { AssistantEvent, CharacterState, HostStatus, PublicSettings, Window
 import { CallController } from "./call";
 import { Character } from "./character";
 import { ChatPanel } from "./chat";
+import { SettingsPanel } from "./settings";
 import { Dictation, SttHolder } from "./dictation";
 import { setLayout } from "./layout";
 import { trackOverlayRegions } from "./overlay";
@@ -265,7 +266,8 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
       void hideAnimated();
       break;
     case "open_settings":
-      chat.showSettings();
+      if (e.tab && SettingsPanel.isTab(e.tab)) chat.openSettings(e.tab);
+      else chat.showSettings();
       break;
     case "open_session":
       chat.openSessionById(e.sessionId);

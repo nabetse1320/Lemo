@@ -11,6 +11,7 @@ import { MEMORY_TOOL_NAME, parseMemoryArgs, runMemoryCall } from "../memory/tool
 import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
 import { SCREEN_TOOL_NAME } from "../screen";
 import type { EngineDeps } from "./types";
+import type { McpToolset } from "../mcp/toolset";
 
 // ---------------------------------------------------------------------------
 // Herramienta `computer` (function calling)
@@ -336,6 +337,10 @@ export class ComputerTurn {
   workingStarted = false;
   /** Última nota de progreso del modelo (se usa en el resumen de aprobación). */
   lastProgress = "";
+  /** Servicios conectados (MCP) de la conversación; lo fija el motor tras crear el turno. */
+  mcp: McpToolset | null = null;
+  /** Herramientas MCP aprobadas en esta petición. */
+  readonly mcpApproved = new Set<string>();
 
   constructor(
     readonly requestText: string,
@@ -447,6 +452,19 @@ export async function runComputerCalls(
       const tasksResult = await runTasksTool(call.name, input, deps);
       deps.emit({ type: "action", label: tasksResult.label });
       results.push({ id: call.id, text: tasksResult.text, isError: tasksResult.isError });
+      continue;
+    }
+    // Servicios conectados (MCP): su propia aprobación (por herramienta). Sin captura y sin contar como fallo.
+    if (ctx.mcp?.has(call.name)) {
+      const input = parseObjectArgs(call.argumentsJson || "{}");
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: ctx.mcp.describe(call.name) });
+      deps.emit({ type: "state", state: "working" });
+      const mcpResult = await ctx.mcp.run(call.name, input, signal, ctx.mcpApproved);
+      results.push({ id: call.id, text: mcpResult.text, isError: mcpResult.isError });
       continue;
     }
     if (call.name !== "computer") {

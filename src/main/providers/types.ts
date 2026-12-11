@@ -6,6 +6,7 @@ import type { IBrowser } from "../browser/browser";
 import type { ITasks } from "../tasks/tasks";
 import type { NotifyFn } from "../tasks/tool";
 import type { IScreenRouter } from "../screen/types";
+import type { IMcp } from "../mcp/toolset";
 
 /** Credenciales resueltas para una petición. */
 export interface Credentials {
@@ -78,6 +79,13 @@ export interface EngineDeps {
    * de cada petición; sin él, la herramienta no se ofrece. Lo fijan los motores como tasks.
    */
   notify?: NotifyFn;
+  /**
+   * Servicios conectados por MCP (ver mcp/toolset.ts, contrato de McpToolset). Los motores, al empezar
+   * cada conversación (y tras loadHistory, en la siguiente petición), toman `await mcp.toolset()` una
+   * vez y ofrecen sus herramientas durante toda la conversación. Opcional: sin él (cerebro del host),
+   * no se ofrecen.
+   */
+  mcp?: IMcp;
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */

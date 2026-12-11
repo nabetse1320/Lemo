@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ProviderAuthState, ProviderId } from "../../shared/types";
 import type { ChatGPTSession, ISecretStore, SecretsData } from "./types";
+import { sanitizeMcp } from "../mcp/config";
 
 const FILE_VERSION = 1;
 const PLAN_SCOPE = "chatgpt.tokens.use.direct";
@@ -57,6 +58,8 @@ function sanitize(value: unknown): SecretsData {
       out.host = { address, port, hostId, hostName, deviceId, token, certPem, fingerprint256 };
     }
   }
+  const mcp = sanitizeMcp(value.mcp);
+  if (mcp) out.mcp = mcp;
   if (typeof value.chatgptClientId === "string" && value.chatgptClientId !== "") {
     out.chatgptClientId = value.chatgptClientId;
   }

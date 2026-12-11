@@ -1,5 +1,6 @@
 // Contrato del almacén de secretos y de los inicios de sesión OAuth.
 import type { ModelInfo, ProviderAuthState, ProviderId } from "../../shared/types";
+import type { McpSecrets } from "../mcp/config";
 
 /** Sesión de "Sign in with ChatGPT". */
 export interface ChatGPTSession {
@@ -44,6 +45,11 @@ export interface SecretsData {
   searchKeys?: { tavily?: string };
   /** Emparejamiento con Lemo Host (storageTarget "host"). Ausente = no emparejado. */
   host?: HostPairing;
+  /**
+   * Servicios conectados (MCP): servidores y sesiones OAuth. Van aquí, cifrados, porque las URL,
+   * los argumentos, las variables y las cabeceras suelen llevar claves.
+   */
+  mcp?: McpSecrets;
 }
 
 export interface ISecretStore {

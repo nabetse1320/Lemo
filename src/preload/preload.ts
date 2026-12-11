@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
-import { IPC, type AssistantEvent, type HostStatus, type LemoAPI, type WindowEvent } from "../shared/types";
+import { IPC, type AssistantEvent, type HostStatus, type LemoAPI, type McpServerView, type WindowEvent } from "../shared/types";
 
 const api: LemoAPI = {
   sendMessage: (text, options) => ipcRenderer.send(IPC.sendMessage, text, options),
@@ -68,6 +68,18 @@ const api: LemoAPI = {
     const h = (_e: IpcRendererEvent, s: HostStatus) => cb(s);
     ipcRenderer.on(IPC.hostStatus, h);
     return () => ipcRenderer.removeListener(IPC.hostStatus, h);
+  },
+  mcpList: () => ipcRenderer.invoke(IPC.mcpList),
+  mcpSave: (input) => ipcRenderer.invoke(IPC.mcpSave, input),
+  mcpRemove: (id) => ipcRenderer.invoke(IPC.mcpRemove, id),
+  mcpSetEnabled: (id, enabled) => ipcRenderer.invoke(IPC.mcpSetEnabled, id, enabled),
+  mcpConnect: (id) => ipcRenderer.invoke(IPC.mcpConnect, id),
+  mcpSignOut: (id) => ipcRenderer.invoke(IPC.mcpSignOut, id),
+  mcpCancelAuth: () => ipcRenderer.send(IPC.mcpCancelAuth),
+  onMcpStatus: (cb) => {
+    const h = (_e: IpcRendererEvent, s: McpServerView[]) => cb(s);
+    ipcRenderer.on(IPC.mcpStatus, h);
+    return () => ipcRenderer.removeListener(IPC.mcpStatus, h);
   },
   notifyActivity: () => ipcRenderer.send(IPC.activity),
   focusForKeyboard: () => ipcRenderer.send(IPC.focusForKeyboard),

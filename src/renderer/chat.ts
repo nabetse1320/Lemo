@@ -1,5 +1,5 @@
 import { renderMarkdown } from "./markdown";
-import { SettingsPanel } from "./settings";
+import { SettingsPanel, type SettingsTab } from "./settings";
 import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
@@ -1023,7 +1023,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.screenImg.removeAttribute("src");
   }
 
-  openSettings(tab: "ia"): void {
+  openSettings(tab: SettingsTab): void {
     this.showSettings();
     this.settings.openTab(tab);
   }

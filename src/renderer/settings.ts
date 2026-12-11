@@ -27,6 +27,7 @@ import {
 import { isProviderReady } from "./providers";
 import qrcode from "qrcode-generator";
 import { TasksPanel } from "./tasks-panel";
+import { ConnectorsPanel } from "./connectors-panel";
 import { cancelSpeech, isSpanishVoice, isSpeaking, listVoices, onVoicesChanged, speak } from "./voice";
 import { createRecognizer, hasWebGpu, prepareWhisper, whisperModelStatus, type Recognizer } from "./stt";
 
@@ -207,12 +208,13 @@ const EFFORTS: ReadonlyArray<{ value: Effort; label: string }> = [
   { value: "max", label: "Máximo" },
 ];
 
-type SettingsTab = "ia" | "memory" | "tasks" | "internet" | "voice" | "general";
+export type SettingsTab = "ia" | "memory" | "tasks" | "connectors" | "internet" | "voice" | "general";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "ia", label: "IA" },
   { id: "memory", label: "Memoria" },
   { id: "tasks", label: "Tareas" },
+  { id: "connectors", label: "Conectores" },
   { id: "internet", label: "Internet" },
   { id: "voice", label: "Voz" },
   { id: "general", label: "General" },
@@ -580,6 +582,7 @@ export class SettingsPanel {
   private readonly phoneMsgEl: HTMLElement;
   private phoneCode: PairCodeResponse | null = null;
   private tasks!: TasksPanel;
+  private connectors!: ConnectorsPanel;
   private phoneCountdownEl: HTMLParagraphElement | null = null;
   private phoneBusy = false;
   private phoneClock: number | null = null;
@@ -1117,7 +1120,9 @@ export class SettingsPanel {
       openSession: (id) => this.hooks.onOpenSession(id),
     });
     const tasksPanel = this.panel("tasks", this.tasks.el);
-    body.append(aiPanel, memoryPanel, tasksPanel, internetPanel, voicePanel, generalPanel);
+    this.connectors = new ConnectorsPanel();
+    const connectorsPanel = this.panel("connectors", this.connectors.el);
+    body.append(aiPanel, memoryPanel, tasksPanel, connectorsPanel, internetPanel, voicePanel, generalPanel);
     form.append(body, footer);
     this.el.append(header, tabBar, form);
     // Suscripción única: el bloque de Lemo Host se mantiene al día mientras Ajustes está visible.
@@ -1155,6 +1160,8 @@ export class SettingsPanel {
     });
     if (id === "tasks" && !this.el.hidden) this.tasks.show();
     else this.tasks.hide();
+    if (id === "connectors" && !this.el.hidden) void this.connectors.show();
+    else this.connectors.hide();
     if (focus) this.tabButtons.get(id)?.focus();
   }
 
@@ -1187,6 +1194,8 @@ export class SettingsPanel {
   /** Marca cambios pendientes. Las claves (acción inmediata) no cuentan. */
   private onFormEdit(e: Event): void {
     if (e.target === this.keyInput || e.target === this.searchKeyInput) return;
+    // Conectores se guarda por su cuenta (botones propios), no con Guardar.
+    if (e.target instanceof Node && this.connectors.el.contains(e.target)) return;
     this.setDirty(true);
   }
 
@@ -1216,11 +1225,13 @@ export class SettingsPanel {
     if (this.phoneCode) this.startPhoneClock();
     this.renderPhone();
     if (this.tab === "tasks") this.tasks.show();
+    if (this.tab === "connectors") void this.connectors.show();
   }
 
   hide(): void {
     this.el.hidden = true;
     this.tasks.hide();
+    this.connectors.hide();
     this.closeMenu();
     this.disarmClear();
     this.disarmForget();
@@ -1234,6 +1245,10 @@ export class SettingsPanel {
   /** Abre una pestaña concreta (p. ej. IA, desde el aviso de falta de clave de OpenAI). */
   openTab(id: SettingsTab): void {
     this.selectTab(id, false);
+  }
+
+  static isTab(id: string): id is SettingsTab {
+    return SETTINGS_TABS.some((t) => t.id === id);
   }
 
   /** Lleva la vista al bloque «Escritorio remoto» (desde el aviso de falta de TigerVNC). */
