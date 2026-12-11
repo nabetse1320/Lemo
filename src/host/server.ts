@@ -172,6 +172,8 @@ function resolveRoute(path: string): Route | null {
         return { name: "whoami", pattern: "/v1/whoami", methods: ["GET"] };
       case "unpair":
         return { name: "unpair", pattern: "/v1/unpair", methods: ["POST"] };
+      case "addresses":
+        return { name: "addresses", pattern: "/v1/addresses", methods: ["GET"] };
       default:
         return null;
     }
@@ -216,11 +218,6 @@ function resolveRoute(path: string): Route | null {
     // /v1/vnc/tunnel no es una ruta normal: lo atiende el evento «upgrade».
     if (rest.length !== 2 || rest[1] !== "info") return null;
     return { name: "vnc_info", pattern: "/v1/vnc/info", methods: ["GET"] };
-  }
-
-  if (rest[0] === "addresses") {
-    if (rest.length !== 1) return null;
-    return { name: "addresses", pattern: "/v1/addresses", methods: ["GET"] };
   }
 
   if (rest[0] === "pair") {
