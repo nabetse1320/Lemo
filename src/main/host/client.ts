@@ -9,8 +9,13 @@ import type { Socket } from "node:net";
 import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import tls, { type TLSSocket } from "node:tls";
+import { StringDecoder } from "node:string_decoder";
 import {
+  AGENT_SSE_PING_MS,
   EXEC_DEFAULT_TIMEOUT_MS,
+  type AgentApprovalRequest,
+  type AgentEnvelope,
+  type AgentSessionsResponse,
   HOST_DEFAULT_PORT,
   type BrainCredentials,
   type BrainSettingsPatch,
@@ -48,6 +53,7 @@ import {
   VNC_UPGRADE_PROTOCOL,
 } from "../../shared/host-protocol";
 import type { HostPairing } from "../auth/types";
+import { SseParser, type SseBlock, parseAgentEnvelope, parseHttpDate } from "./event-stream";
 
 const TIMEOUT_MS = 8_000;
 const UNPAIR_TIMEOUT_MS = 2_000;
@@ -70,6 +76,11 @@ const BRAIN_TIMEOUT_MS = 10_000;
 const BRAIN_OLD_MESSAGE = "Tu Lemo Host no tiene cerebro: actualízalo.";
 const TASKS_OLD_MESSAGE = "Tu Lemo Host no tiene tareas programadas: actualízalo.";
 const BRAIN_STATUS_PATH = "/v1/brain/status";
+const AGENT_EVENTS_PATH = "/v1/agent/events";
+const AGENT_APPROVAL_PATH = "/v1/agent/approval";
+const AGENT_SESSIONS_PATH = "/v1/agent/sessions";
+/** Sin datos durante más tiempo que esto se da la conexión por muerta (el host envía un ping cada 20 s). */
+const AGENT_STREAM_IDLE_MS = AGENT_SSE_PING_MS * 2 + 5_000;
 const BRAIN_SETTINGS_PATH = "/v1/brain/settings";
 const BRAIN_CREDENTIALS_PATH = "/v1/brain/credentials";
 const PAIR_NEW_PATH = "/v1/pair/new";
@@ -792,6 +803,118 @@ export class HostClient {
     } catch (err) {
       throw brainFailure(err, this.address);
     }
+  }
+
+  /** Conversaciones del cerebro del host (resúmenes, la más reciente primero). 10 s como máximo. */
+  async agentSessions(): Promise<AgentSessionsResponse> {
+    try {
+      return await this.call<AgentSessionsResponse>("GET", AGENT_SESSIONS_PATH, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw brainFailure(err, this.address);
+    }
+  }
+
+  /**
+   * Responde un permiso pendiente del cerebro del host. HostApiError con status 404 si ya no estaba
+   * pendiente (lo respondieron en otro dispositivo o caducó).
+   */
+  async respondAgentApproval(req: AgentApprovalRequest): Promise<void> {
+    try {
+      await this.call<unknown>("POST", AGENT_APPROVAL_PATH, req, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw toHostError(err, this.address);
+    }
+  }
+
+  /**
+   * Flujo de eventos del cerebro (SSE, GET /v1/agent/events). Sin cursor, el host solo envía lo que pase
+   * desde que se conecta; con `after` hay que mandar también `epoch` (si no, responde resync). onOpen recibe
+   * la hora del host (cabecera Date, en ms, o undefined). Cada sobre válido va a onEnvelope. Resuelve cuando
+   * el host cierra el flujo; rechaza si falla, si no llega nada en AGENT_STREAM_IDLE_MS o si se cancela con
+   * signal. Nunca registra el contenido de los eventos.
+   */
+  async streamAgentEvents(
+    cursor: { after?: number; epoch?: string },
+    handlers: { onOpen: (hostNow: number | undefined) => void; onEnvelope: (envelope: AgentEnvelope) => void },
+    signal: AbortSignal,
+  ): Promise<void> {
+    const query = cursor.after !== undefined && cursor.epoch !== undefined
+      ? `?after=${cursor.after}&epoch=${encodeURIComponent(cursor.epoch)}`
+      : "";
+    const headers: Record<string, string> = { accept: "text/event-stream" };
+    if (this.pairing.token !== "") headers.authorization = `Bearer ${this.pairing.token}`;
+
+    let res: IncomingMessage;
+    try {
+      res = await streamSend({
+        host: this.pairing.address,
+        port: this.pairing.port,
+        method: "GET",
+        path: `${AGENT_EVENTS_PATH}${query}`,
+        headers,
+        idleMs: AGENT_STREAM_IDLE_MS,
+        pin: this.pinned,
+        signal,
+      });
+    } catch (err) {
+      throw brainFailure(err, this.address, signal);
+    }
+    const status = res.statusCode ?? 0;
+    if (status < 200 || status >= 300) {
+      res.resume();
+      let body = "";
+      try {
+        body = await readText(res, ERROR_BODY_MAX_BYTES);
+      } catch (err) {
+        throw brainFailure(err, this.address, signal);
+      }
+      try {
+        parseResponse<unknown>({ status, body, peerRaw: undefined }, this.address);
+      } catch (err) {
+        throw brainFailure(err, this.address, signal);
+      }
+      throw new HostApiError("Respuesta no válida del host.", status);
+    }
+
+    handlers.onOpen(parseHttpDate(res.headers.date));
+    const decoder = new StringDecoder("utf8");
+    const parser = new SseParser();
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: Error): void => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        res.destroy();
+        if (err) reject(err);
+        else resolve();
+      };
+      const onAbort = (): void => finish(new HostAbortedError(ABORTED_MESSAGE));
+      signal.addEventListener("abort", onAbort, { once: true });
+      res.on("data", (chunk: Buffer) => {
+        let blocks: SseBlock[];
+        try {
+          blocks = parser.push(decoder.write(chunk));
+        } catch {
+          finish(new HostApiError("Respuesta no válida del host.", status));
+          return;
+        }
+        for (const block of blocks) {
+          const envelope = parseAgentEnvelope(block.data);
+          if (!envelope) continue;
+          try {
+            handlers.onEnvelope(envelope);
+          } catch {
+            // Un aviso que falla no corta el flujo de los demás.
+          }
+        }
+      });
+      res.on("end", () => finish());
+      res.on("error", (err) => finish(signal.aborted ? new HostAbortedError(ABORTED_MESSAGE) : toHostError(err, this.address) as Error));
+      res.on("close", () =>
+        finish(signal.aborted ? new HostAbortedError(ABORTED_MESSAGE) : new HostNetworkError(`Se cerró la conexión con ${this.address}.`)),
+      );
+    });
   }
 
   /** Pide un código para emparejar otro dispositivo (el móvil). Válido 10 minutos, un solo uso. */

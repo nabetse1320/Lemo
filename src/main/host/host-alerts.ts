@@ -1,0 +1,386 @@
+// Avisos del portátil en Windows (main process). Mantiene UNA conexión SSE con el cerebro del host
+// emparejado y convierte lo que pasa allí en avisos del sistema y en tarjetas de permiso del chat:
+//   - notification (tareas programadas, notify_user): aviso de Windows; al pulsarlo se abre la conversación.
+//   - approval_request (permiso o petición de ayuda de una conversación del portátil): tarjeta en el chat y,
+//     si Lemo no está delante, aviso de Windows. La respuesta vuelve al portátil (id con prefijo "host:").
+//   - approval_resolved: se cierran la tarjeta y su aviso.
+// Empieza «desde ahora»: no reproduce el historial. Tras una caída reconecta con el cursor (after + epoch).
+import { Notification, nativeImage } from "electron";
+import type { AgentEnvelope, BrainStatus } from "../../shared/host-protocol";
+import type { AssistantEvent } from "../../shared/types";
+import { HostAbortedError, HostApiError, HostError, type HostClient } from "./client";
+import {
+  EnvelopeCursor,
+  RETRY_MIN_MS,
+  RecentIds,
+  clipText,
+  isOlderThan,
+  nextRetryDelay,
+  type EnvelopeVerdict,
+} from "./event-stream";
+
+/** Prefijo de los ids de permisos del portátil en el chat: respondApproval los envía al host. */
+export const HOST_APPROVAL_PREFIX = "host:";
+
+/** Eventos más viejos que esto (reloj del host) no se avisan: son un reenvío tras reconectar. */
+const MAX_EVENT_AGE_MS = 2 * 60_000;
+/** Al conectar se muestran los permisos pendientes de los últimos 30 min. */
+const PENDING_MAX_AGE_MS = 30 * 60_000;
+/** Ids recordados para no avisar dos veces. */
+const REMEMBERED_IDS = 200;
+const NOTIFY_TEXT_MAX = 250;
+const TITLE_MAX = 120;
+const SESSION_TITLE_MAX = 80;
+const APPROVAL_BODY_MAX = 200;
+
+export interface HostAlertsDeps {
+  /** Cliente del host emparejado (cambia al emparejar o desvincular), o null. */
+  getClient: () => HostClient | null;
+  /** Ajuste hostAlerts. */
+  enabled: () => boolean;
+  /** Envía un evento a la ventana de Lemo (no pasa por el historial de conversaciones). */
+  emit: (event: AssistantEvent) => void;
+  /** true si Lemo está visible y con el foco: entonces no hace falta aviso de Windows para sus permisos. */
+  lemoInFront: () => boolean;
+  /** Muestra Lemo (al pulsar un aviso de permiso). */
+  showLemo: () => void;
+  /** Muestra una conversación guardada (al pulsar un aviso de una tarea). */
+  openSession: (sessionId: string) => void;
+  /** Icono de la app para los avisos. */
+  iconPath: string;
+}
+
+/** Permiso del portátil que está en el chat y sin cerrar. */
+interface PendingCard {
+  summary: string;
+  kind?: "handoff";
+  sessionTitle?: string;
+}
+
+interface ApprovalRequest {
+  id: string;
+  sessionId: string;
+  summary: string;
+  kind?: "handoff";
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** Primera línea con texto del resumen (el resto son detalles: comando, rutas…). */
+function firstLine(text: string): string {
+  return text.split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
+}
+
+function cardEvent(hostId: string, card: PendingCard): AssistantEvent {
+  return {
+    type: "approval_request",
+    id: HOST_APPROVAL_PREFIX + hostId,
+    summary: card.summary,
+    ...(card.kind ? { kind: card.kind } : {}),
+    source: "host",
+    ...(card.sessionTitle ? { sessionTitle: card.sessionTitle } : {}),
+  };
+}
+
+export class HostAlerts {
+  private client: HostClient | null = null;
+  private controller: AbortController | null = null;
+  private readonly cursor = new EnvelopeCursor();
+  /** Hora del host menos la de este equipo (ms), medida con la cabecera Date. */
+  private clockOffsetMs = 0;
+  /** Avisos y permisos ya tratados (para no repetirlos al reconectar). Clave: "n:<id>" o "a:<id>". */
+  private readonly seen = new RecentIds(REMEMBERED_IDS);
+  /** Permisos ya cerrados (respondidos, cancelados o caducados), por id del host. */
+  private readonly closed = new RecentIds(REMEMBERED_IDS);
+  /** Tarjetas de permiso en el chat y sin cerrar, por id del host. */
+  private readonly cards = new Map<string, PendingCard>();
+  /**
+   * Avisos de Windows abiertos, por clave. Hay que guardar la referencia: si no, Electron los recoge y
+   * dejan de llegar sus clics.
+   */
+  private readonly toasts = new Map<string, Notification>();
+  private disposed = false;
+
+  constructor(private readonly deps: HostAlertsDeps) {}
+
+  /**
+   * Ajusta la conexión a lo que toca: una sola si hay host emparejado y el ajuste está activo, ninguna si
+   * no. Llamar al arrancar, al cambiar ajustes, al cambiar el estado del host y al emparejar o desvincular.
+   */
+  refresh(): void {
+    if (this.disposed) return;
+    const next = this.deps.enabled() ? this.deps.getClient() : null;
+    if (next === this.client) return;
+    this.stop();
+    this.client = next;
+    if (next) this.start(next);
+  }
+
+  /**
+   * Respuesta de un permiso del portátil (id "host:<id>") desde el chat. 404 = ya estaba respondido o
+   * caducado: se cierra. Otro fallo: el permiso sigue pendiente en el portátil y la tarjeta vuelve a salir.
+   */
+  async respond(id: string, allow: boolean): Promise<void> {
+    if (!id.startsWith(HOST_APPROVAL_PREFIX)) return;
+    const hostId = id.slice(HOST_APPROVAL_PREFIX.length);
+    const client = this.deps.getClient();
+    if (!client) {
+      this.closeApproval(hostId);
+      return;
+    }
+    try {
+      await client.respondAgentApproval({ id: hostId, allow });
+      this.closeApproval(hostId);
+    } catch (err) {
+      if (err instanceof HostApiError && err.status === 404) {
+        this.closeApproval(hostId);
+        return;
+      }
+      const card = this.cards.get(hostId);
+      if (card) this.deps.emit(cardEvent(hostId, card));
+      this.deps.emit({ type: "error", message: "No pude enviar tu respuesta al portátil. El permiso sigue pendiente." });
+    }
+  }
+
+  /** Apaga la conexión y cierra los avisos (al salir de la app). */
+  dispose(): void {
+    this.disposed = true;
+    this.stop();
+    this.client = null;
+    // Los avisos (recordatorios, resultados) se quedan en el centro de notificaciones de Windows;
+    // los permisos se quitan porque ya no se pueden responder desde aquí.
+    for (const key of [...this.toasts.keys()]) if (key.startsWith("a:")) this.closeToast(key);
+    this.toasts.clear();
+  }
+
+  // ---------- Conexión ----------
+
+  private start(client: HostClient): void {
+    this.controller = new AbortController();
+    this.cursor.reset();
+    void this.loop(client, this.controller.signal);
+  }
+
+  private stop(): void {
+    this.controller?.abort();
+    this.controller = null;
+    this.cursor.reset();
+  }
+
+  /** Bucle de conexión: reconecta con espera creciente (2 s → 60 s) hasta que se cancele. */
+  private async loop(client: HostClient, signal: AbortSignal): Promise<void> {
+    let delay = RETRY_MIN_MS;
+    while (!signal.aborted) {
+      try {
+        await client.streamAgentEvents(
+          this.cursor.query(),
+          {
+            onOpen: (hostNow) => {
+              if (signal.aborted) return;
+              delay = RETRY_MIN_MS;
+              if (hostNow !== undefined) this.clockOffsetMs = hostNow - Date.now();
+              void this.syncPending(client, signal);
+            },
+            onEnvelope: (envelope) => this.onEnvelope(client, envelope, signal),
+          },
+          signal,
+        );
+        if (signal.aborted) return;
+        console.log("Avisos del portátil: se cerró la conexión; reconecto.");
+      } catch (err) {
+        if (signal.aborted || err instanceof HostAbortedError) return;
+        console.warn(`Avisos del portátil: sin conexión (${err instanceof HostError ? err.message : "error"}).`);
+      }
+      await sleep(delay, signal);
+      delay = nextRetryDelay(delay);
+    }
+  }
+
+  private hostNow(): number {
+    return Date.now() + this.clockOffsetMs;
+  }
+
+  private onEnvelope(client: HostClient, envelope: AgentEnvelope, signal: AbortSignal): void {
+    if (signal.aborted) return;
+    const verdict: EnvelopeVerdict = this.cursor.accept(envelope);
+    if (verdict === "duplicate") return;
+    // El host reinició (otro epoch): el estado de los permisos se recarga; los sobres viejos no se avisan.
+    if (verdict === "epoch") {
+      void this.syncPending(client, signal);
+      return;
+    }
+    if (isOlderThan(envelope.at, this.hostNow(), MAX_EVENT_AGE_MS)) return;
+
+    const event = envelope.event;
+    switch (event.type) {
+      case "notification":
+        this.onNotification(envelope.sessionId, event);
+        break;
+      case "approval_request": {
+        const id = str(event.id);
+        if (id === undefined) break;
+        void this.showApproval(
+          client,
+          {
+            id,
+            sessionId: envelope.sessionId,
+            summary: str(event.summary) ?? "",
+            ...(event.kind === "handoff" ? { kind: "handoff" as const } : {}),
+          },
+          true,
+          signal,
+        );
+        break;
+      }
+      case "approval_resolved": {
+        const id = str(event.id);
+        if (id !== undefined) this.closeApproval(id);
+        break;
+      }
+      case "resync":
+        void this.syncPending(client, signal);
+        break;
+      default:
+        // tasks_changed, session_updated… no avisan.
+        break;
+    }
+  }
+
+  // ---------- Avisos y permisos ----------
+
+  private onNotification(sessionId: string, event: Record<string, unknown>): void {
+    const id = str(event.id);
+    if (id === undefined || !this.seen.add(`n:${id}`)) return;
+    const title = clipText(str(event.title) ?? "", TITLE_MAX) || "Lemo";
+    const text = clipText(str(event.text) ?? "", NOTIFY_TEXT_MAX);
+    this.toast(`n:${id}`, title, text, () => {
+      if (sessionId !== "") this.deps.openSession(sessionId);
+      else this.deps.showLemo();
+    });
+    console.log("Aviso del portátil recibido.");
+  }
+
+  /**
+   * Muestra la tarjeta de un permiso del portátil y, si Lemo no está delante y `notify`, un aviso de
+   * Windows. El título de la conversación se pide al host (si falla, la tarjeta sale sin él).
+   */
+  private async showApproval(client: HostClient, req: ApprovalRequest, notify: boolean, signal: AbortSignal): Promise<void> {
+    if (this.closed.has(req.id) || !this.seen.add(`a:${req.id}`)) return;
+    const sessionTitle = await this.titleOf(client, req.sessionId);
+    // Respondido o cerrado mientras se pedía el título: no hay nada que mostrar.
+    if (signal.aborted || this.closed.has(req.id)) return;
+
+    const card: PendingCard = {
+      summary: req.summary,
+      ...(req.kind ? { kind: req.kind } : {}),
+      ...(sessionTitle ? { sessionTitle } : {}),
+    };
+    this.cards.set(req.id, card);
+    this.deps.emit(cardEvent(req.id, card));
+
+    if (notify && !this.deps.lemoInFront()) {
+      const line = firstLine(req.summary);
+      const body = sessionTitle ? `${line} · ${sessionTitle}` : line;
+      this.toast(
+        `a:${req.id}`,
+        req.kind === "handoff" ? "Lemo necesita tu ayuda" : "Lemo pide permiso",
+        clipText(body, APPROVAL_BODY_MAX),
+        () => this.deps.showLemo(),
+      );
+    }
+  }
+
+  /** Permisos pendientes del host (GET /v1/brain/status) que aún no se mostraron. */
+  private async syncPending(client: HostClient, signal: AbortSignal): Promise<void> {
+    let status: BrainStatus;
+    try {
+      status = await client.brainStatus();
+    } catch {
+      // Se volverá a mirar al reconectar.
+      return;
+    }
+    if (signal.aborted) return;
+    const now = this.hostNow();
+    for (const pending of status.approvals ?? []) {
+      if (isOlderThan(pending.at, now, PENDING_MAX_AGE_MS)) continue;
+      // Al arrancar, solo un handoff tiene aviso de Windows: el resto, solo la tarjeta.
+      await this.showApproval(
+        client,
+        {
+          id: pending.id,
+          sessionId: pending.sessionId,
+          summary: pending.summary,
+          ...(pending.kind === "handoff" ? { kind: "handoff" as const } : {}),
+        },
+        pending.kind === "handoff",
+        signal,
+      );
+    }
+  }
+
+  private async titleOf(client: HostClient, sessionId: string): Promise<string | undefined> {
+    if (sessionId === "") return undefined;
+    try {
+      const { items } = await client.agentSessions();
+      const found = items.find((s) => s.id === sessionId);
+      return found?.title ? clipText(found.title, SESSION_TITLE_MAX) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Cierra un permiso: quita su tarjeta y su aviso, y lo avisa a la ventana. */
+  private closeApproval(hostId: string): void {
+    this.closed.add(hostId);
+    this.cards.delete(hostId);
+    this.closeToast(`a:${hostId}`);
+    this.deps.emit({ type: "approval_cancelled", id: HOST_APPROVAL_PREFIX + hostId });
+  }
+
+  // ---------- Avisos de Windows ----------
+
+  private toast(key: string, title: string, body: string, onClick: () => void): void {
+    if (!Notification.isSupported()) return;
+    this.closeToast(key);
+    const toast = new Notification({
+      title,
+      body,
+      icon: nativeImage.createFromPath(this.deps.iconPath),
+      silent: false,
+    });
+    this.toasts.set(key, toast);
+    toast.on("click", () => {
+      if (this.toasts.get(key) === toast) this.toasts.delete(key);
+      onClick();
+    });
+    toast.on("close", () => {
+      if (this.toasts.get(key) === toast) this.toasts.delete(key);
+    });
+    toast.show();
+  }
+
+  private closeToast(key: string): void {
+    const toast = this.toasts.get(key);
+    if (!toast) return;
+    this.toasts.delete(key);
+    toast.close();
+  }
+}

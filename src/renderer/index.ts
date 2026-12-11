@@ -207,8 +207,11 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       else if (settings?.voice) speakReply(e.text, settings);
       break;
     case "approval_request":
-      chat.showApproval(e.id, e.summary, e.kind);
+      chat.showApproval({ id: e.id, summary: e.summary, kind: e.kind, source: e.source, sessionTitle: e.sessionTitle });
       call.onApprovalRequested();
+      break;
+    case "approval_cancelled":
+      chat.cancelApproval(e.id);
       break;
     case "file_shared":
       chat.showSharedFile(e.file);
@@ -263,6 +266,9 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
       break;
     case "open_settings":
       chat.showSettings();
+      break;
+    case "open_session":
+      chat.openSessionById(e.sessionId);
       break;
     case "stop":
       // Atajo global de detener: también calla a Lemo, cuelga la llamada y corta el dictado.

@@ -1,6 +1,6 @@
 {
   "name": "lemo",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Lemo: asistente de IA flotante con computer use",
   "main": "dist/main.js",
   "private": true,

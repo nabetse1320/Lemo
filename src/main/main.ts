@@ -75,6 +75,7 @@ import { SessionStore } from "./sessions/store";
 import { SessionRecorder } from "./sessions/recorder";
 import { HostManager } from "./host/manager";
 import { HostClient, HostNetworkError } from "./host/client";
+import { HOST_APPROVAL_PREFIX, HostAlerts } from "./host/host-alerts";
 import { VncLauncher, findVncViewer } from "./vnc";
 import { Updater } from "./updates";
 import { ScreenViewer } from "./screen-viewer";
@@ -122,6 +123,8 @@ let memory: MemoryStore;
 let sessions: SessionStore;
 let recorder: SessionRecorder;
 let hostManager: HostManager;
+/** Avisos de Windows y permisos de las conversaciones del portátil (una conexión SSE con el host). */
+let hostAlerts: HostAlerts;
 /** «Tomar el control del portátil»: TigerVNC contra el escritorio del host emparejado. */
 let vnc: VncLauncher;
 let updater: Updater;
@@ -229,8 +232,23 @@ async function start(): Promise<void> {
     onStatus: (status) => {
       sendToRenderer(IPC.hostStatus, status);
       onHostStatusForBrain(status);
+      hostAlerts.refresh();
       refreshTrayMenu();
     },
+  });
+
+  hostAlerts = new HostAlerts({
+    getClient: () => hostManager.getClient(),
+    enabled: () => store.get().hostAlerts,
+    // Va directo a la ventana: no es una respuesta del asistente, no cuenta como actividad ni pasa por el historial.
+    emit: (e) => sendToRenderer(IPC.assistantEvent, e),
+    lemoInFront,
+    showLemo: () => showLemo(),
+    openSession: (sessionId) => {
+      showLemo();
+      sendWindowEvent({ type: "open_session", sessionId });
+    },
+    iconPath: appIconPath(),
   });
 
   screenViewer = new ScreenViewer({
@@ -354,6 +372,7 @@ async function start(): Promise<void> {
   createTray();
   registerHotkeys(store.get());
   hostManager.start();
+  hostAlerts.refresh();
   void repointStartAtLogin();
   setTimeout(() => void updater.check(), 8_000);
   setInterval(() => void updater.check(), UPDATE_CHECK_MS);
@@ -951,6 +970,11 @@ function checkIdle(): void {
 
 // ---------- Aprobaciones y parada ----------
 
+/** Lemo está visible, sin ocultarse y con el foco: sus permisos no necesitan aviso de Windows. */
+function lemoInFront(): boolean {
+  return visible && !hiding && !!win && !win.isDestroyed() && win.isFocused();
+}
+
 function requestApproval(summary: string, opts?: ApprovalOptions): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     // Hay que poder pulsar «Permitir»: aunque Lemo acabe de usar el mouse, vuelve a aceptar clics.
@@ -1205,6 +1229,11 @@ function registerIpc(): void {
   onIpc(IPC.respondApproval, (id, approved) => {
     if (typeof id !== "string") return;
     bumpActivity();
+    // Los permisos del portátil (prefijo "host:") se responden en el host; el resto, aquí.
+    if (id.startsWith(HOST_APPROVAL_PREFIX)) {
+      void hostAlerts.respond(id, approved === true);
+      return;
+    }
     pendingApprovals.get(id)?.(approved === true);
   });
 
@@ -1221,6 +1250,7 @@ function registerIpc(): void {
       registerHotkeys(after);
     }
     hostManager.refresh();
+    hostAlerts.refresh();
     scheduleBrainSync();
     return toPublic();
   });
@@ -1336,10 +1366,18 @@ function registerIpc(): void {
     if (typeof address !== "string" || typeof code !== "string") throw new Error("Datos de emparejamiento no válidos.");
     if (address.length > 300 || code.length > 64) throw new Error("Datos de emparejamiento no válidos.");
     bumpActivity();
-    return hostManager.pair(address, code);
+    return hostManager.pair(address, code).then((status) => {
+      hostAlerts.refresh();
+      return status;
+    });
   });
 
-  handleIpc(IPC.unpairHost, () => hostManager.unpair());
+  handleIpc(IPC.unpairHost, () =>
+    hostManager.unpair().then((status) => {
+      hostAlerts.refresh();
+      return status;
+    }),
+  );
   handleIpc(IPC.getHostStatus, () => hostManager.getStatus());
   handleIpc(IPC.syncHostNow, () => hostManager.syncNow());
 
@@ -1564,6 +1602,7 @@ function quitApp(): void {
   quitting = true;
   if (idleTimer) clearInterval(idleTimer);
   if (brainSyncTimer) clearTimeout(brainSyncTimer);
+  hostAlerts.dispose();
   hostManager.stop();
   // Cierra el servidor local del escritorio remoto; TigerVNC (si está abierto) sigue abierto.
   vnc.dispose();

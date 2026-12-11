@@ -91,6 +91,16 @@ export function formatAccelerator(accelerator: string): string {
     .join("+");
 }
 
+
+/** Un permiso pendiente tal como llega en approval_request. */
+export interface ApprovalCard {
+  id: string;
+  summary: string;
+  kind?: "handoff";
+  source?: "host";
+  sessionTitle?: string;
+}
+
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -155,6 +165,9 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly statusText: HTMLElement;
   private readonly approvalEl: HTMLElement;
   private readonly approvalControlBtn: HTMLButtonElement;
+  private readonly approvalSource: HTMLElement;
+  private readonly approvalSourceText: HTMLElement;
+  private readonly approvalMore: HTMLElement;
   private readonly approvalDenyBtn: HTMLButtonElement;
   private readonly approvalAllowBtn: HTMLButtonElement;
   private readonly approvalText: HTMLElement;
@@ -194,6 +207,11 @@ export class ChatPanel implements VoiceUi, CallUi {
   private sessionsVisible = false;
   private statusMessage = "";
   private approvalId: string | null = null;
+  /**
+   * Permisos pendientes en orden de llegada (este PC y el portátil pueden pedir a la vez): se muestra
+   * el primero y, al responderlo, el siguiente.
+   */
+  private approvalQueue: ApprovalCard[] = [];
   /** Burbuja de Lemo que se está escribiendo en streaming. */
   private streamBody: HTMLElement | null = null;
   private streamText = "";
@@ -294,7 +312,18 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.approvalDenyBtn = denyBtn;
     this.approvalAllowBtn = allowBtn;
     approvalActions.append(this.approvalControlBtn, denyBtn, allowBtn);
-    this.approvalEl.append(this.approvalText, this.approvalDetail, approvalActions);
+    // Origen (solo si lo pide el portátil) y cuántos más esperan.
+    const approvalHead = make("div", "approval-head");
+    this.approvalSource = make("span", "approval-source");
+    this.approvalSource.hidden = true;
+    const sourceDot = make("span", "approval-source-dot");
+    sourceDot.setAttribute("aria-hidden", "true");
+    this.approvalSourceText = make("span", "approval-source-text");
+    this.approvalSource.append(sourceDot, this.approvalSourceText);
+    this.approvalMore = make("span", "approval-more");
+    this.approvalMore.hidden = true;
+    approvalHead.append(this.approvalSource, this.approvalMore);
+    this.approvalEl.append(approvalHead, this.approvalText, this.approvalDetail, approvalActions);
 
     const row = make("div", "input-row");
     this.input = make("textarea", "input interactive");
@@ -355,15 +384,7 @@ export class ChatPanel implements VoiceUi, CallUi {
         this.updateActive(s);
         this.hooks.onSettingsSaved(s);
       },
-      onOpenSession: (id) => {
-        void window.lemo.openSession(id).then(
-          (session) => {
-            this.hideSettings();
-            this.loadSession(session);
-          },
-          (err: unknown) => this.showNotice(`No se pudo abrir la conversación: ${cleanErrorText(err)}`),
-        );
-      },
+      onOpenSession: (id) => this.openSessionById(id),
     });
 
     this.sessions = new SessionsPanel({
@@ -669,7 +690,7 @@ export class ChatPanel implements VoiceUi, CallUi {
   reset(reason: string): void {
     this.streamBody = null;
     this.streamText = "";
-    this.hideApproval();
+    this.dropLocalApprovals();
     this.clearScreenPreview();
     this.list.replaceChildren(make("div", "msg-note", reason));
     this.setBusy(false);
@@ -708,10 +729,48 @@ export class ChatPanel implements VoiceUi, CallUi {
    * Muestra la tarjeta de aprobación. La primera línea del resumen es la frase; las siguientes
    * (comando, rutas…) van en un bloque monoespaciado. Un resumen de una línea se ve igual que antes.
    */
-  /** kind "handoff": Lemo necesita que el usuario haga algo en el portátil (iniciar sesión…). */
-  showApproval(id: string, summary: string, kind?: "handoff"): void {
+  /**
+   * kind "handoff": Lemo necesita que el usuario haga algo en el portátil (iniciar sesión…).
+   * source "host": lo pide una conversación del portátil (tarea o móvil); se indica de cuál.
+   */
+  showApproval(card: ApprovalCard): void {
+    if (!this.approvalQueue.some((c) => c.id === card.id)) this.approvalQueue.push(card);
+    if (this.approvalId !== null && this.approvalId !== card.id) {
+      this.renderQueueCount();
+      return;
+    }
     this.closeOverlays();
+    this.paintApproval(card);
+    this.ensureOpen(false);
+    this.scrollToEnd();
+  }
+
+  /** Lo respondieron en otro dispositivo o caducó. */
+  cancelApproval(id: string): void {
+    const wasShown = this.approvalId === id;
+    this.approvalQueue = this.approvalQueue.filter((c) => c.id !== id);
+    if (wasShown) this.showNextApproval();
+    else this.renderQueueCount();
+  }
+
+  private showNextApproval(): void {
+    const next = this.approvalQueue[0];
+    if (next) this.paintApproval(next);
+    else this.hideApproval();
+  }
+
+  private renderQueueCount(): void {
+    const more = this.approvalQueue.length - 1;
+    this.approvalMore.hidden = more < 1;
+    this.approvalMore.textContent = more === 1 ? "+1 pendiente" : `+${more} pendientes`;
+  }
+
+  private paintApproval({ id, summary, kind, source, sessionTitle }: ApprovalCard): void {
     this.approvalId = id;
+    const fromHost = source === "host";
+    this.approvalSource.hidden = !fromHost;
+    this.approvalSourceText.textContent = sessionTitle ? `En el portátil · ${sessionTitle}` : "En el portátil";
+    this.renderQueueCount();
     const handoff = kind === "handoff";
     this.approvalEl.classList.toggle("is-handoff", handoff);
     this.approvalControlBtn.hidden = !handoff;
@@ -723,8 +782,15 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.approvalDetail.textContent = detail;
     this.approvalDetail.hidden = detail === "";
     this.approvalEl.hidden = false;
-    this.ensureOpen(false);
-    this.scrollToEnd();
+  }
+
+  /**
+   * Al cambiar de conversación los permisos de este PC ya no aplican (main los rechaza); los del
+   * portátil siguen pendientes allí, así que se quedan.
+   */
+  private dropLocalApprovals(): void {
+    this.approvalQueue = this.approvalQueue.filter((c) => c.source === "host");
+    this.showNextApproval();
   }
 
   private hideApproval(): void {
@@ -733,10 +799,12 @@ export class ChatPanel implements VoiceUi, CallUi {
   }
 
   private respond(approved: boolean): void {
-    if (this.approvalId === null) return;
-    window.lemo.respondApproval(this.approvalId, approved);
-    this.hideApproval();
-    this.hooks.onApprovalAnswered();
+    const id = this.approvalId;
+    if (id === null) return;
+    window.lemo.respondApproval(id, approved);
+    this.approvalQueue = this.approvalQueue.filter((c) => c.id !== id);
+    this.showNextApproval();
+    if (this.approvalId === null) this.hooks.onApprovalAnswered();
   }
 
   // ---------- Ajustes ----------
@@ -792,6 +860,17 @@ export class ChatPanel implements VoiceUi, CallUi {
     if (this.sessionsVisible) this.hideSessions();
   }
 
+  /** Abre una conversación guardada por su id (tareas, notificaciones del portátil). */
+  openSessionById(id: string): void {
+    void window.lemo.openSession(id).then(
+      (session) => {
+        this.hideSettings();
+        this.loadSession(session);
+      },
+      (err: unknown) => this.showNotice(`No se pudo abrir la conversación: ${cleanErrorText(err)}`),
+    );
+  }
+
   /** Pinta una conversación guardada (ya abierta en main) como la conversación en curso. */
   loadSession(session: Session): void {
     this.hideSessions();
@@ -799,7 +878,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.hooks.onStop();
     this.streamBody = null;
     this.streamText = "";
-    this.hideApproval();
+    this.dropLocalApprovals();
     this.clearScreenPreview();
     const when = new Intl.DateTimeFormat("es", {
       day: "numeric",

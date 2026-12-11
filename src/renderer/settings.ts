@@ -497,6 +497,7 @@ export class SettingsPanel {
   /** Se está abriendo TigerVNC. */
   private vncBusy = false;
   private readonly historyInput: HTMLInputElement;
+  private readonly hostAlertsInput: HTMLInputElement;
   private readonly saveBtn: HTMLButtonElement;
   private readonly statusEl: HTMLElement;
   private readonly dirtyEl: HTMLSpanElement;
@@ -722,6 +723,21 @@ export class SettingsPanel {
       startupRow,
       make("p", "hint", "Arranca escondido: llámalo con el atajo o desde el icono de la bandeja."),
       this.startupStatusEl,
+    );
+
+    // Avisos del portátil como notificaciones de Windows (además de en el móvil).
+    this.hostAlertsInput = document.createElement("input");
+    this.hostAlertsInput.id = "lemo-host-alerts";
+    const hostAlertsRow = checkbox(this.hostAlertsInput, "Avisarme en Windows de lo que pasa en el portátil");
+    const alertsSection = section(
+      "Avisos",
+      hostAlertsRow,
+      make(
+        "p",
+        "hint",
+        "Recordatorios, resultados de tareas y cuando Lemo te pide permiso o ayuda en el portátil. " +
+          "Te llegan también al móvil; respondes en el que tengas a mano.",
+      ),
     );
 
     this.updateTextEl = make("p", "update-text");
@@ -1072,6 +1088,7 @@ export class SettingsPanel {
       "general",
       updateSection,
       startupSection,
+      alertsSection,
       field("Atajo para mostrar/esconder", this.hotkeyInput.id, this.hotkeyInput),
       field("Atajo para detener", this.stopHotkeyInput.id, this.stopHotkeyInput),
       field("Esconderse tras (minutos, 0 = nunca)", this.idleInput.id, this.idleInput),
@@ -1618,6 +1635,7 @@ export class SettingsPanel {
     for (const [value, input] of this.handsPcInputs) input.checked = value === s.handsApprovalPc;
     for (const [value, input] of this.handsHostInputs) input.checked = value === s.handsApprovalHost;
     this.historyInput.checked = s.saveHistory;
+    this.hostAlertsInput.checked = s.hostAlerts;
     this.memoryInput.checked = s.memory;
     this.webSearchInput.checked = s.webSearch;
     this.storageLocalInput.checked = s.storageTarget !== "host";
@@ -2856,6 +2874,7 @@ export class SettingsPanel {
       handsApprovalHost: checkedChoice(this.handsHostInputs, "standard"),
       memory: this.memoryInput.checked,
       saveHistory: this.historyInput.checked,
+      hostAlerts: this.hostAlertsInput.checked,
       webSearch: this.webSearchInput.checked,
       // Sin host emparejado la radio "host" está deshabilitada: se guarda "local".
       storageTarget: this.storageHostInput.checked && !this.storageHostInput.disabled ? "host" : "local",

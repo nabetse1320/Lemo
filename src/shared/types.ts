@@ -265,6 +265,8 @@ export interface Settings {
   vncViewerPath: string;
   /** Permitir que Lemo busque en internet (ver webSearchMode). Se aplica desde la próxima conversación. */
   webSearch: boolean;
+  /** Avisos del portátil en Windows: recordatorios, avisos de tareas y peticiones de permiso o ayuda de las conversaciones del portátil. */
+  hostAlerts: boolean;
 }
 
 /**
@@ -409,6 +411,7 @@ export const DEFAULT_SETTINGS: Settings = {
   screenDefault: "host",
   vncViewerPath: "",
   webSearch: false,
+  hostAlerts: true,
 };
 
 /** Estado de acceso de un proveedor visible para la UI (nunca incluye secretos). */
@@ -527,7 +530,21 @@ export type AssistantEvent =
    * algo en la pantalla del host (iniciar sesión, resolver un captcha…); la UI muestra «Ya terminé» y
    * «Cancelar» en vez de «Permitir». Sin kind, es un permiso normal.
    */
-  | { type: "approval_request"; id: string; summary: string; kind?: "handoff" }
+  | {
+      type: "approval_request";
+      id: string;
+      summary: string;
+      kind?: "handoff";
+      /**
+       * Quién lo pide. "host": una conversación del cerebro del portátil (una tarea programada o el
+       * móvil); la respuesta (respondApproval) se reenvía al portátil. Sin source, es este PC.
+       */
+      source?: "host";
+      /** Título de la conversación del portátil que lo pide (solo con source "host"). */
+      sessionTitle?: string;
+    }
+  /** Un permiso pendiente dejó de estarlo (lo respondieron en otro dispositivo o caducó): ocultarlo. */
+  | { type: "approval_cancelled"; id: string }
   /**
    * Nueva captura de la pantalla del HOST tomada por Lemo (no se emite para este PC): el chat
    * muestra una miniatura en vivo mientras trabaja. dataUrl = "data:image/jpeg;base64,…".
@@ -565,7 +582,12 @@ export type WindowEvent =
    */
   | { type: "relayout_prepare" }
   /** Cambió el estado de las actualizaciones (se comprueba al arrancar y cada 30 min). */
-  | { type: "update_status"; status: UpdateStatus };
+  | { type: "update_status"; status: UpdateStatus }
+  /**
+   * Abrir una conversación guardada en el chat (p. ej. al pulsar una notificación de Windows de un
+   * aviso del portátil). El renderer la pide con openSession(id) y la muestra.
+   */
+  | { type: "open_session"; sessionId: string };
 
 /** Estado que recibe la ventana «Pantalla de <host>» (ver main/screen-viewer.ts). */
 export interface ViewerUpdate {

@@ -777,6 +777,56 @@ select {
   gap: 8px;
 }
 
+/* Origen del permiso (conversación del portátil) y cuántos esperan detrás. */
+.approval-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.approval-head:has(> :not([hidden])) {
+  min-height: 16px;
+}
+
+.approval-head:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
+.approval-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.approval-source-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.approval-source-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.approval-more {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--card-border);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Petición de ayuda (iniciar sesión, captcha…): «Tomar el control» a la izquierda, el detalle como texto. */
 .approval-actions .approval-control {
   margin-right: auto;
