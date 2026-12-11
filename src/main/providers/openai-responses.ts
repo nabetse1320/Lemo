@@ -14,6 +14,15 @@ import { WEB_SEARCH_PROMPT, searchLabel } from "../search/tavily";
 import { FILES_TOOL_NAME, COMMAND_TOOL_NAME } from "../hands/types";
 import { BROWSER_TOOL_DESCRIPTION, BROWSER_TOOL_NAME, BROWSER_TOOL_PARAMETERS } from "../browser/tool";
 import {
+  NOTIFY_TOOL_DESCRIPTION,
+  NOTIFY_TOOL_NAME,
+  NOTIFY_TOOL_PARAMETERS,
+  TASKS_TOOL_DESCRIPTION,
+  TASKS_TOOL_NAME,
+  TASKS_TOOL_PARAMETERS,
+  tasksPromptSection,
+} from "../tasks/tool";
+import {
   COMMAND_TOOL_DESCRIPTION,
   COMMAND_TOOL_PARAMETERS,
   FILES_TOOL_DESCRIPTION,
@@ -72,6 +81,11 @@ export class ResponsesAssistant implements IAssistant {
   private browserActive = false;
   /** Sección «## Navegador del portátil» del prompt, fijada con browserActive. */
   private browserSection = "";
+  /** Tareas programadas y aviso al móvil fijados al empezar la conversación (ver tasks/tool.ts). */
+  private tasksActive = false;
+  private notifyActive = false;
+  /** Sección «## Tareas programadas» del prompt, fijada con tasksActive / notifyActive. */
+  private tasksSection = "";
   /** Sección "## Pantalla" del prompt, fijada al empezar la conversación (ver IScreenRouter.promptSection). */
   private screenSection = "";
   /** true cuando la pantalla de la conversación aún hay que elegir (reset) en la siguiente petición. */
@@ -140,6 +154,7 @@ export class ResponsesAssistant implements IAssistant {
         this.handsSection = "";
         this.handsPending = this.handsActive;
         this.fixBrowser();
+        this.fixTasks();
         this.screenSection = "";
         this.screenPending = true;
       }
@@ -201,9 +216,19 @@ export class ResponsesAssistant implements IAssistant {
     this.handsPending = false;
     this.browserActive = false;
     this.browserSection = "";
+    this.tasksActive = false;
+    this.notifyActive = false;
+    this.tasksSection = "";
     this.screenSection = "";
     this.screenPending = false;
     this.deps.emit({ type: "conversation_reset", reason });
+  }
+
+  /** Fija las tareas programadas y el aviso de la conversación (síncrono, como el navegador). */
+  private fixTasks(): void {
+    this.tasksActive = this.deps.tasks?.isAvailable() ?? false;
+    this.notifyActive = this.deps.notify !== undefined;
+    this.tasksSection = this.tasksActive || this.notifyActive ? tasksPromptSection(this.notifyActive) : "";
   }
 
   /** Fija el navegador de la conversación (síncrono: disponibilidad y sección del prompt). */
@@ -233,6 +258,7 @@ export class ResponsesAssistant implements IAssistant {
     this.handsSection = "";
     this.handsPending = this.handsActive;
     this.fixBrowser();
+    this.fixTasks();
     // La pantalla se elige en la siguiente petición (reset es asíncrono).
     this.screenSection = "";
     this.screenPending = true;
@@ -381,6 +407,25 @@ export class ResponsesAssistant implements IAssistant {
         strict: false,
       });
     }
+    // Tareas programadas y aviso al móvil: texto, así que con o sin visión.
+    if (this.tasksActive) {
+      tools.push({
+        type: "function",
+        name: TASKS_TOOL_NAME,
+        description: TASKS_TOOL_DESCRIPTION,
+        parameters: TASKS_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    if (this.notifyActive) {
+      tools.push({
+        type: "function",
+        name: NOTIFY_TOOL_NAME,
+        description: NOTIFY_TOOL_DESCRIPTION,
+        parameters: NOTIFY_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
     // Manos: files y run_command, con o sin visión, según las fijadas al empezar la conversación.
     if (this.handsActive) {
       tools.push(
@@ -410,6 +455,7 @@ export class ResponsesAssistant implements IAssistant {
       (vision && this.screenSection ? `\n\n${this.screenSection}` : "") +
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
+      (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
 
     // No se envían max_output_tokens, temperature, top_p, truncation, metadata, user ni previous_response_id

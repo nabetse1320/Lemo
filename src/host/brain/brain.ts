@@ -12,6 +12,8 @@ import {
   type BrainCredentials,
   type BrainSettingsPatch,
   type BrainStatus,
+  type ScheduledTask,
+  type TasksResponse,
 } from "../../shared/host-protocol";
 import {
   getProvider,
@@ -30,9 +32,14 @@ import { AssistantRouter } from "../../main/providers/router";
 import type { EngineDeps } from "../../main/providers/types";
 import { ScreenRouter } from "../../main/screen/router";
 import { sessionTitle } from "../../main/sessions/turns";
+import { HostTasks, type TasksBackend } from "../../main/tasks/tasks";
+import { NOTIFY_TEXT_MAX } from "../../main/tasks/tool";
 import type { HostPaths } from "../setup";
 import type { HostStorage } from "../storage";
 import { SerialQueue, log as defaultLog } from "../util";
+import { hostTimeZone, localClock, localDateTime } from "../tasks/schedule";
+import type { TaskRunner, TaskRunOutcome, TaskRunStart, TaskScheduler } from "../tasks/scheduler";
+import { TaskStore } from "../tasks/store";
 import {
   BrainConfigStore,
   canAuthenticate,
@@ -88,6 +95,16 @@ export interface BrainOptions {
   approvalTimeoutMs?: number;
 }
 
+/** Estado de una ejecución de tarea programada en curso (null en las conversaciones normales). */
+interface TaskRunState {
+  /** true si la IA llamó a notify_user durante la ejecución. */
+  notified: boolean;
+  /** Texto final del último turno. */
+  reply: string;
+  /** true si el motor reportó un error durante la ejecución. */
+  failed: boolean;
+}
+
 interface ConversationState {
   /** true al descartar el router: sus eventos ya no se publican. */
   dropped: boolean;
@@ -95,6 +112,8 @@ interface ConversationState {
   messages: SessionTurn[];
   /** Mensajes antes del turno en curso (para que un cambio de motor no repita el mensaje). */
   before: SessionTurn[];
+  /** Ejecución de tarea programada en curso, si la hay. */
+  run: TaskRunState | null;
 }
 
 interface Conversation {
@@ -139,11 +158,24 @@ function summaryOf(s: Session): AgentSessionsResponse["items"][number] {
   };
 }
 
-export class Brain implements IBrain {
+/** Mensaje de una ejecución programada: nota para el modelo y, debajo, la instrucción de la tarea. */
+function taskMessage(task: ScheduledTask, now: number): string {
+  const note =
+    `[Tarea programada «${task.title}» · ${localDateTime(now)}] Esta tarea se ejecuta sola: el usuario no está mirando la pantalla. ` +
+    "Hazla y, si hay algo que contarle, usa notify_user con un resumen breve. " +
+    "Si la tarea pide avisar solo cuando se cumpla algo y no se cumple, no avises.";
+  return `${note}\n\n${task.prompt}`;
+}
+
+export class Brain implements IBrain, TaskRunner {
   readonly events = new AgentEvents();
+  /** Tareas programadas (tasks.json). El planificador lo usa directamente. */
+  readonly taskStore: TaskStore;
   private readonly config: BrainConfigStore;
   private readonly memory: HostMemory;
   private readonly client: HostClient;
+  private readonly tasksTool: HostTasks;
+  private scheduler: TaskScheduler | null = null;
   private readonly log: (msg: string) => void;
   private readonly approvalTimeoutMs: number;
   /** Conversaciones con motor en memoria. El orden es de menos a más reciente (LRU). */
@@ -161,6 +193,10 @@ export class Brain implements IBrain {
     if (key.length !== 32) throw new Error("La clave de cifrado (key.bin) no es válida.");
     this.config = new BrainConfigStore(join(opts.paths.home, "brain.json"), key, this.log);
     this.config.load();
+    this.taskStore = new TaskStore(join(opts.paths.home, "tasks.json"), this.log);
+    this.taskStore.load();
+    this.taskStore.subscribe(() => this.events.publish("", { type: "tasks_changed" }));
+    this.tasksTool = new HostTasks(this.localTasksBackend());
     this.memory = new HostMemory(opts.storage.collection("memories"));
     // Bucle local: las manos y la pantalla del host usan las rutas HTTPS del propio servicio.
     this.client = new HostClient({
@@ -305,6 +341,105 @@ export class Brain implements IBrain {
     this.running.clear();
   }
 
+  // ---------- Tareas programadas ----------
+
+  /** El planificador (tasks/scheduler.ts) se engancha aquí al arrancar; lo usa «ejecutar ahora». */
+  attachScheduler(scheduler: TaskScheduler): void {
+    this.scheduler = scheduler;
+  }
+
+  tasksList(): TasksResponse {
+    const clock = localClock(Date.now());
+    return { items: this.taskStore.list(), timeZone: hostTimeZone(), now: clock.now, weekday: clock.weekday };
+  }
+
+  tasksCreate(raw: unknown): Promise<ScheduledTask> {
+    return this.taskStore.create(raw);
+  }
+
+  tasksUpdate(id: string, raw: unknown): Promise<ScheduledTask> {
+    return this.taskStore.update(id, raw);
+  }
+
+  tasksDelete(id: string): Promise<void> {
+    return this.taskStore.remove(id);
+  }
+
+  async tasksRun(id: string): Promise<{ sessionId: string }> {
+    if (!this.scheduler) throw new BrainError("busy", 409, "Las tareas todavía no están listas. Inténtalo de nuevo.");
+    return this.scheduler.runNow(id);
+  }
+
+  /** Backend de la herramienta scheduled_tasks dentro del cerebro: llamadas directas al almacén y al planificador. */
+  private localTasksBackend(): TasksBackend {
+    return {
+      isAvailable: () => true,
+      list: async () => this.tasksList(),
+      create: (req) => this.tasksCreate(req),
+      update: (id, patch) => this.tasksUpdate(id, patch),
+      remove: (id) => this.tasksDelete(id),
+      run: (id) => this.tasksRun(id),
+    };
+  }
+
+  /** TaskRunner: hay una IA conectada para el cerebro. */
+  isConfigured(): boolean {
+    return canAuthenticate(this.config, this.config.effectiveSettings().provider);
+  }
+
+  /**
+   * TaskRunner: ejecuta una tarea en su propia conversación (la crea la primera vez, con título
+   * «⏰ <título>») y devuelve enseguida. `done` se resuelve al terminar el turno.
+   */
+  async startTask(task: ScheduledTask): Promise<TaskRunStart> {
+    if (this.disposed) throw new BrainError("busy", 409, "Lemo Host se está parando. Inténtalo de nuevo en un momento.");
+    const settings = this.config.effectiveSettings();
+    if (!canAuthenticate(this.config, settings.provider)) {
+      throw new BrainError(
+        "brain_not_configured",
+        409,
+        `Conecta el portátil a ${getProvider(settings.provider).label} desde Lemo en tu PC.`,
+      );
+    }
+    const sessionId = task.sessionId ?? newSessionId();
+    if (this.running.has(sessionId) || this.running.size >= AGENT_MAX_CONCURRENT) {
+      throw new BrainError("busy", 409, "Lemo está atendiendo otras conversaciones. Espera un momento y vuelve a intentarlo.");
+    }
+    const existing = task.sessionId !== null ? this.getSession(task.sessionId) : undefined;
+    let conv = this.conversations.get(sessionId);
+    if (!conv) conv = this.createConversation(sessionId, existing?.messages);
+    this.touch(conv);
+
+    const now = Date.now();
+    const text = taskMessage(task, now);
+    const turn: SessionTurn = { role: "user", text, at: now };
+    conv.state.before = conv.state.messages.slice();
+    conv.state.messages = capped([...conv.state.messages, turn]);
+    const run: TaskRunState = { notified: false, reply: "", failed: false };
+    conv.state.run = run;
+    this.running.add(sessionId);
+    const created = existing ? undefined : { title: `⏰ ${task.title}`, createdAt: now };
+    await this.appendTurn(sessionId, turn, settings, created);
+
+    const done = this.runTurn(conv, sessionId, text).then((): TaskRunOutcome => {
+      if (conv.state.run === run) conv.state.run = null;
+      return { ok: !run.failed, reply: run.reply, notified: run.notified };
+    });
+    return { sessionId, done };
+  }
+
+  /** TaskRunner y herramienta notify_user: publica un aviso para el móvil. Nunca registra su texto. */
+  notify(sessionId: string, title: string, text: string, taskId?: string): void {
+    this.events.publish(sessionId, {
+      type: "notification",
+      id: randomBytes(9).toString("base64url"),
+      title: (title.trim() || "Lemo").slice(0, 120),
+      text: text.trim().slice(0, NOTIFY_TEXT_MAX),
+      ...(taskId ? { taskId } : {}),
+    });
+    this.log("Aviso enviado.");
+  }
+
   // ---------- Internos ----------
 
   private async runTurn(conv: Conversation, sessionId: string, text: string): Promise<void> {
@@ -313,6 +448,7 @@ export class Brain implements IBrain {
       // La respuesta ya se encoló para guardarse: esperar a que quede escrita antes de liberar la conversación.
       await this.turnQueue.run(async () => undefined);
     } catch (err) {
+      if (conv.state.run) conv.state.run.failed = true;
       this.log(`Error inesperado en una conversación (${err instanceof Error ? err.name : "desconocido"}).`);
     } finally {
       this.running.delete(sessionId);
@@ -325,10 +461,15 @@ export class Brain implements IBrain {
       dropped: false,
       messages: seed ? capped(seed.slice()) : [],
       before: [],
+      run: null,
     };
     const emit = (e: AssistantEvent): void => {
       if (state.dropped) return;
       this.events.publish(sessionId, e);
+      if (state.run) {
+        if (e.type === "error") state.run.failed = true;
+        if (e.type === "message_done") state.run.reply = e.text.trim();
+      }
       if (e.type === "message_done") {
         const reply = e.text.trim();
         if (reply !== "") this.recordReply(sessionId, state, reply);
@@ -359,6 +500,11 @@ export class Brain implements IBrain {
       requestApproval: (summary) => this.requestApproval(sessionId, summary),
       emit,
     });
+    // Aviso al móvil desde la herramienta notify_user: marca la ejecución de la tarea (si la hay).
+    const notify = (title: string, text: string): void => {
+      if (state.run) state.run.notified = true;
+      this.notify(sessionId, title, text);
+    };
     const deps: EngineDeps = {
       getSettings: () => this.config.effectiveSettings(),
       computer: screen,
@@ -370,6 +516,8 @@ export class Brain implements IBrain {
       getSearchKey: () => undefined,
       hands,
       browser,
+      tasks: this.tasksTool,
+      notify,
     };
     const router = new AssistantRouter(deps, { getTranscript: () => state.before });
     if (seed && seed.length > 0) router.loadHistory(seed);

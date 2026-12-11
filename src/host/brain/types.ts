@@ -9,6 +9,8 @@ import type {
   BrainSettingsPatch,
   BrainStatus,
   BrainErrorCode,
+  ScheduledTask,
+  TasksResponse,
 } from "../../shared/host-protocol";
 
 /** Error con código HTTP para las rutas del cerebro. message en español, para mostrar. */
@@ -61,6 +63,16 @@ export interface IBrain {
   stop(sessionId: string): void;
   /** false si ese permiso ya no estaba pendiente (la ruta responde 404). */
   approve(id: string, allow: boolean): boolean;
+  /** Tareas programadas (lista y hora actual del host). */
+  tasksList(): TasksResponse;
+  /** Crea una tarea. raw se valida aquí: BrainError bad_request con mensaje en español. */
+  tasksCreate(raw: unknown): Promise<ScheduledTask>;
+  /** Cambios parciales de una tarea. 404 not_found si no existe. */
+  tasksUpdate(id: string, raw: unknown): Promise<ScheduledTask>;
+  /** Borra la tarea (su conversación se conserva). */
+  tasksDelete(id: string): Promise<void>;
+  /** Ejecuta ahora sin cambiar el horario. Devuelve la conversación de la tarea; 409 busy si ya corre. */
+  tasksRun(id: string): Promise<{ sessionId: string }>;
   /** Detiene todo (al parar el servicio). */
   dispose(): void;
 }

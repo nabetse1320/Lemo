@@ -445,7 +445,14 @@ export type AgentHostEvent =
   /** La conversación cambió (nuevo turno guardado o creada): actualizar la lista. */
   | { type: "session_updated"; session: AgentSessionsResponse["items"][number] }
   /** El cliente pidió un `after` que ya no está en el búfer: recargar el estado y seguir. */
-  | { type: "resync" };
+  | { type: "resync" }
+  /**
+   * Aviso para el usuario (tareas programadas o herramienta notify_user). sessionId del sobre = la
+   * conversación con el detalle. El móvil lo muestra como notificación del sistema.
+   */
+  | { type: "notification"; id: string; title: string; text: string; taskId?: string }
+  /** Cambió la lista de tareas programadas (creada, editada, borrada o ejecutada): recargarla. sessionId "". */
+  | { type: "tasks_changed" };
 
 /**
  * Cada mensaje SSE: `id: <seq>\ndata: <AgentEnvelope JSON>\n\n`. `seq` crece de 1 en 1 desde que
@@ -592,3 +599,90 @@ export interface BrowserActionResponse {
   /** Solo si preview: captura de la zona visible tal cual (JPEG, sin reescalar); width y height son su tamaño real en píxeles. */
   preview?: { data: string; mediaType: "image/jpeg"; width: number; height: number };
 }
+
+// ======================================================================================
+// Tareas programadas y avisos (fase 5)
+// ======================================================================================
+// Las tareas viven en el host (~/.lemo-host/tasks.json) y las ejecuta su cerebro aunque el PC esté
+// apagado. Las horas son la hora local del host (TasksResponse.timeZone, p. ej. America/Bogota).
+// Cada tarea guarda sus ejecuciones en UNA conversación propia (se crea en la primera ejecución,
+// titulada «⏰ <título>»). El mensaje de cada ejecución es el prompt de la tarea precedido de una nota
+// para el modelo (es una tarea programada, el usuario no está mirando, usa notify_user para avisar).
+//
+// Avisos: notify "auto" = solo avisa si la IA llama a notify_user (p. ej. «avísame si el precio
+// baja»); "always" = al terminar se publica un aviso con el inicio de la respuesta si la IA no avisó
+// ya. Si una ejecución falla o no se puede hacer (cerebro sin configurar), siempre se avisa.
+//
+// Rutas (todas con Bearer):
+//   GET    /v1/tasks                      → TasksResponse
+//   POST   /v1/tasks          TaskCreate  → ScheduledTask   (201)
+//   PATCH  /v1/tasks/:id      TaskPatch   → ScheduledTask
+//   DELETE /v1/tasks/:id                  → { ok: true }    (la conversación de la tarea se conserva)
+//   POST   /v1/tasks/:id/run              → { sessionId }   (ejecutar ahora, sin cambiar el horario)
+// Errores: 400 { error: "bad_request", message } (horario no válido…), 404 not_found, 409 busy.
+// ======================================================================================
+
+export const TASKS_PATH = "/v1/tasks";
+/** Máximo de tareas guardadas. */
+export const MAX_TASKS = 50;
+/** Intervalo mínimo de las tareas periódicas. */
+export const MIN_TASK_INTERVAL_MINUTES = 15;
+export const MAX_TASK_PROMPT_CHARS = 4_000;
+export const MAX_TASK_TITLE_CHARS = 80;
+
+/**
+ * Horario. Horas en formato 24 h "HH:MM" y fechas "YYYY-MM-DDTHH:MM", siempre en la hora local del host.
+ * - once: una sola vez (al ejecutarse queda desactivada; nextRunAt null).
+ * - daily: cada día a esa hora; con days, solo esos días (0 = domingo … 6 = sábado).
+ * - interval: cada N minutos (mínimo MIN_TASK_INTERVAL_MINUTES) desde que se crea o activa.
+ */
+export type TaskSchedule =
+  | { kind: "once"; at: string }
+  | { kind: "daily"; time: string; days?: number[] }
+  | { kind: "interval"; minutes: number };
+
+export type TaskNotify = "auto" | "always";
+
+export interface ScheduledTask {
+  id: string;
+  title: string;
+  /** Lo que se le pide a Lemo en cada ejecución. */
+  prompt: string;
+  schedule: TaskSchedule;
+  notify: TaskNotify;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+  /** Próxima ejecución (epoch ms) o null si está desactivada o ya se hizo (once). */
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+  /** ok, error (falló), skipped (no se pudo: cerebro ocupado mucho rato o sin configurar). */
+  lastStatus: "ok" | "error" | "skipped" | null;
+  /** Motivo en español si lastStatus es error o skipped. */
+  lastError?: string;
+  /** Conversación de la tarea (null hasta la primera ejecución). */
+  sessionId: string | null;
+  /** true mientras se está ejecutando. */
+  running: boolean;
+}
+
+export interface TasksResponse {
+  items: ScheduledTask[];
+  /** Zona horaria del host (IANA) y hora actual allí, para que clientes e IA calculen fechas. */
+  timeZone: string;
+  /** Hora local actual del host, "YYYY-MM-DDTHH:MM" (con el día de la semana aparte). */
+  now: string;
+  weekday: number;
+}
+
+export interface TaskCreate {
+  title: string;
+  prompt: string;
+  schedule: TaskSchedule;
+  /** Por defecto "auto". */
+  notify?: TaskNotify;
+  /** Por defecto true. */
+  enabled?: boolean;
+}
+
+export type TaskPatch = Partial<TaskCreate>;

@@ -95,6 +95,24 @@ class AgentEventParsingTest {
     }
 
     @Test
+    fun notification() {
+        assertEquals(
+            AgentEvent.Notification("n1", "Informe listo", "La tarea de ayer terminó", "t9"),
+            eventOf("""{"type":"notification","id":"n1","title":"Informe listo","text":"La tarea de ayer terminó","taskId":"t9"}"""),
+        )
+        // taskId es opcional: sin él queda vacío.
+        assertEquals(
+            AgentEvent.Notification("n2", "Hola", "Mundo", ""),
+            eventOf("""{"type":"notification","id":"n2","title":"Hola","text":"Mundo"}"""),
+        )
+    }
+
+    @Test
+    fun tasksChangedIsGlobalAndIgnorable() {
+        assertEquals(AgentEvent.TasksChanged, eventOf("""{"type":"tasks_changed"}"""))
+    }
+
+    @Test
     fun resync() {
         assertEquals(AgentEvent.Resync, eventOf("""{"type":"resync"}"""))
     }

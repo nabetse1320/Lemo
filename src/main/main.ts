@@ -48,11 +48,20 @@ import { AssistantRouter } from "./providers/router";
 import { Hands } from "./hands/hands";
 import { downloadToPc } from "./hands";
 import { HostBrowserTool } from "./browser/browser";
+import { HostTasks, type TasksBackend } from "./tasks/tasks";
 import type { Credentials, IAssistant } from "./providers/types";
 import { SecretStore } from "./auth/secrets";
 import type { ISecretStore, SecretsData } from "./auth/types";
 import { getChatGPTAccessToken, loginChatGPT, logoutChatGPT, setUrlOpener } from "./auth/oauth-chatgpt";
-import type { BrainSettingsPatch, BrainStatus, PairCodeResponse } from "../shared/host-protocol";
+import type {
+  BrainSettingsPatch,
+  BrainStatus,
+  PairCodeResponse,
+  ScheduledTask,
+  TaskCreate,
+  TaskPatch,
+  TasksResponse,
+} from "../shared/host-protocol";
 
 setUrlOpener((url) => shell.openExternal(url));
 import { loginOpenRouter, logoutOpenRouter } from "./auth/oauth-openrouter";
@@ -304,6 +313,18 @@ async function start(): Promise<void> {
     emit,
   });
 
+  // Tareas programadas (herramienta scheduled_tasks): viven en el Lemo Host emparejado. Como el navegador,
+  // se consultan al usarse (el host puede emparejarse después).
+  const tasksBackend: TasksBackend = {
+    isAvailable: () => hostManager.getClient() !== null,
+    list: () => requireBrainClient().listTasks(),
+    create: (req: TaskCreate) => requireBrainClient().createTask(req),
+    update: (id: string, patch: TaskPatch) => requireBrainClient().updateTask(id, patch),
+    remove: (id: string) => requireBrainClient().deleteTask(id),
+    run: (id: string) => requireBrainClient().runTask(id),
+  };
+  const tasks = new HostTasks(tasksBackend);
+
   assistant = new AssistantRouter({
     getSettings: () => store.get(),
     computer: screenRouter,
@@ -313,6 +334,7 @@ async function start(): Promise<void> {
     memory,
     hands,
     browser,
+    tasks,
     getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
     onWorkingChange: (working: boolean) => {
       if (!working) endComputerAction();
@@ -1369,6 +1391,28 @@ function registerIpc(): void {
   });
 
   handleIpc(IPC.hostBrainDisconnect, (): Promise<BrainStatus> => requireBrainClient().deleteBrainCredentials());
+
+  // Tareas programadas (pantalla de ajustes). Las guarda y ejecuta el Lemo Host emparejado.
+  handleIpc(IPC.tasksList, (): Promise<TasksResponse> => requireBrainClient().listTasks());
+  handleIpc(IPC.tasksUpdate, async (id: unknown, patch: unknown): Promise<ScheduledTask> => {
+    if (typeof id !== "string" || id === "") throw new Error("Tarea no válida.");
+    if (typeof patch !== "object" || patch === null || Array.isArray(patch)) throw new Error("Cambios no válidos.");
+    const client = requireBrainClient();
+    bumpActivity();
+    return client.updateTask(id, patch as TaskPatch);
+  });
+  handleIpc(IPC.tasksDelete, async (id: unknown): Promise<void> => {
+    if (typeof id !== "string" || id === "") throw new Error("Tarea no válida.");
+    const client = requireBrainClient();
+    bumpActivity();
+    await client.deleteTask(id);
+  });
+  handleIpc(IPC.tasksRun, async (id: unknown): Promise<{ sessionId: string }> => {
+    if (typeof id !== "string" || id === "") throw new Error("Tarea no válida.");
+    const client = requireBrainClient();
+    bumpActivity();
+    return client.runTask(id);
+  });
 
   // Código para emparejar un móvil. Se comprueba la huella fijada antes de mostrarlo.
   handleIpc(IPC.hostPairPhone, async (): Promise<PairCodeResponse> => {

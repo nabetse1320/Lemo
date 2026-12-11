@@ -1,6 +1,6 @@
 // Contrato compartido entre main, preload y renderer. No importar electron aquí.
 
-import type { BrainStatus, PairCodeResponse } from "./host-protocol";
+import type { BrainStatus, PairCodeResponse, ScheduledTask, TaskPatch, TasksResponse } from "./host-protocol";
 
 export type CharacterState =
   | "idle" // reposo, respirando/parpadeando
@@ -720,6 +720,14 @@ export interface LemoAPI {
   hostBrainDisconnect(): Promise<BrainStatus>;
   /** Pide a Lemo Host un código para emparejar un móvil (caduca en 10 minutos). */
   hostPairPhone(): Promise<PairCodeResponse>;
+  /** Tareas programadas del Lemo Host emparejado, con su hora actual. Rechaza si no hay host. */
+  listTasks(): Promise<TasksResponse>;
+  /** Cambia una tarea programada (solo los campos del parche; el host valida). */
+  updateTask(id: string, patch: TaskPatch): Promise<ScheduledTask>;
+  /** Borra una tarea programada (su conversación se conserva). */
+  deleteTask(id: string): Promise<void>;
+  /** Ejecuta una tarea ahora, sin cambiar su horario. Devuelve la conversación donde corre. */
+  runTask(id: string): Promise<{ sessionId: string }>;
   /**
    * Descarga a este PC un archivo compartido en el chat: abre el diálogo de guardar (por defecto en
    * Descargas con su nombre) y lo copia desde el host (por streaming) o desde este PC.
@@ -816,6 +824,10 @@ export const IPC = {
   hostBrainUseApiKey: "lemo:host-brain-use-api-key", // invoke(provider) -> BrainStatus
   hostBrainDisconnect: "lemo:host-brain-disconnect", // invoke() -> BrainStatus
   hostPairPhone: "lemo:host-pair-phone", // invoke() -> PairCodeResponse
+  tasksList: "lemo:tasks-list", // invoke() -> TasksResponse
+  tasksUpdate: "lemo:tasks-update", // invoke(id, patch) -> ScheduledTask
+  tasksDelete: "lemo:tasks-delete", // invoke(id)
+  tasksRun: "lemo:tasks-run", // invoke(id) -> { sessionId }
   downloadSharedFile: "lemo:download-shared-file", // invoke(id) -> DownloadResult
   openDownloadedFile: "lemo:open-downloaded-file", // invoke(path)
   showDownloadedFile: "lemo:show-downloaded-file", // invoke(path)

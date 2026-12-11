@@ -26,6 +26,7 @@ import {
 } from "../shared/host-protocol";
 import { isProviderReady } from "./providers";
 import qrcode from "qrcode-generator";
+import { TasksPanel } from "./tasks-panel";
 import { cancelSpeech, isSpanishVoice, isSpeaking, listVoices, onVoicesChanged, speak } from "./voice";
 import { createRecognizer, hasWebGpu, prepareWhisper, whisperModelStatus, type Recognizer } from "./stt";
 
@@ -204,11 +205,12 @@ const EFFORTS: ReadonlyArray<{ value: Effort; label: string }> = [
   { value: "max", label: "Máximo" },
 ];
 
-type SettingsTab = "ia" | "memory" | "internet" | "voice" | "general";
+type SettingsTab = "ia" | "memory" | "tasks" | "internet" | "voice" | "general";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "ia", label: "IA" },
   { id: "memory", label: "Memoria" },
+  { id: "tasks", label: "Tareas" },
   { id: "internet", label: "Internet" },
   { id: "voice", label: "Voz" },
   { id: "general", label: "General" },
@@ -574,6 +576,7 @@ export class SettingsPanel {
   private readonly phoneBody: HTMLDivElement;
   private readonly phoneMsgEl: HTMLElement;
   private phoneCode: PairCodeResponse | null = null;
+  private tasks!: TasksPanel;
   private phoneCountdownEl: HTMLParagraphElement | null = null;
   private phoneBusy = false;
   private phoneClock: number | null = null;
@@ -1090,7 +1093,9 @@ export class SettingsPanel {
     this.saveBtn.type = "submit";
     footer.append(statusGroup, this.saveBtn);
 
-    body.append(aiPanel, memoryPanel, internetPanel, voicePanel, generalPanel);
+    this.tasks = new TasksPanel({ goToStorage: () => this.selectTab("memory", false) });
+    const tasksPanel = this.panel("tasks", this.tasks.el);
+    body.append(aiPanel, memoryPanel, tasksPanel, internetPanel, voicePanel, generalPanel);
     form.append(body, footer);
     this.el.append(header, tabBar, form);
     // Suscripción única: el bloque de Lemo Host se mantiene al día mientras Ajustes está visible.
@@ -1126,6 +1131,8 @@ export class SettingsPanel {
     this.panels.forEach((el, tabId) => {
       el.hidden = tabId !== id;
     });
+    if (id === "tasks" && !this.el.hidden) this.tasks.show();
+    else this.tasks.hide();
     if (focus) this.tabButtons.get(id)?.focus();
   }
 
@@ -1186,10 +1193,12 @@ export class SettingsPanel {
     this.startHostClock();
     if (this.phoneCode) this.startPhoneClock();
     this.renderPhone();
+    if (this.tab === "tasks") this.tasks.show();
   }
 
   hide(): void {
     this.el.hidden = true;
+    this.tasks.hide();
     this.closeMenu();
     this.disarmClear();
     this.disarmForget();
@@ -2330,6 +2339,7 @@ export class SettingsPanel {
     this.renderScreen();
     const s = this.hostStatus;
     const unpaired = s.state === "unpaired";
+    this.tasks?.setHostPaired(!unpaired);
     this.storageHostInput.disabled = unpaired;
     this.storageUnpairedHint.hidden = !unpaired;
     this.hostUnpairedBlock.hidden = !unpaired;

@@ -21,6 +21,17 @@ import {
 } from "../hands/tool";
 import { SCREEN_TOOL_DESCRIPTION, SCREEN_TOOL_NAME, SCREEN_TOOL_PARAMETERS } from "../screen";
 import { BROWSER_TOOL_DESCRIPTION, BROWSER_TOOL_NAME, BROWSER_TOOL_PARAMETERS } from "../browser/tool";
+import {
+  NOTIFY_TOOL_DESCRIPTION,
+  NOTIFY_TOOL_NAME,
+  NOTIFY_TOOL_PARAMETERS,
+  TASKS_TOOL_DESCRIPTION,
+  TASKS_TOOL_NAME,
+  TASKS_TOOL_PARAMETERS,
+  isTasksToolName,
+  runTasksTool,
+  tasksPromptSection,
+} from "../tasks/tool";
 import { normalizeTurns } from "../sessions/turns";
 import { SYSTEM_PROMPT } from "./prompt";
 
@@ -62,6 +73,11 @@ export class Assistant implements IAssistant {
   private browserActive = false;
   /** Sección «## Navegador del portátil» del prompt, fijada con browserActive. */
   private browserSection = "";
+  /** Tareas programadas y aviso al móvil fijados al empezar la conversación (ver tasks/tool.ts). */
+  private tasksActive = false;
+  private notifyActive = false;
+  /** Sección «## Tareas programadas» del prompt, fijada con tasksActive / notifyActive. */
+  private tasksSection = "";
   /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
   private handsPending = false;
   /** Sección "## Pantalla" del prompt, fijada al empezar la conversación (ver IScreenRouter.promptSection). */
@@ -135,6 +151,7 @@ export class Assistant implements IAssistant {
         this.handsSection = "";
         this.handsPending = this.handsActive;
         this.fixBrowser();
+        this.fixTasks();
         this.screenSection = "";
         this.screenPending = true;
       }
@@ -181,6 +198,13 @@ export class Assistant implements IAssistant {
     }
   }
 
+  /** Fija las tareas programadas y el aviso de la conversación (síncrono, como el navegador). */
+  private fixTasks(): void {
+    this.tasksActive = this.deps.tasks?.isAvailable() ?? false;
+    this.notifyActive = this.deps.notify !== undefined;
+    this.tasksSection = this.tasksActive || this.notifyActive ? tasksPromptSection(this.notifyActive) : "";
+  }
+
   /** Fija el navegador de la conversación (síncrono: disponibilidad y sección del prompt). */
   private fixBrowser(): void {
     const browser = this.deps.browser;
@@ -218,6 +242,9 @@ export class Assistant implements IAssistant {
     this.handsPending = false;
     this.browserActive = false;
     this.browserSection = "";
+    this.tasksActive = false;
+    this.notifyActive = false;
+    this.tasksSection = "";
     this.screenSection = "";
     this.screenPending = false;
     this.containerId = undefined;
@@ -238,6 +265,7 @@ export class Assistant implements IAssistant {
     this.handsSection = "";
     this.handsPending = this.handsActive;
     this.fixBrowser();
+    this.fixTasks();
     // La pantalla se elige en la siguiente petición (reset es asíncrono).
     this.screenSection = "";
     this.screenPending = true;
@@ -357,6 +385,7 @@ export class Assistant implements IAssistant {
       (this.screenSection ? `\n\n${this.screenSection}` : "") +
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
       (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
+      (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
     // Los tools personalizados no llevan toolset_name. cache_control va en la última herramienta.
     const memoryTool: BetaTool = {
@@ -373,6 +402,13 @@ export class Assistant implements IAssistant {
       input_schema: SCREEN_TOOL_PARAMETERS,
     });
     if (this.memorySection) tools.push(memoryTool);
+    // Tareas programadas y aviso al móvil: texto, así que con o sin visión.
+    if (this.tasksActive) {
+      tools.push({ name: TASKS_TOOL_NAME, description: TASKS_TOOL_DESCRIPTION, input_schema: TASKS_TOOL_PARAMETERS });
+    }
+    if (this.notifyActive) {
+      tools.push({ name: NOTIFY_TOOL_NAME, description: NOTIFY_TOOL_DESCRIPTION, input_schema: NOTIFY_TOOL_PARAMETERS });
+    }
     // Manos: files y run_command, con o sin visión (el modelo sin visión también las usa).
     if (this.handsActive) {
       tools.push(
@@ -468,7 +504,8 @@ export class Assistant implements IAssistant {
       const handsCall = HANDS_TOOL_NAMES.has(block.name) && !block.toolset_name;
       const screenCall = block.name === SCREEN_TOOL_NAME && !block.toolset_name;
       const browserCall = block.name === BROWSER_TOOL_NAME && !block.toolset_name;
-      const custom = handsCall || screenCall || browserCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+      const tasksCall = isTasksToolName(block.name) && !block.toolset_name;
+      const custom = handsCall || screenCall || browserCall || tasksCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let content: ToolOutput;
       let isError = false;
 
@@ -501,6 +538,12 @@ export class Assistant implements IAssistant {
           content = result.text;
           isError = result.isError;
         }
+      } else if (tasksCall) {
+        // Tareas programadas y avisos: sin aprobación, sin captura y sin contar como fallo.
+        const result = await runTasksTool(block.name, input, this.deps);
+        this.deps.emit({ type: "action", label: result.label });
+        content = result.text;
+        isError = result.isError;
       } else if (custom) {
         // Sin aprobación, sin estado "trabajando" y sin bloquear por fallos de acciones previas.
         const result = await runMemoryCall(this.deps.memory, input, this.deps.getSettings().memory);

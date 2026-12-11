@@ -17,31 +17,53 @@ class MainActivity : ComponentActivity() {
     /** Enlaces lemo://pair recibidos; la interfaz los consume cuando ya existe el ViewModel. */
     private val pairLinks = Channel<String>(Channel.UNLIMITED)
 
+    /** Conversaciones a abrir desde un aviso (EXTRA_OPEN_SESSION); la interfaz las consume. */
+    private val sessionLinks = Channel<String>(Channel.UNLIMITED)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         // Solo en la primera creación: al girar la pantalla el mismo intent se procesaría otra vez.
-        if (savedInstanceState == null) queueLink(intent)
+        if (savedInstanceState == null) {
+            queueLink(intent)
+            queueSession(intent)
+        }
         setContent {
             LemoTheme {
                 val vm: AppViewModel = viewModel()
                 LaunchedEffect(Unit) {
                     for (text in pairLinks) vm.onPairLinkText(text)
                 }
+                LaunchedEffect(Unit) {
+                    for (sessionId in sessionLinks) vm.openFromNotification(sessionId)
+                }
                 LemoRoot(vm)
             }
         }
     }
 
-    /** Con launchMode singleTop, abrir un lemo://pair con la app ya abierta llega aquí. */
+    /** Con launchMode singleTop, abrir un lemo://pair o un aviso con la app ya abierta llega aquí. */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         queueLink(intent)
+        queueSession(intent)
     }
 
     private fun queueLink(intent: Intent?) {
         val data = intent?.dataString ?: return
         if (data.startsWith("lemo://", ignoreCase = true)) pairLinks.trySend(data)
+    }
+
+    /** Un aviso pide abrir una conversación. Se quita el extra para no volver a abrirla al reprocesar el intent. */
+    private fun queueSession(intent: Intent?) {
+        val sessionId = intent?.getStringExtra(EXTRA_OPEN_SESSION)?.takeIf { it.isNotEmpty() } ?: return
+        intent.removeExtra(EXTRA_OPEN_SESSION)
+        sessionLinks.trySend(sessionId)
+    }
+
+    companion object {
+        /** Id de la conversación a abrir (lo pone el aviso de LemoNotifier). */
+        const val EXTRA_OPEN_SESSION = "app.lemo.android.OPEN_SESSION"
     }
 }

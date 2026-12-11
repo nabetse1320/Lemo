@@ -14,6 +14,7 @@ import {
 } from "./setup";
 import { startServer, vncInfo } from "./server";
 import { Brain } from "./brain/brain";
+import { TaskScheduler } from "./tasks/scheduler";
 import { BrainConfigStore, canAuthenticate, chatGPTOf } from "./brain/config";
 import { getProvider } from "../shared/types";
 import { probeDisplay, ScreenController } from "./screen";
@@ -106,8 +107,12 @@ async function cmdServe(ctx: HostContext): Promise<void> {
     key: ctx.key,
     log,
   });
+  // Tareas programadas: el planificador ejecuta las vencidas en el cerebro (ver tasks/scheduler.ts).
+  const scheduler = new TaskScheduler({ store: brain.taskStore, runner: brain, log });
+  brain.attachScheduler(scheduler);
   const server = await startServer({ ctx, storage, devices, screen, browser, brain, internalToken });
   storage.startPurgeTimer();
+  scheduler.start();
   const stopTrashPurge = startTrashPurge(ctx.paths);
   log(`Lemo Host «${ctx.config.hostName}» escuchando en https://0.0.0.0:${ctx.port}.`);
   log(`Huella del certificado: ${ctx.fingerprint}`);
@@ -117,6 +122,7 @@ async function cmdServe(ctx: HostContext): Promise<void> {
 
   const stop = (signal: string): void => {
     log(`Señal ${signal} recibida: parando.`);
+    scheduler.stop();
     brain.dispose();
     browser.dispose();
     storage.stop();

@@ -53,8 +53,11 @@ import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import java.util.concurrent.TimeUnit
 
-/** Evento del host ya tipado, con la conversación a la que pertenece ("" = global). */
-data class LiveEvent(val sessionId: String, val event: AgentEvent)
+/**
+ * Evento del host ya tipado, con la conversación a la que pertenece ("" = global) y la hora que
+ * le puso el host (epoch en ms; 0 si no la trae). Sirve para no avisar de eventos antiguos.
+ */
+data class LiveEvent(val sessionId: String, val event: AgentEvent, val at: Long = 0L)
 
 /** Estado de la conexión SSE, para mostrarlo en la lista de conversaciones. */
 sealed interface LinkState {
@@ -73,6 +76,9 @@ data class ProbeResult(val address: HostAddress, val hostName: String, val finge
 /**
  * Único punto de acceso a Lemo Host: emparejamiento, llamadas REST y el flujo SSE de eventos.
  * Guarda la configuración cifrada (token y huella) y mantiene una sola conexión de eventos.
+ *
+ * El flujo SSE vive mientras la app está en primer plano O el servicio de avisos está activo
+ * (ver service/LemoConnectionService.kt). Nunca hay dos conexiones a la vez.
  */
 class LemoRepository(context: Context, private val scope: CoroutineScope) {
     private val appContext = context.applicationContext
@@ -97,10 +103,23 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     private val cursor = EventCursor()
     private var foreground = false
+
+    /** El servicio de avisos en segundo plano está activo (lo fija el propio servicio). */
+    private var serviceActive = false
+
+    /** La app está en primer plano (true) o en segundo plano (false). */
+    val isForeground: Boolean get() = foreground
     private var running = false
     private var source: EventSource? = null
     private var retryJob: Job? = null
     private var attempt = 0
+
+    /**
+     * Número de la conexión actual. Cada `stopEvents()` lo incrementa: los callbacks de una
+     * conexión cancelada llegan tarde y se ignoran, así no pisan la conexión nueva.
+     */
+    @Volatile
+    private var generation = 0
 
     /** Clientes con el pin de la huella ya usada (se reutilizan para la conexión keep-alive). */
     private var clientCache: Pair<String, OkHttpClient>? = null
@@ -235,22 +254,34 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
     /** La app está en primer plano (true) o en segundo plano (false). Llamado desde LemoApp. */
     fun setForeground(value: Boolean) {
         foreground = value
-        if (value) startEvents() else stopEvents()
+        updateStream()
     }
 
-    /** Abre el flujo de eventos si la app está en primer plano y hay portátil emparejado. */
+    /** El servicio de avisos arranca (true) o para (false). Llamado desde LemoConnectionService. */
+    fun setServiceActive(value: Boolean) {
+        serviceActive = value
+        updateStream()
+    }
+
+    /** El flujo debe correr si hay primer plano o servicio; si no, se cierra. */
+    private fun updateStream() {
+        if (foreground || serviceActive) startEvents() else stopEvents()
+    }
+
+    /** Abre el flujo si hay que correrlo y hay portátil emparejado. */
     private fun startEvents() {
-        if (running || !foreground || _config.value == null) return
+        if (running || _config.value == null) return
         running = true
         attempt = 0
-        // Al volver a primer plano se refrescan permisos pendientes y la lista (llegan eventos perdidos).
+        // Al volver a primer plano (o arrancar el servicio) se refrescan permisos pendientes y la lista.
         _events.tryEmit(LiveEvent("", AgentEvent.Resumed))
         connect()
     }
 
-    /** Cierra el flujo (app en segundo plano). El cursor se conserva para reconectar después. */
+    /** Cierra el flujo. El cursor se conserva para reconectar después. */
     fun stopEvents() {
         running = false
+        generation++
         retryJob?.cancel()
         retryJob = null
         source?.cancel()
@@ -260,6 +291,10 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     private fun connect() {
         val config = _config.value ?: return
+        // Nunca dos conexiones a la vez: la anterior (si quedara) se invalida y se cierra antes.
+        generation++
+        source?.cancel()
+        source = null
         val connection = connectionFor(config)
         val events = connection.client.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
         val request = Request.Builder()
@@ -269,11 +304,13 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
             .build()
         addressCheckPending = true
         _link.value = LinkState.Connecting
-        source = EventSources.createFactory(events).newEventSource(request, listener)
+        source = EventSources.createFactory(events).newEventSource(request, listenerFor(generation))
     }
 
-    private val listener = object : EventSourceListener() {
+    /** Callbacks de la conexión número `gen`; si ya no es la actual, se ignoran. */
+    private fun listenerFor(gen: Int) = object : EventSourceListener() {
         override fun onOpen(eventSource: EventSource, response: Response) {
+            if (gen != generation) return
             attempt = 0
             _link.value = LinkState.Live
             if (addressCheckPending) {
@@ -283,10 +320,12 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         }
 
         override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+            if (gen != generation) return
             handleData(data)
         }
 
         override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+            if (gen != generation) return
             source = null
             if (response?.code == 401) {
                 forgetLocal()
@@ -299,6 +338,7 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         }
 
         override fun onClosed(eventSource: EventSource) {
+            if (gen != generation) return
             source = null
             if (running) scheduleReconnect()
         }
@@ -313,7 +353,7 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         }
         when (cursor.accept(envelope)) {
             EventCursor.Verdict.FRESH -> _events.tryEmit(
-                LiveEvent(envelope.sessionId, parseAgentEvent(envelope.event)),
+                LiveEvent(envelope.sessionId, parseAgentEvent(envelope.event), envelope.at),
             )
             EventCursor.Verdict.EPOCH_CHANGED -> _events.tryEmit(LiveEvent("", AgentEvent.Resync))
             EventCursor.Verdict.DUPLICATE -> Unit

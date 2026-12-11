@@ -37,6 +37,11 @@ import {
   type ScreenActionRequest,
   type ScreenActionResponse,
   type ScreenInfo,
+  type ScheduledTask,
+  TASKS_PATH,
+  type TaskCreate,
+  type TaskPatch,
+  type TasksResponse,
   type ToolsInfo,
   type VncInfo,
   VNC_UPGRADE_PROTOCOL,
@@ -62,6 +67,7 @@ const SCREEN_HOLD_EXTRA_MS = 15_000;
 const SCREEN_OLD_MESSAGE = "Tu Lemo Host no controla pantallas: actualízalo.";
 const BRAIN_TIMEOUT_MS = 10_000;
 const BRAIN_OLD_MESSAGE = "Tu Lemo Host no tiene cerebro: actualízalo.";
+const TASKS_OLD_MESSAGE = "Tu Lemo Host no tiene tareas programadas: actualízalo.";
 const BRAIN_STATUS_PATH = "/v1/brain/status";
 const BRAIN_SETTINGS_PATH = "/v1/brain/settings";
 const BRAIN_CREDENTIALS_PATH = "/v1/brain/credentials";
@@ -428,6 +434,16 @@ function brainFailure(err: unknown, address: string, signal?: AbortSignal): Erro
   return e;
 }
 
+/**
+ * Error de las rutas de tareas programadas. Un 404 sin código «not_found» (una tarea que no existe) significa
+ * que el host es anterior a las tareas.
+ */
+function tasksFailure(err: unknown, address: string): Error {
+  const e = toHostError(err, address);
+  if (e instanceof HostApiError && e.status === 404 && e.code !== "not_found") return new HostApiError(TASKS_OLD_MESSAGE, 404);
+  return e;
+}
+
 /** Error del navegador del host. Un 404 de /v1/browser/action significa que el host es anterior al navegador. */
 function browserFailure(err: unknown, address: string, signal?: AbortSignal): Error {
   if (signal?.aborted) return new HostAbortedError(ABORTED_MESSAGE);
@@ -770,6 +786,51 @@ export class HostClient {
       return await this.call<PairCodeResponse>("POST", PAIR_NEW_PATH, undefined, BRAIN_TIMEOUT_MS);
     } catch (err) {
       throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Tareas programadas del host, con su hora actual (para la pantalla de ajustes). */
+  async listTasks(): Promise<TasksResponse> {
+    try {
+      return await this.call<TasksResponse>("GET", TASKS_PATH, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw tasksFailure(err, this.address);
+    }
+  }
+
+  /** Crea una tarea programada en el host (el host valida el horario y los textos). */
+  async createTask(req: TaskCreate): Promise<ScheduledTask> {
+    try {
+      return await this.call<ScheduledTask>("POST", TASKS_PATH, req, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw tasksFailure(err, this.address);
+    }
+  }
+
+  /** Cambia una tarea programada (solo los campos del parche). */
+  async updateTask(id: string, patch: TaskPatch): Promise<ScheduledTask> {
+    try {
+      return await this.call<ScheduledTask>("PATCH", `${TASKS_PATH}/${encodeURIComponent(id)}`, patch, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw tasksFailure(err, this.address);
+    }
+  }
+
+  /** Borra una tarea programada (su conversación se conserva). */
+  async deleteTask(id: string): Promise<void> {
+    try {
+      await this.call<{ ok: boolean }>("DELETE", `${TASKS_PATH}/${encodeURIComponent(id)}`, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw tasksFailure(err, this.address);
+    }
+  }
+
+  /** Ejecuta una tarea ahora, sin cambiar su horario. Devuelve la conversación donde corre. */
+  async runTask(id: string): Promise<{ sessionId: string }> {
+    try {
+      return await this.call<{ sessionId: string }>("POST", `${TASKS_PATH}/${encodeURIComponent(id)}/run`, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw tasksFailure(err, this.address);
     }
   }
 

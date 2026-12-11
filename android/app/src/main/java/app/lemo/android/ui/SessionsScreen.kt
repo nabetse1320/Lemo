@@ -2,6 +2,9 @@
 
 package app.lemo.android.ui
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -39,10 +42,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,12 +56,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.lemo.android.data.LinkState
 import app.lemo.android.protocol.SessionSummary
+import app.lemo.android.service.BackgroundAlerts
 
 /** Inicio: estado de la conexión, avisos y conversaciones (más reciente primero). */
 @Composable
@@ -65,11 +72,43 @@ fun SessionsScreen(vm: AppViewModel) {
     val config by vm.config.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
     val approvals by vm.approvals.collectAsStateWithLifecycle()
+    val alerts by vm.backgroundAlerts.collectAsStateWithLifecycle()
 
     var menuOpen by remember { mutableStateOf(false) }
     var confirmForget by remember { mutableStateOf(false) }
     var toDelete by remember { mutableStateOf<SessionSummary?>(null) }
+    var batteryHelp by remember { mutableStateOf(false) }
     val hostName = config?.hostName?.takeIf { it.isNotBlank() } ?: "el portátil"
+    val context = LocalContext.current
+
+    // Respuesta del permiso de notificaciones: sin él no hay avisos, así que el ajuste queda apagado.
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            vm.setBackgroundAlerts(true)
+            if (!BackgroundAlerts.batteryUnrestricted(context)) batteryHelp = true
+        } else {
+            vm.setBackgroundAlerts(false)
+            vm.showMessage("Sin permiso de notificaciones Lemo no puede avisarte. Puedes darlo en los ajustes del móvil.")
+        }
+    }
+
+    // Activa los avisos: pide el permiso de notificaciones si hace falta (Android 13+).
+    fun enableAlerts() {
+        if (BackgroundAlerts.notificationsAllowed(context)) {
+            vm.setBackgroundAlerts(true)
+            if (!BackgroundAlerts.batteryUnrestricted(context)) batteryHelp = true
+        } else {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Primera vez con portátil emparejado: los avisos vienen activados por defecto (con el permiso).
+    val alertsDecided = alerts != null
+    LaunchedEffect(config?.hostId, alertsDecided) {
+        if (config != null && !alertsDecided) enableAlerts()
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -105,6 +144,14 @@ fun SessionsScreen(vm: AppViewModel) {
                                 enabled = false,
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("Avisos con la app cerrada") },
+                            trailingIcon = { Switch(checked = alerts == true, onCheckedChange = null) },
+                            onClick = {
+                                menuOpen = false
+                                if (alerts == true) vm.setBackgroundAlerts(false) else enableAlerts()
+                            },
+                        )
                         DropdownMenuItem(
                             text = { Text("Olvidar este portátil") },
                             onClick = {
@@ -213,6 +260,27 @@ fun SessionsScreen(vm: AppViewModel) {
                 }) { Text("Borrar", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { toDelete = null }) { Text("Cancelar") } },
+        )
+    }
+
+    if (batteryHelp) {
+        AlertDialog(
+            onDismissRequest = { batteryHelp = false },
+            title = { Text("Avisos con la app cerrada") },
+            text = {
+                Text(
+                    "Para que los avisos lleguen con Lemo cerrado, permite que Lemo funcione sin restricciones de batería. " +
+                        "En Xiaomi, Redmi o POCO activa también «Inicio automático» para Lemo " +
+                        "(Ajustes → Aplicaciones → Lemo).",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    batteryHelp = false
+                    BackgroundAlerts.openBatterySettings(context)
+                }) { Text("Abrir ajustes") }
+            },
+            dismissButton = { TextButton(onClick = { batteryHelp = false }) { Text("Ahora no") } },
         )
     }
 

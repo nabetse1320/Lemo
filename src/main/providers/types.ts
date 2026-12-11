@@ -3,6 +3,8 @@ import type { AssistantEvent, ProviderId, SessionTurn, Settings } from "../../sh
 import type { IMemory } from "../memory/types";
 import type { IHands } from "../hands/types";
 import type { IBrowser } from "../browser/browser";
+import type { ITasks } from "../tasks/tasks";
+import type { NotifyFn } from "../tasks/tool";
 import type { IScreenRouter } from "../screen/types";
 
 /** Credenciales resueltas para una petición. */
@@ -65,6 +67,17 @@ export interface EngineDeps {
    * cuentan para la aprobación ni para los fallos del computer use. Opcional: sin él, no se ofrece.
    */
   browser?: IBrowser;
+  /**
+   * Tareas programadas (herramienta scheduled_tasks, ver tasks/tool.ts). Los motores, al empezar cada
+   * conversación (y en loadHistory), fijan si está activa con tasks.isAvailable() y toman la sección
+   * de prompt una vez. Opcional: sin él, no se ofrece. Las llamadas se ejecutan con runTasksTool.
+   */
+  tasks?: ITasks;
+  /**
+   * Avisos al móvil (herramienta notify_user). Solo lo define el cerebro del host, con la conversación
+   * de cada petición; sin él, la herramienta no se ofrece. Lo fijan los motores como tasks.
+   */
+  notify?: NotifyFn;
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */

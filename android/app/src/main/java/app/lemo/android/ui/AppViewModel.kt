@@ -18,6 +18,7 @@ import app.lemo.android.files.FileDownloader
 import app.lemo.android.files.SavedFile
 import app.lemo.android.net.LemoException
 import app.lemo.android.protocol.AgentEvent
+import app.lemo.android.service.BackgroundAlerts
 import app.lemo.android.protocol.PAIR_CODE_LENGTH
 import app.lemo.android.protocol.PairLink
 import app.lemo.android.protocol.PendingApproval
@@ -83,6 +84,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _speakReplies = MutableStateFlow(prefs.getBoolean(KEY_SPEAK, false))
     val speakReplies: StateFlow<Boolean> = _speakReplies.asStateFlow()
+
+    /** «Avisos con la app cerrada»: true/false, o null si el usuario aún no ha decidido. */
+    private val _backgroundAlerts = MutableStateFlow(BackgroundAlerts.preference(application))
+    val backgroundAlerts: StateFlow<Boolean?> = _backgroundAlerts.asStateFlow()
 
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 8)
 
@@ -201,6 +206,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun onConfigChanged(config: HostConfig?) {
+        // Sin portátil no hay nada que vigilar: el servicio de avisos se para. Con uno, se arranca si está activado.
+        if (config == null) {
+            BackgroundAlerts.stop(getApplication<Application>())
+        } else if (_backgroundAlerts.value == true) {
+            BackgroundAlerts.start(getApplication<Application>())
+        }
         if (config == null) {
             pairedHostId = null
             loadJob?.cancel()
@@ -482,6 +493,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!on) speaker.stop()
     }
 
+    /** Activa o desactiva los avisos con la app cerrada (arranca o para el servicio). */
+    fun setBackgroundAlerts(on: Boolean) {
+        val app = getApplication<Application>()
+        BackgroundAlerts.save(app, on)
+        _backgroundAlerts.value = on
+        if (on) {
+            if (repo.config.value != null) BackgroundAlerts.start(app)
+        } else {
+            BackgroundAlerts.stop(app)
+        }
+    }
+
+    /** Un aviso pide abrir la conversación (toque en la notificación). */
+    fun openFromNotification(sessionId: String) {
+        if (sessionId.isEmpty() || repo.config.value == null) return
+        openChat(sessionId)
+    }
+
     // ---------- Vista previa de la pantalla ----------
 
     fun toggleScreenExpanded() {
@@ -528,6 +557,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 it + (event.id to PendingApproval(event.id, live.sessionId, event.summary, System.currentTimeMillis()))
             }
             is AgentEvent.ApprovalResolved -> _approvals.update { it - event.id }
+            // Los avisos y los cambios de tareas no van al chat (los avisos los muestra el sistema).
+            is AgentEvent.Notification, AgentEvent.TasksChanged -> Unit
             else -> applyToChat(live.sessionId, event)
         }
     }

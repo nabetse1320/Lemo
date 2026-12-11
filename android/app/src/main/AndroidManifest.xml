@@ -4,6 +4,13 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Avisos con la app cerrada: conexión con el portátil en un servicio en primer plano. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Pedido desde los ajustes de avisos (ui/SessionsScreen.kt) para que Android no corte la conexión. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Escanear el QR de emparejamiento. La cámara es opcional: se puede emparejar a mano. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature
@@ -63,6 +70,30 @@
             android:stateNotNeeded="true"
             android:theme="@style/zxing_CaptureTheme"
             android:windowSoftInputMode="stateAlwaysHidden" />
+
+        <!-- Conexión de eventos con el portátil mientras la app está cerrada (service/LemoConnectionService.kt). -->
+        <service
+            android:name=".service.LemoConnectionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Conexión con el portátil del usuario para recibir avisos de sus tareas" />
+        </service>
+
+        <!-- Tras reiniciar el móvil vuelven los avisos si estaban activados. -->
+        <receiver
+            android:name=".service.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Botones «Permitir» / «No» de la notificación de permiso (notify/ApprovalActionReceiver.kt). -->
+        <receiver
+            android:name=".notify.ApprovalActionReceiver"
+            android:exported="false" />
 
         <!-- Para abrir archivos descargados en Android 8-9 (carpeta privada de la app). -->
         <provider

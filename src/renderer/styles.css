@@ -924,7 +924,7 @@ select {
 /* Pestañas: control segmentado compacto (4 pestañas en ~328px). */
 .settings-tabs {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 2px;
   margin: 0 16px 10px;
   padding: 3px;
@@ -936,7 +936,7 @@ select {
 
 .settings-tab {
   min-width: 0;
-  padding: 5px 4px;
+  padding: 5px 2px;
   border: 0;
   border-radius: 8px;
   background: transparent;
@@ -2309,4 +2309,179 @@ select {
 .chat-main > .approval,
 .chat-main > .input-row {
   flex: none;
+}
+
+/* ---------- Pestaña Tareas ---------- */
+.tasks-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tasks-intro p {
+  margin: 0;
+}
+
+.tasks-lead {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.tasks-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px dashed var(--card-border);
+  border-radius: 12px;
+}
+
+.tasks-empty p {
+  margin: 0;
+}
+
+.tasks-empty-title {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.tasks-examples {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tasks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+  background: var(--input-bg);
+}
+
+.task-card.is-off .task-title,
+.task-card.is-off .task-line {
+  opacity: 0.6;
+}
+
+.task-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.task-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.task-line {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.task-next {
+  color: var(--ink);
+}
+
+.task-next.is-running {
+  color: var(--accent-deep);
+  font-weight: 600;
+}
+
+.task-last.is-bad {
+  color: var(--warn);
+}
+
+.task-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.btn.btn-danger {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+/* Interruptor (checkbox con aspecto de switch). */
+.switch {
+  position: relative;
+  flex: none;
+  display: inline-block;
+  width: 34px;
+  height: 20px;
+  cursor: pointer;
+}
+
+.switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.switch input:disabled {
+  cursor: default;
+}
+
+.switch-track {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--card-border);
+  transition: background 0.15s ease;
+  pointer-events: none;
+}
+
+.switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 0.15s ease;
+}
+
+.switch input:checked + .switch-track {
+  background: var(--accent-deep);
+}
+
+.switch input:checked + .switch-track::after {
+  transform: translateX(14px);
+}
+
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.switch input:disabled + .switch-track {
+  opacity: 0.5;
 }

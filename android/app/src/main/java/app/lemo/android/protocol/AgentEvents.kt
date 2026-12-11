@@ -45,6 +45,12 @@ sealed interface AgentEvent {
     data class ApprovalResolved(val id: String, val allow: Boolean) : AgentEvent
     data class SessionUpdated(val session: SessionSummary) : AgentEvent
 
+    /** Aviso del host (p. ej. una tarea programada terminó). `taskId` es opcional. */
+    data class Notification(val id: String, val title: String, val text: String, val taskId: String = "") : AgentEvent
+
+    /** Cambió la lista de tareas programadas (evento global). De momento no se muestra. */
+    data object TasksChanged : AgentEvent
+
     /** El host no tiene el hueco del cliente en su búfer: recargar todo. */
     data object Resync : AgentEvent
 
@@ -85,6 +91,13 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             "session_updated" -> AgentEvent.SessionUpdated(
                 LemoJson.decodeFromJsonElement(SessionSummary.serializer(), obj.getValue("session")),
             )
+            "notification" -> AgentEvent.Notification(
+                id = obj.str("id"),
+                title = obj.str("title"),
+                text = obj.str("text"),
+                taskId = obj.str("taskId"),
+            )
+            "tasks_changed" -> AgentEvent.TasksChanged
             "resync" -> AgentEvent.Resync
             else -> AgentEvent.Unknown(type)
         }

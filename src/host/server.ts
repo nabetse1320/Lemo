@@ -146,7 +146,10 @@ type RouteName =
   | "agent_send"
   | "agent_stop"
   | "agent_approval"
-  | "agent_events";
+  | "agent_events"
+  | "tasks"
+  | "task"
+  | "task_run";
 
 interface Route {
   name: RouteName;
@@ -174,6 +177,8 @@ function resolveRoute(path: string): Route | null {
         return { name: "unpair", pattern: "/v1/unpair", methods: ["POST"] };
       case "addresses":
         return { name: "addresses", pattern: "/v1/addresses", methods: ["GET"] };
+      case "tasks":
+        return { name: "tasks", pattern: "/v1/tasks", methods: ["GET", "POST"] };
       default:
         return null;
     }
@@ -261,6 +266,14 @@ function resolveRoute(path: string): Route | null {
     }
   }
 
+  if (rest[0] === "tasks") {
+    if (rest.length === 2) return { name: "task", pattern: "/v1/tasks/:id", methods: ["PATCH", "DELETE"], id: rest[1] };
+    if (rest.length === 3 && rest[2] === "run") {
+      return { name: "task_run", pattern: "/v1/tasks/:id/run", methods: ["POST"], id: rest[1] };
+    }
+    return null;
+  }
+
   if (rest[0] !== "c" || rest.length !== 3) return null;
   const collection = rest[1] as HostCollection;
   if (!HOST_COLLECTIONS.includes(collection)) return null;
@@ -336,6 +349,13 @@ function authenticate(deps: ServerDeps, req: IncomingMessage): DeviceRecord {
     deps.devices.touch(device.id, now).catch((err) => logError(`No se pudo actualizar la última conexión (${describeError(err)}).`));
   }
   return device;
+}
+
+/** Id de la ruta /v1/tasks/:id (404 si no tiene formato de id). */
+function taskRouteId(route: Route): string {
+  const id = route.id ?? "";
+  if (!ID_PATTERN.test(id)) throw new BrainError("not_found", 404, "No encontré esa tarea.");
+  return id;
 }
 
 function parsePairBody(raw: unknown): { code: string; deviceName: string } {
@@ -714,6 +734,29 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         }
         return { ok: true };
       }
+
+      case "tasks":
+        authenticate(deps, req);
+        if (req.method === "POST") {
+          const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+          if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
+          return deps.brain.tasksCreate(raw);
+        }
+        return deps.brain.tasksList();
+      case "task": {
+        authenticate(deps, req);
+        const id = taskRouteId(route);
+        if (req.method === "DELETE") {
+          await deps.brain.tasksDelete(id);
+          return { ok: true };
+        }
+        const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+        if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
+        return deps.brain.tasksUpdate(id, raw);
+      }
+      case "task_run":
+        authenticate(deps, req);
+        return deps.brain.tasksRun(taskRouteId(route));
     }
 
     // Rutas de colecciones.
@@ -954,7 +997,7 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         status = await handleAgentEvents(deps, req, res, url);
       } else {
         const payload = await dispatch(route, req, res);
-        status = route.name === "agent_send" ? 202 : 200;
+        status = route.name === "agent_send" ? 202 : route.name === "tasks" && method === "POST" ? 201 : 200;
         sendJson(req, res, status, payload);
       }
     } catch (err) {
