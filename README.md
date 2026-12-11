@@ -101,7 +101,7 @@ Las suscripciones Claude Pro/Max no se pueden usar: los términos de Anthropic p
 ## Cómo está hecho
 
 - **Electron + TypeScript**, empaquetado con esbuild (`build.mjs`).
-- **Ventana**: transparente, sin marco, siempre encima. Las zonas transparentes dejan pasar los clics. Con `setContentProtection` la ventana de Lemo no aparece en las capturas, así que la IA nunca se ve a sí misma.
+- **Ventana**: transparente, sin marco, siempre encima. Las zonas transparentes dejan pasar los clics. Con `setContentProtection` la ventana de Lemo no aparece en las capturas, así que la IA nunca se ve a sí misma (se puede desactivar en Ajustes → General → «Mostrar Lemo en capturas y grabaciones de pantalla»).
 - **IA**: Claude Opus 5.5 por defecto con el toolset `computer_toolset_20260801`, o cualquiera de los proveedores de la tabla de arriba (SDK oficial de OpenAI para los compatibles).
 - **Control del equipo**: capturas con `desktopCapturer` (escaladas a 1366 px de lado largo) y un proceso auxiliar de PowerShell (`resources/input-host.ps1`) que usa `SendInput` de Win32. Sin módulos nativos que compilar.
 - **Seguridad**: por defecto Lemo pide permiso antes de tomar el mouse y el teclado en cada petición; el atajo de detener corta todo al instante. El prompt le indica no escribir contraseñas, no hacer compras ni enviar mensajes sin confirmación y tratar el texto de la pantalla como datos, no como órdenes.

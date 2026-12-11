@@ -721,6 +721,15 @@ function commitLayout({ bounds, layout }: ComputedLayout): void {
   sendWindowEvent({ type: "layout", ...layout });
 }
 
+/**
+ * Windows 10 2004+: con la protección de contenido la ventana no sale en capturas ni grabaciones
+ * (la IA nunca se ve a sí misma). El ajuste showInCaptures la desactiva; LEMO_SHOW_IN_CAPTURES=1 también.
+ */
+function applyCaptureVisibility(s: Settings): void {
+  if (!win || win.isDestroyed()) return;
+  win.setContentProtection(!s.showInCaptures && process.env.LEMO_SHOW_IN_CAPTURES !== "1");
+}
+
 function createWindow(): void {
   const init = computeLayout(defaultCharPos());
   charPos = init.char;
@@ -767,7 +776,8 @@ function createWindow(): void {
   w.setVisibleOnAllWorkspaces(true);
   // Windows 10 2004+: excluye la ventana de las capturas (la IA nunca se ve a sí misma).
   // LEMO_SHOW_IN_CAPTURES=1 la desactiva para depurar con herramientas de captura.
-  w.setContentProtection(process.env.LEMO_SHOW_IN_CAPTURES !== "1");
+  // El ajuste "showInCaptures" lo cambia; LEMO_SHOW_IN_CAPTURES=1 fuerza mostrarla.
+  applyCaptureVisibility(store.get());
 
   // LEMO_DEBUG=<carpeta>: guarda una imagen de la ventana cada segundo y reenvía la consola del renderer.
   const debugDir = process.env.LEMO_DEBUG;
@@ -1266,6 +1276,7 @@ function registerIpc(): void {
     if (before.hotkey !== after.hotkey || before.stopHotkey !== after.stopHotkey) {
       registerHotkeys(after);
     }
+    if (before.showInCaptures !== after.showInCaptures) applyCaptureVisibility(after);
     hostManager.refresh();
     hostAlerts.refresh();
     scheduleBrainSync();

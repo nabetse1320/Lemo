@@ -214,6 +214,9 @@ function applyKey(s: Settings, key: string, value: unknown, strict: boolean): vo
     case "hostAlerts":
       s.hostAlerts = parseBool(key, value);
       break;
+    case "showInCaptures":
+      s.showInCaptures = parseBool(key, value);
+      break;
     case "vncViewerPath":
       if (typeof value !== "string" || value.length > 1024) throw new Error("Ajuste no válido: vncViewerPath");
       s.vncViewerPath = value.trim();
@@ -359,6 +362,7 @@ export class SettingsStore {
       vncViewerPath: s.vncViewerPath,
       webSearch: s.webSearch,
       hostAlerts: s.hostAlerts,
+      showInCaptures: s.showInCaptures,
     };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;

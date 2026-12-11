@@ -267,6 +267,8 @@ export interface Settings {
   webSearch: boolean;
   /** Avisos del portátil en Windows: recordatorios, avisos de tareas y peticiones de permiso o ayuda de las conversaciones del portátil. */
   hostAlerts: boolean;
+  /** Mostrar la ventana de Lemo en capturas y grabaciones de pantalla. Por defecto se oculta (la IA nunca se ve a sí misma). */
+  showInCaptures: boolean;
 }
 
 /**
@@ -412,6 +414,7 @@ export const DEFAULT_SETTINGS: Settings = {
   vncViewerPath: "",
   webSearch: false,
   hostAlerts: true,
+  showInCaptures: false,
 };
 
 /** Estado de acceso de un proveedor visible para la UI (nunca incluye secretos). */
