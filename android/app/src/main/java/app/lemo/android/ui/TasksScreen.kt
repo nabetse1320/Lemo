@@ -694,6 +694,7 @@ fun EntryRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> 
     GlassSurface(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
+        liquid = false,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {

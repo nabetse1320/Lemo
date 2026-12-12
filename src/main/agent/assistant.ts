@@ -35,6 +35,8 @@ import {
 import { normalizeTurns } from "../sessions/turns";
 import type { McpToolset } from "../mcp/toolset";
 import { SYSTEM_PROMPT } from "./prompt";
+import { claudeContent, prepareAttachments, type EngineAttachment } from "../providers/attachments";
+import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
 
 type BetaMessageParam = Anthropic.Beta.BetaMessageParam;
 type BetaMessage = Anthropic.Beta.BetaMessage;
@@ -116,7 +118,7 @@ export class Assistant implements IAssistant {
   }
 
   /** Nunca lanza: los problemas se notifican con emit({type:"error"}). */
-  async send(text: string): Promise<void> {
+  async send(text: string, attachments?: readonly EngineAttachment[]): Promise<void> {
     if (this._busy) {
       this.deps.emit({
         type: "error",
@@ -179,7 +181,9 @@ export class Assistant implements IAssistant {
         this.screenSection = this.deps.computer.promptSection();
         this.screenPending = false;
       }
-      history.push({ role: "user", content: text });
+      const prepared = prepareAttachments(attachments, "anthropic", model, settings.providers.anthropic.vision);
+      for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+      history.push({ role: "user", content: claudeContent(text, prepared) });
       this.setState("thinking");
 
       await this.runLoop(client, settings, model, history, abort.signal);
@@ -406,7 +410,8 @@ export class Assistant implements IAssistant {
       (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.mcp ? `\n\n${this.mcp.section}` : "") +
-      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
+      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "") +
+      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "");
     // Los tools personalizados no llevan toolset_name. cache_control va en la última herramienta.
     const memoryTool: BetaTool = {
       name: MEMORY_TOOL_NAME,
@@ -422,6 +427,10 @@ export class Assistant implements IAssistant {
       input_schema: SCREEN_TOOL_PARAMETERS,
     });
     if (this.memorySection) tools.push(memoryTool);
+    // Expresiones de la cara: texto, así que con o sin visión.
+    if (this.deps.expressions) {
+      tools.push({ name: EXPRESSIONS_TOOL_NAME, description: EXPRESSIONS_TOOL_DESCRIPTION, input_schema: EXPRESSIONS_TOOL_PARAMETERS });
+    }
     // Tareas programadas y aviso al móvil: texto, así que con o sin visión.
     if (this.tasksActive) {
       tools.push({ name: TASKS_TOOL_NAME, description: TASKS_TOOL_DESCRIPTION, input_schema: TASKS_TOOL_PARAMETERS });
@@ -534,8 +543,9 @@ export class Assistant implements IAssistant {
       const browserCall = block.name === BROWSER_TOOL_NAME && !block.toolset_name;
       const tasksCall = isTasksToolName(block.name) && !block.toolset_name;
       const mcpCall = !block.toolset_name && (this.mcp?.has(block.name) ?? false);
+      const faceCall = block.name === EXPRESSIONS_TOOL_NAME && !block.toolset_name;
       const custom =
-        handsCall || screenCall || browserCall || tasksCall || mcpCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+        handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let content: ToolOutput;
       let isError = false;
 
@@ -573,6 +583,12 @@ export class Assistant implements IAssistant {
         this.deps.emit({ type: "action", label: this.mcp.describe(block.name) });
         this.setState("working");
         const result = await this.mcp.run(block.name, input, signal, this.mcpApproved);
+        content = result.text;
+        isError = result.isError;
+      } else if (faceCall) {
+        // Expresiones de la cara: sin aprobación, sin captura y sin contar como fallo.
+        const result = this.deps.expressions?.run(input) ?? { label: "", text: UNKNOWN_TOOL, isError: true };
+        if (result.label) this.deps.emit({ type: "action", label: result.label });
         content = result.text;
         isError = result.isError;
       } else if (tasksCall) {

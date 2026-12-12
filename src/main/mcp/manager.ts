@@ -51,6 +51,8 @@ export interface McpManagerDeps {
   /** Se llama con la lista nueva cada vez que cambia algo (estado, herramientas, servidores). */
   onChange: (servers: McpServerView[]) => void;
   clientVersion: string;
+  /** Estado del servidor en el Lemo Host, si se conoce (solo la app; ver McpServerView.host). */
+  hostView?: (id: string) => McpServerView["host"];
 }
 
 export class McpManager implements IMcp {
@@ -110,7 +112,10 @@ export class McpManager implements IMcp {
           ...(t.description ? { description: t.description } : {}),
           readOnly: t.annotations?.readOnlyHint === true,
         })),
+        onHost: config.onHost === true,
       };
+      const host = config.onHost ? this.deps.hostView?.(config.id) : undefined;
+      if (host) view.host = host;
       if (config.url) view.url = config.url;
       if (config.command) view.command = config.command;
       if (config.args) view.args = [...config.args];
@@ -204,6 +209,45 @@ export class McpManager implements IMcp {
     this.authAbort?.abort();
   }
 
+  /** Copia del servidor guardado, o undefined si no existe. */
+  config(id: string): McpServerConfig | undefined {
+    const found = this.mcpData().servers.find((s) => s.id === id);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  /** Copia de la sesión OAuth guardada del servidor, si la hay. */
+  oauthState(id: string): McpOAuthState | undefined {
+    const state = this.mcpData().oauth[id];
+    return state ? structuredClone(state) : undefined;
+  }
+
+  /** Marca si el servidor está copiado al Lemo Host (no cambia la conexión de este equipo). */
+  async setOnHost(id: string, onHost: boolean): Promise<McpServerView[]> {
+    await this.deps.secrets.update((d) => {
+      const server = d.mcp?.servers.find((s) => s.id === id);
+      if (!server) return;
+      if (onHost) server.onHost = true;
+      else delete server.onHost;
+    });
+    this.sync();
+    this.changed();
+    return this.views();
+  }
+
+  /** Tras cambiar los secretos desde fuera (el host): reconecta ese servidor con lo guardado. */
+  async reload(id: string): Promise<void> {
+    await this.disconnect(id);
+    this.sync();
+    const conn = this.conns.get(id);
+    if (conn?.config.enabled) void this.ensureConnected(conn);
+    this.changed();
+  }
+
+  /** Vuelve a publicar la lista (p. ej. al cambiar el estado conocido del host). */
+  refreshViews(): void {
+    this.changed();
+  }
+
   /** Al salir de Lemo: cierra todas las conexiones (y los programas de los servidores stdio). */
   async closeAll(): Promise<void> {
     this.closed = true;
@@ -218,7 +262,7 @@ export class McpManager implements IMcp {
    * PREPARE_WAIT_MS), actualiza su lista de herramientas y la congela para esa conversación.
    * null si no hay ningún servicio conectado.
    */
-  async toolset(): Promise<McpToolset | null> {
+  async toolset(requestApproval?: RequestApproval): Promise<McpToolset | null> {
     this.sync();
     const active = [...this.conns.values()].filter((c) => c.config.enabled);
     if (active.length === 0) return null;
@@ -239,7 +283,7 @@ export class McpManager implements IMcp {
     return buildToolset(servers, failed, {
       call: (serverId, tool, args, signal) => this.callTool(serverId, tool, args, signal),
       policy: (serverId) => this.mcpData().servers.find((s) => s.id === serverId && s.enabled)?.approval ?? null,
-      requestApproval: this.deps.requestApproval,
+      requestApproval: requestApproval ?? this.deps.requestApproval,
     });
   }
 

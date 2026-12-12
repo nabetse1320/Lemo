@@ -33,6 +33,11 @@ export interface SpeechListener {
   onStart?(): void;
   /** Empieza a sonar una palabra (si la voz lo avisa). `rate` es la velocidad de lectura. */
   onWord?(word: string, rate: number): void;
+  /**
+   * Va sonando este trozo del texto (lo que hay hasta la palabra que empieza, con los emojis que la
+   * preceden; al acabar cada trozo, el resto). Entre todos los avisos forman el texto completo.
+   */
+  onText?(text: string): void;
   onEnd?(): void;
 }
 
@@ -168,13 +173,24 @@ export function speak(text: string, opts: SpeakOptions, events?: SpeakEvents): v
       };
     }
     // Las voces de Windows avisan cuando empieza cada palabra: así la boca sigue lo que se dice.
+    let spoken = 0;
+    const reach = (end: number): void => {
+      if (end <= spoken) return;
+      listener?.onText?.(chunk.slice(spoken, end));
+      spoken = end;
+    };
     u.onboundary = (e) => {
       if (playback !== current || e.name !== "word") return;
       const length = e.charLength || chunk.slice(e.charIndex).search(/\s|$/);
       const word = chunk.substr(e.charIndex, length);
+      reach(e.charIndex + length);
       if (word) listener?.onWord?.(word, opts.rate);
     };
-    if (index === chunks.length - 1) u.onend = finish;
+    u.onend = () => {
+      if (playback !== current) return;
+      reach(chunk.length);
+      if (index === chunks.length - 1) finish();
+    };
     u.onerror = () => {
       // Un error corta también los trozos que quedan en la cola.
       if (playback !== current) return;

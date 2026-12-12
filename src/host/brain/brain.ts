@@ -2,7 +2,18 @@
 // clientes del host (la app Android). Nunca loguea texto de mensajes, tokens ni claves.
 import { randomBytes, randomInt } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import {
+  ATTACHMENTS_MAX_COUNT,
+  ATTACHMENTS_ONLY_TEXT,
+  attachmentSupport,
+  guessMime,
+  turnTextWithAttachments,
+  type AttachmentKind,
+} from "../../shared/attachments";
+import { loadAttachment } from "../../main/attachments";
+import type { EngineAttachment } from "../../main/providers/attachments";
+import { inboxFile } from "../inbox";
 import {
   AGENT_APPROVAL_TIMEOUT_MS,
   AGENT_MAX_CONCURRENT,
@@ -10,6 +21,7 @@ import {
   type AgentSendResponse,
   type AgentSessionsResponse,
   type BrainCredentials,
+  type BrainMcpStatus,
   type BrainSettingsPatch,
   type BrainStatus,
   type ScheduledTask,
@@ -39,7 +51,7 @@ import { HostTasks, type TasksBackend } from "../../main/tasks/tasks";
 import { NOTIFY_TEXT_MAX } from "../../main/tasks/tool";
 import type { HostPaths } from "../setup";
 import type { HostStorage } from "../storage";
-import { SerialQueue, log as defaultLog } from "../util";
+import { HOST_VERSION, SerialQueue, log as defaultLog } from "../util";
 import { hostTimeZone, localClock, localDateTime } from "../tasks/schedule";
 import type { TaskRunner, TaskRunOutcome, TaskRunStart, TaskScheduler } from "../tasks/scheduler";
 import { TaskStore } from "../tasks/store";
@@ -56,6 +68,7 @@ import {
 } from "./config";
 import { AgentEvents } from "./events";
 import { HostMemory } from "./memory";
+import { HostMcp } from "./mcp";
 import { BrainError, type IBrain } from "./types";
 
 const MAX_TEXT_CHARS = 20_000;
@@ -183,6 +196,8 @@ export class Brain implements IBrain, TaskRunner {
   private readonly memory: HostMemory;
   private readonly client: HostClient;
   private readonly tasksTool: HostTasks;
+  /** Servicios conectados (MCP) copiados desde la app (mcp.json). */
+  private readonly mcp: HostMcp;
   private scheduler: TaskScheduler | null = null;
   private readonly log: (msg: string) => void;
   private readonly approvalTimeoutMs: number;
@@ -201,6 +216,7 @@ export class Brain implements IBrain, TaskRunner {
     if (key.length !== 32) throw new Error("La clave de cifrado (key.bin) no es válida.");
     this.config = new BrainConfigStore(join(opts.paths.home, "brain.json"), key, this.log);
     this.config.load();
+    this.mcp = new HostMcp({ file: join(opts.paths.home, "mcp.json"), key, log: this.log, clientVersion: HOST_VERSION });
     this.taskStore = new TaskStore(join(opts.paths.home, "tasks.json"), this.log);
     this.taskStore.load();
     this.taskStore.subscribe(() => this.events.publish("", { type: "tasks_changed" }));
@@ -239,6 +255,7 @@ export class Brain implements IBrain, TaskRunner {
       ...(account ? { account } : {}),
       ...(configured ? {} : { reason: `Conecta el portátil a ${getProvider(provider).label} desde Lemo en tu PC.` }),
       busy: [...this.running],
+      attachments: supportedKinds(settings.provider, settings.providers[provider].model, settings.providers[provider].vision),
       approvals: [...this.pending.values()].map((p) => ({
         id: p.id,
         sessionId: p.sessionId,
@@ -267,6 +284,22 @@ export class Brain implements IBrain, TaskRunner {
     return this.status();
   }
 
+  mcpStatus(): BrainMcpStatus {
+    return this.mcp.status();
+  }
+
+  async putMcp(raw: unknown): Promise<BrainMcpStatus> {
+    const out = await this.mcp.put(raw);
+    this.log("Servicio conectado guardado.");
+    return out;
+  }
+
+  async deleteMcp(id: unknown): Promise<BrainMcpStatus> {
+    const out = await this.mcp.remove(id);
+    this.log("Servicio conectado quitado.");
+    return out;
+  }
+
   async deleteCredentials(): Promise<BrainStatus> {
     await forgetCredentials(this.config);
     this.log("Credenciales del cerebro olvidadas.");
@@ -292,7 +325,9 @@ export class Brain implements IBrain, TaskRunner {
     if (typeof req !== "object" || req === null) throw bad("Petición no válida.");
     if (typeof req.text !== "string") throw bad("El mensaje debe ser texto.");
     const text = req.text.trim();
-    if (text === "") throw bad("El mensaje está vacío.");
+    const refs = Array.isArray(req.attachments) ? req.attachments : [];
+    if (text === "" && refs.length === 0) throw bad("El mensaje está vacío.");
+    if (refs.length > ATTACHMENTS_MAX_COUNT) throw bad(`Puedes adjuntar como mucho ${ATTACHMENTS_MAX_COUNT} archivos.`);
     if (text.length > MAX_TEXT_CHARS) throw bad(`El mensaje es demasiado largo (máximo ${MAX_TEXT_CHARS} caracteres).`);
     const requested = req.sessionId ?? null;
     if (requested !== null && (typeof requested !== "string" || !SESSION_ID_RE.test(requested))) {
@@ -319,6 +354,21 @@ export class Brain implements IBrain, TaskRunner {
       throw new BrainError("busy", 409, "Lemo está atendiendo otras conversaciones. Espera un momento y vuelve a intentarlo.");
     }
 
+    // Los adjuntos se leen antes de marcar la conversación como en curso (es la única espera).
+    const files: EngineAttachment[] = [];
+    for (const ref of refs) {
+      const found = await inboxFile(ref.path);
+      if (!found) throw bad("No encontré un adjunto en la carpeta de recibidos del portátil. Vuelve a enviarlo.");
+      const name = basename(found.path);
+      files.push(await loadAttachment(found.path, name, guessMime(name, ref.mime), found.size, "host"));
+    }
+    if (requested !== null && this.running.has(requested)) {
+      throw new BrainError("busy", 409, "Esta conversación todavía está respondiendo.");
+    }
+    if (this.running.size >= AGENT_MAX_CONCURRENT) {
+      throw new BrainError("busy", 409, "Lemo está atendiendo otras conversaciones. Espera un momento y vuelve a intentarlo.");
+    }
+
     // Desde aquí no hay esperas hasta marcar la conversación como en curso: no hay carreras.
     const now = Date.now();
     const sessionId = requested ?? newSessionId();
@@ -326,17 +376,17 @@ export class Brain implements IBrain, TaskRunner {
     if (!conv) conv = this.createConversation(sessionId, existing?.messages);
     this.touch(conv);
 
-    const turn: SessionTurn = { role: "user", text, at: now };
+    const turn: SessionTurn = { role: "user", text: turnTextWithAttachments(text, files), at: now };
     conv.state.before = conv.state.messages.slice();
     conv.state.messages = capped([...conv.state.messages, turn]);
     this.running.add(sessionId);
-    const created = requested === null ? { title: sessionTitle(text), createdAt: now } : undefined;
+    const created = requested === null ? { title: sessionTitle(text || files[0]?.name || ""), createdAt: now } : undefined;
     try {
       await this.appendTurn(sessionId, turn, settings, created);
     } catch {
       // appendTurn ya registra el fallo; la respuesta sigue igual que en la app de escritorio.
     }
-    void this.runTurn(conv, sessionId, text);
+    void this.runTurn(conv, sessionId, text || ATTACHMENTS_ONLY_TEXT, files);
     return { sessionId };
   }
 
@@ -353,6 +403,7 @@ export class Brain implements IBrain, TaskRunner {
 
   dispose(): void {
     this.disposed = true;
+    void this.mcp.closeAll();
     for (const id of [...this.pending.keys()]) this.settle(id, false);
     for (const conv of [...this.conversations.values()]) {
       conv.router.stop();
@@ -475,9 +526,9 @@ export class Brain implements IBrain, TaskRunner {
 
   // ---------- Internos ----------
 
-  private async runTurn(conv: Conversation, sessionId: string, text: string): Promise<void> {
+  private async runTurn(conv: Conversation, sessionId: string, text: string, files: EngineAttachment[] = []): Promise<void> {
     try {
-      await conv.router.send(text);
+      await conv.router.send(text, files);
       // La respuesta ya se encoló para guardarse: esperar a que quede escrita antes de liberar la conversación.
       await this.turnQueue.run(async () => undefined);
     } catch (err) {
@@ -551,6 +602,8 @@ export class Brain implements IBrain, TaskRunner {
       hands,
       browser,
       tasks: this.tasksTool,
+      // Servicios conectados: los permisos se piden en esta conversación (móvil o PC).
+      mcp: { toolset: () => this.mcp.toolset((summary, opts) => this.requestApproval(sessionId, summary, opts)) },
       notify,
     };
     const router = new AssistantRouter(deps, { getTranscript: () => state.before });
@@ -665,4 +718,10 @@ export class Brain implements IBrain, TaskRunner {
     p.resolve(allow);
     return true;
   }
+}
+
+/** Clases de adjunto que admite el modelo, para BrainStatus.attachments. */
+function supportedKinds(provider: ProviderId, model: string, vision: boolean): AttachmentKind[] {
+  const support = attachmentSupport(provider, model, vision);
+  return (Object.keys(support) as AttachmentKind[]).filter((k) => support[k]);
 }

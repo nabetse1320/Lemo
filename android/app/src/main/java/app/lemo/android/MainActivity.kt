@@ -26,9 +26,33 @@ class MainActivity : ComponentActivity() {
     /** Pantalla del portátil a abrir desde una petición de ayuda (EXTRA_OPEN_REMOTE: conversación o ""). */
     private val remoteLinks = Channel<String>(Channel.UNLIMITED)
 
+    override fun onResume() {
+        super.onResume()
+        requestHighRefreshRate()
+    }
+
+    /**
+     * En «automático» muchos móviles dejan las apps a 60 Hz. Pedimos el modo de mayor frecuencia con
+     * la misma resolución que el actual (p. ej. 120 Hz); si la pantalla no tiene más, no cambia nada.
+     */
+    @Suppress("DEPRECATION")
+    private fun requestHighRefreshRate() {
+        val display = windowManager.defaultDisplay ?: return
+        val current = display.mode
+        val best = display.supportedModes
+            .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+            .maxByOrNull { it.refreshRate } ?: return
+        if (best.refreshRate <= current.refreshRate + 1f && window.attributes.preferredDisplayModeId == best.modeId) return
+        window.attributes = window.attributes.also {
+            it.preferredDisplayModeId = best.modeId
+            it.preferredRefreshRate = best.refreshRate
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        requestHighRefreshRate()
         // Solo en la primera creación: al girar la pantalla el mismo intent se procesaría otra vez.
         if (savedInstanceState == null) {
             queueLink(intent)

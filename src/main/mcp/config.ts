@@ -20,6 +20,8 @@ export interface McpServerConfig {
   env?: Record<string, string>;
   enabled: boolean;
   approval: McpApproval;
+  /** Solo en la app: el usuario lo copió al Lemo Host (tareas programadas). */
+  onHost?: boolean;
 }
 
 /** Sesión OAuth de un servidor http (forma del SDK de MCP, guardada tal cual). */
@@ -103,6 +105,7 @@ function sanitizeServer(raw: unknown): McpServerConfig | null {
     enabled: raw.enabled !== false,
     approval,
   };
+  if (raw.onHost === true) server.onHost = true;
   if (transport === "http") {
     if (typeof raw.url !== "string" || !isAllowedUrl(raw.url)) return null;
     server.url = raw.url;
@@ -156,6 +159,7 @@ export function buildServerConfig(input: unknown, existing: McpServerConfig | un
     enabled: typeof input.enabled === "boolean" ? input.enabled : (existing?.enabled ?? true),
     approval,
   };
+  if (existing?.onHost) server.onHost = true;
 
   if (transport === "http") {
     const url = typeof input.url === "string" ? input.url.trim() : "";
@@ -218,6 +222,12 @@ function mergeVars(
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** El servidor tal como se envía al Lemo Host (sin los campos propios de la app). */
+export function hostServerOf(config: McpServerConfig): McpServerConfig {
+  const { onHost: _onHost, ...rest } = config;
+  return structuredClone(rest);
 }
 
 /** https en cualquier sitio; http solo en el propio equipo (servidores de pruebas o locales). */

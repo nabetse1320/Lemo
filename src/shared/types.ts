@@ -1,6 +1,7 @@
 // Contrato compartido entre main, preload y renderer. No importar electron aquí.
 
 import type { BrainStatus, PairCodeResponse, ScheduledTask, TaskPatch, TaskRunsResponse, TasksResponse } from "./host-protocol";
+import type { FaceExpression } from "./expressions";
 
 export type CharacterState =
   | "idle" // reposo, respirando/parpadeando
@@ -329,7 +330,19 @@ export interface WindowsListenResult {
 /** Páginas de la configuración de Windows que Lemo puede abrir. */
 export type WindowsSettingsPage = "speech" | "privacy-speech" | "privacy-microphone";
 
+/** Archivo adjunto que la interfaz manda con un mensaje: la ruta si existe en disco o, si no, sus bytes. */
+export interface OutgoingAttachment {
+  name: string;
+  mime: string;
+  /** Ruta en este PC (archivos elegidos o arrastrados desde el explorador). */
+  path?: string;
+  /** Contenido (imágenes pegadas, archivos sin ruta). */
+  data?: ArrayBuffer;
+}
+
 export interface SendOptions {
+  /** Archivos adjuntos (ver shared/attachments.ts). Con adjuntos el texto puede ir vacío. */
+  attachments?: OutgoingAttachment[];
   /**
    * El mensaje llega por voz en una llamada: main añade para el modelo una indicación de responder
    * breve y hablado (sin Markdown ni listas). El texto guardado y mostrado es el del usuario, sin la indicación.
@@ -561,6 +574,10 @@ export type AssistantEvent =
   | { type: "conversation_reset"; reason: string }
   /** Nota informativa dentro de la conversación, sin borrarla (p. ej. "Ahora hablas con …"). */
   | { type: "notice"; text: string }
+  /** Cambiaron las expresiones propias de la cara (face_expressions): la lista completa. */
+  | { type: "expressions"; list: FaceExpression[] }
+  /** Mostrar ya esta expresión en la cara (face_expressions preview). */
+  | { type: "expression_preview"; name: string }
   | { type: "error"; message: string };
 
 /** Órdenes de main al renderer sobre la ventana. */
@@ -682,6 +699,8 @@ export interface OverlayRegion {
 /** API expuesta en window.lemo por el preload. */
 export interface LemoAPI {
   sendMessage(text: string, options?: SendOptions): void;
+  /** Ruta en disco de un File elegido o arrastrado ("" si no tiene, p. ej. una imagen pegada). */
+  pathForFile(file: File): string;
   stop(): void;
   newConversation(): void;
   respondApproval(id: string, approved: boolean): void;
@@ -716,6 +735,8 @@ export interface LemoAPI {
   openExternal(url: string): void;
   /** Recuerdos de la memoria a largo plazo, del más antiguo al más reciente. */
   listMemories(): Promise<MemoryItem[]>;
+  /** Expresiones propias de la cara (las crea Lemo con face_expressions). */
+  getExpressions(): Promise<FaceExpression[]>;
   /** Borra un recuerdo y devuelve la lista actualizada. */
   deleteMemory(id: string): Promise<MemoryItem[]>;
   /** Borra todos los recuerdos. */
@@ -819,6 +840,13 @@ export interface LemoAPI {
   /** Borra la sesión OAuth guardada del servidor. */
   mcpSignOut(id: string): Promise<McpServerView[]>;
   mcpCancelAuth(): void;
+  /**
+   * Copia el servidor al Lemo Host para usarlo en las tareas. Si pide iniciar sesión, abre el
+   * navegador para una sesión propia del host.
+   */
+  mcpHostEnable(id: string): Promise<McpServerView[]>;
+  /** Lo quita del Lemo Host (y su sesión allí). */
+  mcpHostDisable(id: string): Promise<McpServerView[]>;
   /** Cambios de estado de los servidores MCP (main -> renderer). */
   onMcpStatus(cb: (servers: McpServerView[]) => void): () => void;
   /** Reinicia el contador de inactividad. Llamar en cada interacción del usuario. */
@@ -895,6 +923,10 @@ export interface McpServerView {
   /** true si hay una sesión OAuth guardada. */
   signedIn: boolean;
   tools: McpToolInfo[];
+  /** true si el usuario lo copió al Lemo Host (tareas programadas y conversaciones del móvil). */
+  onHost: boolean;
+  /** Estado en el host, si se conoce (solo con onHost). */
+  host?: { status: McpStatus; error?: string; tools: number };
 }
 
 /**
@@ -935,6 +967,7 @@ export const IPC = {
   listModels: "lemo:list-models", // invoke(provider) -> ModelInfo[]
   openExternal: "lemo:open-external", // send(url)
   listMemories: "lemo:list-memories", // invoke() -> MemoryItem[]
+  getExpressions: "lemo:get-expressions", // invoke() -> FaceExpression[]
   deleteMemory: "lemo:delete-memory", // invoke(id) -> MemoryItem[]
   clearMemories: "lemo:clear-memories", // invoke()
   listSessions: "lemo:list-sessions", // invoke() -> SessionList
@@ -986,6 +1019,8 @@ export const IPC = {
   mcpConnect: "lemo:mcp-connect", // invoke(id) -> McpServerView[] (inicia sesión si hace falta)
   mcpSignOut: "lemo:mcp-sign-out", // invoke(id) -> McpServerView[]
   mcpCancelAuth: "lemo:mcp-cancel-auth", // send()
+  mcpHostEnable: "lemo:mcp-host-enable", // invoke(id) -> McpServerView[]
+  mcpHostDisable: "lemo:mcp-host-disable", // invoke(id) -> McpServerView[]
   mcpStatus: "lemo:mcp-status", // main -> renderer (McpServerView[])
 } as const;
 

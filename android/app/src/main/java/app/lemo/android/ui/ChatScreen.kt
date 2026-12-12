@@ -4,6 +4,7 @@ import androidx.compose.material3.FloatingActionButtonDefaults
 import app.lemo.android.ui.theme.glass
 import app.lemo.android.ui.theme.accentFill
 import app.lemo.android.ui.theme.GlassSurface
+import app.lemo.android.ui.theme.LocalGlass
 import app.lemo.android.ui.theme.BackdropSource
 import app.lemo.android.ui.theme.LocalBackdrop
 import app.lemo.android.ui.theme.backdropSource
@@ -25,6 +26,9 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -103,6 +107,12 @@ fun ChatScreen(vm: AppViewModel) {
     var followBottom by remember { mutableStateOf(true) }
 
     BackHandler(onBack = vm::backToSessions)
+
+    val sessionsUi by vm.sessions.collectAsStateWithLifecycle()
+    // Adjuntar: cualquier archivo (fotos, videos, documentos…).
+    val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        vm.addAttachments(uris)
+    }
 
     // Permiso de micrófono: se pide al dictar por primera vez.
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -232,8 +242,19 @@ fun ChatScreen(vm: AppViewModel) {
                 )
             }
 
+            if (chat.attachments.isNotEmpty()) {
+                AttachmentTray(
+                    attachments = chat.attachments,
+                    supported = sessionsUi.brain?.attachments,
+                    model = sessionsUi.brain?.model.orEmpty(),
+                    onRemove = vm::removeAttachment,
+                )
+            }
+
             Composer(
                 input = chat.input,
+                hasAttachments = chat.attachments.isNotEmpty(),
+                onAttach = { pickLauncher.launch("*/*") },
                 busy = chat.busy,
                 sending = chat.sending,
                 listening = chat.listening,
@@ -272,6 +293,7 @@ private fun ChatHeader(
         strong = true,
         elevation = 8.dp,
         contentColor = MaterialTheme.colorScheme.onSurface,
+        bottomEdgeOnly = true,
     ) {
         Column(Modifier.statusBarsPadding()) {
             Row(
@@ -353,6 +375,8 @@ private fun EmptyChat(hostName: String, onSuggestion: (String) -> Unit) {
 @Composable
 private fun Composer(
     input: String,
+    hasAttachments: Boolean,
+    onAttach: () -> Unit,
     busy: Boolean,
     sending: Boolean,
     listening: Boolean,
@@ -395,6 +419,13 @@ private fun Composer(
                     textStyle = MaterialTheme.typography.bodyLarge,
                     modifier = Modifier.weight(1f),
                 )
+                IconButton(onClick = onAttach, enabled = !busy, modifier = Modifier.padding(bottom = 4.dp)) {
+                    Icon(
+                        imageVector = LemoIcons.Attach,
+                        contentDescription = "Adjuntar archivos",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 IconButton(onClick = onMic, modifier = Modifier.padding(end = 4.dp, bottom = 4.dp)) {
                     Icon(
                         imageVector = LemoIcons.Mic,
@@ -430,22 +461,69 @@ private fun Composer(
                 Icon(LemoIcons.Stop, contentDescription = "Detener")
             }
         } else {
-            val canSend = input.isNotBlank() && !sending
+            val canSend = (input.isNotBlank() || hasAttachments) && !sending
             FilledIconButton(
                 onClick = onSend,
                 enabled = canSend,
                 modifier = if (liquid && !(canSend || sending)) slot else slot.accentFill(CircleShape, enabled = canSend || sending),
                 colors = IconButtonDefaults.filledIconButtonColors(
                     containerColor = Color.Transparent,
-                    contentColor = Color.White,
+                    contentColor = LocalGlass.current.onAccent,
                     disabledContainerColor = Color.Transparent,
                     disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
             ) {
                 if (sending) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = LocalGlass.current.onAccent)
                 } else {
                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Enviar")
+                }
+            }
+        }
+    }
+}
+
+/** Archivos elegidos para el próximo mensaje, con su aviso si el modelo del portátil no los admite. */
+@Composable
+private fun AttachmentTray(
+    attachments: List<Attachment>,
+    supported: List<String>?,
+    model: String,
+    onRemove: (Long) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 220.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        attachments.forEach { file ->
+            val warning = attachmentWarning(file, supported, model)
+            GlassSurface(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp)) {
+                    Text(attachmentEmoji(file.kind), style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            file.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            formatSize(file.size),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (warning != null) {
+                            Text(warning, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    IconButton(onClick = { onRemove(file.key) }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Quitar ${file.name}")
+                    }
                 }
             }
         }

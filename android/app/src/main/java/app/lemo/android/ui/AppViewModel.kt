@@ -5,6 +5,9 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import android.util.Base64
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -368,10 +371,65 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _chat.update { it.copy(input = value) }
     }
 
+    /** Añade archivos elegidos (galería, archivos, cámara) al próximo mensaje. */
+    fun addAttachments(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val found = withContext(Dispatchers.IO) { uris.mapNotNull { describeAttachment(app, it) } }
+            val tooBig = found.filter { it.size > MAX_ATTACHMENT_BYTES }
+            if (tooBig.isNotEmpty()) toast("${tooBig.first().name} pesa más de 200 MB.")
+            val ok = found.filter { it.size <= MAX_ATTACHMENT_BYTES }
+            if (found.size < uris.size) toast("No pude abrir algún archivo.")
+            _chat.update { c ->
+                val all = c.attachments + ok
+                if (all.size > MAX_ATTACHMENTS) toast("Puedes adjuntar como mucho $MAX_ATTACHMENTS archivos por mensaje.")
+                c.copy(attachments = all.take(MAX_ATTACHMENTS))
+            }
+        }
+    }
+
+    fun removeAttachment(key: Long) {
+        _chat.update { c -> c.copy(attachments = c.attachments.filterNot { it.key == key }) }
+    }
+
+    /** Nombre, tipo y tamaño de un archivo elegido. Si el sistema no da el tamaño, lo copia a la caché. */
+    private fun describeAttachment(app: Application, uri: Uri): Attachment? = try {
+        val resolver = app.contentResolver
+        var name = ""
+        var size = -1L
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cur ->
+            if (cur.moveToFirst()) {
+                val n = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val s = cur.getColumnIndex(OpenableColumns.SIZE)
+                if (n >= 0 && !cur.isNull(n)) name = cur.getString(n).orEmpty()
+                if (s >= 0 && !cur.isNull(s)) size = cur.getLong(s)
+            }
+        }
+        val mime = resolver.getType(uri).orEmpty()
+        if (name.isBlank()) {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+            name = "archivo-${System.currentTimeMillis()}" + (ext?.let { ".$it" } ?: "")
+        }
+        var finalUri = uri
+        if (size < 0) {
+            val dir = java.io.File(app.cacheDir, "adjuntos").apply { mkdirs() }
+            val copy = java.io.File(dir, "${System.nanoTime()}-${name.replace('/', '_')}")
+            val copied = resolver.openInputStream(uri)?.use { input -> copy.outputStream().use { input.copyTo(it) } }
+            if (copied == null) throw java.io.IOException("No pude abrir el archivo.")
+            size = copy.length()
+            finalUri = Uri.fromFile(copy)
+        }
+        Attachment(nextKey(), finalUri.toString(), name, mime, size)
+    } catch (e: Exception) {
+        null
+    }
+
     fun sendMessage() {
         val current = _chat.value
         val text = current.input.trim()
-        if (text.isEmpty() || current.busy || current.sending) return
+        val files = current.attachments
+        if ((text.isEmpty() && files.isEmpty()) || current.busy || current.sending) return
         speaker.stop()
         streamKey = null
         val sid = current.sessionId
@@ -383,12 +441,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 busy = true,
                 status = null,
                 sending = true,
-                items = it.items + ChatItem.User(userKey, text),
+                attachments = emptyList(),
+                items = it.items + ChatItem.User(userKey, text, files),
             )
         }
         viewModelScope.launch {
             try {
-                val returned = repo.sendMessage(sid, text)
+                // Primero se suben los adjuntos a ~/Lemo/Recibidos; luego va el mensaje con sus rutas.
+                val resolver = getApplication<Application>().contentResolver
+                val uploaded = mutableListOf<Pair<String, String>>()
+                for ((i, file) in files.withIndex()) {
+                    val count = if (files.size > 1) " (${i + 1} de ${files.size})" else ""
+                    _chat.update { it.copy(status = "Subiendo ${file.name} al portátil$count…") }
+                    val result = repo.uploadAttachment(file.name, file.mime, file.size) {
+                        try {
+                            resolver.openInputStream(Uri.parse(file.uri))
+                        } catch (e: SecurityException) {
+                            null
+                        } ?: throw java.io.IOException("No pude abrir ${file.name}.")
+                    }
+                    uploaded += result.path to file.mime
+                }
+                if (files.isNotEmpty()) _chat.update { it.copy(status = null) }
+                val returned = repo.sendMessage(sid, text, uploaded)
                 sendingNew = false
                 _chat.update { c -> c.copy(sending = false, sessionId = c.sessionId ?: returned) }
             } catch (e: LemoException) {
@@ -396,7 +471,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (e.status == 409 && e.code == "busy") {
                     // Ya está respondiendo: no se pierde el texto.
                     toast(e.message)
-                    _chat.update { c -> c.copy(sending = false, busy = true, input = restoreInput(c.input, text), items = c.items.filterNot { it.key == userKey }) }
+                    _chat.update { c -> c.copy(sending = false, busy = true, input = restoreInput(c.input, text), attachments = c.attachments.ifEmpty { files }, items = c.items.filterNot { it.key == userKey }) }
                 } else {
                     _chat.update { c ->
                         c.copy(
@@ -404,6 +479,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             busy = false,
                             status = null,
                             input = restoreInput(c.input, text),
+                            attachments = c.attachments.ifEmpty { files },
                             items = c.items.filterNot { it.key == userKey } + ChatItem.Error(nextKey(), e.message ?: ""),
                         )
                     }
@@ -1054,3 +1130,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val BUSY_STATES = setOf("thinking", "talking", "working")
     }
 }
+
+/** Adjuntos por mensaje y tamaño máximo de cada uno (como ATTACHMENTS_MAX_COUNT y ATTACHMENT_MAX_BYTES del host). */
+private const val MAX_ATTACHMENTS = 10
+private const val MAX_ATTACHMENT_BYTES = 200L * 1024 * 1024

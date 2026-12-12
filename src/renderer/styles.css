@@ -123,22 +123,22 @@ select {
   touch-action: none;
 }
 
-/* Al pasar el mouse, Lemo brilla un poco: se ve que se le puede hacer clic. */
-.lemo-svg {
-  transition: filter 0.25s ease;
-}
-
-.lemo-character:hover:not(.dragging) .lemo-svg {
-  filter: drop-shadow(0 0 10px rgba(167, 123, 255, 0.4));
-}
-
 .lemo-character.dragging {
   cursor: grabbing;
 }
 
-.lemo-character:focus-visible {
-  border-radius: 22%;
-  box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.55);
+/* Resalta la carcasa sin que el brillo alcance los bordes de la ventana recortada. */
+.lemo-body {
+  transition: stroke 0.25s ease;
+}
+
+.lemo-character:hover:not(.dragging) .lemo-body,
+.lemo-character:focus-visible .lemo-body {
+  stroke: var(--accent);
+}
+
+.lemo-character:focus-visible .lemo-body {
+  stroke-width: 3px;
 }
 
 .lemo-svg {
@@ -408,10 +408,7 @@ select {
   flex-direction: column;
   border-radius: 18px;
   background: var(--card);
-  -webkit-backdrop-filter: blur(16px) saturate(1.2);
-  backdrop-filter: blur(16px) saturate(1.2);
   border: 1px solid var(--card-border);
-  box-shadow: 0 12px 36px rgba(30, 10, 70, 0.22), 0 2px 6px rgba(30, 10, 70, 0.08);
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -2915,7 +2912,6 @@ select {
   --glass-tail-top: #fbf8ff;
   --glass-tail-bottom: #f1e6ff;
   --glass-edge-low: rgba(183, 155, 255, 0.35);
-  --glass-shadow: 0 18px 48px rgba(76, 30, 160, 0.26), 0 3px 10px rgba(76, 30, 160, 0.12);
   --user-bubble: var(--accent-grad);
   --lemo-bubble: rgba(255, 255, 255, 0.62);
   --lemo-bubble-border: rgba(255, 255, 255, 0.9);
@@ -2940,7 +2936,6 @@ select {
     --glass-tail-top: #3a2470;
     --glass-tail-bottom: #2c1650;
     --glass-edge-low: rgba(217, 194, 255, 0.14);
-    --glass-shadow: 0 18px 50px rgba(8, 2, 24, 0.55), 0 3px 10px rgba(8, 2, 24, 0.3);
     --lemo-bubble: rgba(255, 255, 255, 0.075);
     --lemo-bubble-border: rgba(255, 255, 255, 0.12);
     --input-bg: rgba(10, 4, 26, 0.34);
@@ -2950,18 +2945,14 @@ select {
 /* Panel: vidrio con dos brillos de aurora dentro y un canto que brilla arriba. */
 .chat-panel {
   border-radius: 22px;
-  background:
-    radial-gradient(120% 70% at 0% 0%, var(--glass-glow-a), transparent 62%),
-    radial-gradient(90% 60% at 100% 100%, var(--glass-glow-b), transparent 60%),
-    linear-gradient(165deg, var(--glass-top), var(--glass-bottom));
-  -webkit-backdrop-filter: blur(26px) saturate(1.7);
-  backdrop-filter: blur(26px) saturate(1.7);
+  background: none;
+  isolation: isolate;
   border: 1px solid var(--glass-edge-low);
+  /* Los brillos quedan dentro: una sombra exterior se cortaría en la forma nativa de la ventana. */
   box-shadow:
     inset 0 1px 0 var(--glass-edge),
     inset 0 -1px 0 var(--glass-edge-low),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.04),
-    var(--glass-shadow);
+    inset 0 0 0 1px rgba(255, 255, 255, 0.04);
 }
 
 /* Veta de luz en el tercio de arriba del panel. */
@@ -2969,9 +2960,27 @@ select {
   content: "";
   position: absolute;
   inset: 0;
+  z-index: -1;
   border-radius: inherit;
   pointer-events: none;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), transparent 34%);
+  /* El desenfoque del fondo va en su propia capa con recorte redondeado: así las esquinas no
+     enseñan puntas cuadradas sobre la ventana transparente. */
+  clip-path: inset(0 round 22px);
+  -webkit-backdrop-filter: blur(26px) saturate(1.7);
+  backdrop-filter: blur(26px) saturate(1.7);
+}
+
+/* El degradado de cristal va encima del desenfoque (si no, el desenfoque también lo saturaría). */
+.chat-panel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(90% 60% at 100% 100%, var(--glass-glow-b), transparent 60%),
+    linear-gradient(165deg, var(--glass-top), var(--glass-bottom));
 }
 
 .chat-panel > * {
@@ -3049,7 +3058,7 @@ select {
 .send-btn {
   background: var(--accent-grad);
   color: #fff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 4px 14px rgba(139, 92, 255, 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
 }
 
 .send-btn:hover {
@@ -3160,6 +3169,11 @@ select {
 
 .input-row.liquid .mic-btn:hover {
   background: rgba(167, 123, 255, 0.2);
+}
+
+/* Dictando: el fondo morado vuelve para que el icono oscuro se vea sobre el cristal. */
+.input-row.liquid .mic-btn.is-recording {
+  background: var(--accent);
 }
 
 .chat-main:has(> .input-row.liquid):has(> .status-line[hidden]):has(> .approval[hidden]) > .messages {
@@ -3275,4 +3289,140 @@ select {
   flex: none;
   font-size: 10.5px;
   color: var(--muted);
+}
+
+/* ---------- Adjuntos ---------- */
+
+.attach-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px 0;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.attach-chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 5px 8px 5px 5px;
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  background: var(--input-bg);
+  color: var(--ink);
+}
+
+.attach-chip.is-pending {
+  padding-right: 26px;
+  flex: 1 1 200px;
+}
+
+.attach-chip.is-unsupported {
+  border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+}
+
+.attach-thumb {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 7px;
+}
+
+.attach-icon {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  font-size: 19px;
+  border-radius: 7px;
+  background: var(--lemo-bubble);
+}
+
+.attach-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.attach-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.attach-warning {
+  font-size: 11px;
+  color: var(--warn);
+  white-space: normal;
+}
+
+.attach-warning:empty {
+  display: none;
+}
+
+.attach-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  color: var(--muted);
+  background: transparent;
+}
+
+.attach-remove:hover {
+  color: var(--ink);
+  background: var(--lemo-bubble);
+}
+
+.attach-flash {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  white-space: normal;
+}
+
+.msg-body > .msg-attachments:not(:first-child) {
+  margin-top: 8px;
+}
+
+.msg-attachments .attach-chip {
+  background: color-mix(in srgb, var(--card) 55%, transparent);
+}
+
+.msg-attachments .attach-thumb {
+  width: 54px;
+  height: 54px;
+}
+
+.is-dropping {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+  border-radius: 16px;
 }

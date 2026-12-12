@@ -7,6 +7,8 @@ import type { ITasks } from "../tasks/tasks";
 import type { NotifyFn } from "../tasks/tool";
 import type { IScreenRouter } from "../screen/types";
 import type { IMcp } from "../mcp/toolset";
+import type { IExpressions } from "../expressions";
+import type { EngineAttachment } from "./attachments";
 
 /** Credenciales resueltas para una petición. */
 export interface Credentials {
@@ -86,13 +88,25 @@ export interface EngineDeps {
    * no se ofrecen.
    */
   mcp?: IMcp;
+  /**
+   * Expresiones de la cara (herramienta face_expressions, ver expressions.ts). Los motores la ofrecen
+   * siempre que exista (es texto) y añaden expressions.promptSection() al prompt de sistema en cada
+   * petición (solo cambia al crear o borrar expresiones). Se ejecuta con expressions.run, sin
+   * aprobación ni captura. Opcional: sin él (cerebro del host), no se ofrece.
+   */
+  expressions?: IExpressions;
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */
 export interface IAssistant {
   readonly busy: boolean;
   /** Nunca lanza: los problemas se notifican con emit({type:"error"}). Siempre termina con message_done y estado idle. */
-  send(text: string): Promise<void>;
+  /**
+   * `attachments`: archivos que adjuntó el usuario (ver providers/attachments.ts). El motor los pasa
+   * por prepareAttachments con su proveedor, modelo y visión, emite un notice por cada aviso, manda
+   * al modelo los incluidos y añade la nota al texto. `text` sigue siendo el objetivo de la petición.
+   */
+  send(text: string, attachments?: readonly EngineAttachment[]): Promise<void>;
   stop(): void;
   /** Limpia el historial (detiene antes si está ocupado) y emite conversation_reset. */
   reset(reason?: string): void;

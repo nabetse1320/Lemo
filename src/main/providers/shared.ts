@@ -7,6 +7,7 @@ import { READ_ONLY_ACTIONS } from "../computer/types";
 import { HANDS_TOOL_NAMES } from "../hands/types";
 import { BROWSER_TOOL_NAME } from "../browser/tool";
 import { isTasksToolName, runTasksTool } from "../tasks/tool";
+import { EXPRESSIONS_TOOL_NAME } from "../expressions";
 import { MEMORY_TOOL_NAME, parseMemoryArgs, runMemoryCall } from "../memory/tool";
 import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
 import { SCREEN_TOOL_NAME } from "../screen";
@@ -440,6 +441,18 @@ export async function runComputerCalls(
       deps.emit({ type: "state", state: "working" });
       const browserResult = await browser.run(input, signal, ctx);
       results.push({ id: call.id, text: browserResult.text, isError: browserResult.isError });
+      continue;
+    }
+    // Expresiones de la cara: sin permiso, sin "trabajando" y sin captura.
+    if (call.name === EXPRESSIONS_TOOL_NAME && deps.expressions) {
+      const input = parseObjectArgs(call.argumentsJson);
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      const faceResult = deps.expressions.run(input);
+      deps.emit({ type: "action", label: faceResult.label });
+      results.push({ id: call.id, text: faceResult.text, isError: faceResult.isError });
       continue;
     }
     // Tareas programadas y avisos: no son acciones de pantalla. Sin permiso, sin "trabajando" y sin captura.

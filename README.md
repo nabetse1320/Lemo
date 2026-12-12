@@ -46,6 +46,24 @@ Al empezar cada conversación Lemo conecta los servicios activos (espera unos se
 
 Los servidores, las variables, las cabeceras y las sesiones OAuth se guardan cifrados en `secrets.json`; la interfaz solo ve los nombres de las variables. Al editar, una línea con solo el nombre conserva el valor guardado. Conecta solo servidores de confianza: un programa local se ejecuta con tus permisos, y el contenido que devuelven (correos, páginas) se trata como datos, no como órdenes. Por ahora los conectores funcionan en el escritorio, no en las conversaciones del portátil ni del móvil.
 
+## Archivos adjuntos
+
+Con el clip 📎 de la caja de escribir (o arrastrando archivos al chat, o pegando una imagen) le mandas a Lemo fotos, PDF, audios, videos, documentos o cualquier otro archivo, hasta 10 por mensaje y 200 MB cada uno. Desde el móvil, el clip abre el selector de archivos del teléfono.
+
+Lo que llega al modelo depende del proveedor:
+
+| Tipo | Lo reciben |
+|---|---|
+| Imágenes (PNG, JPG, GIF, WebP, hasta 5 MB) | Los modelos con visión («Puede ver la pantalla») |
+| PDF (hasta 30 MB) | Claude, OpenAI (clave de API) y OpenRouter |
+| Audio WAV o MP3 (hasta 20 MB) | Google Gemini y los modelos Gemini de OpenRouter |
+| Video (hasta 20 MB) | Los modelos Gemini de OpenRouter |
+| Texto y código | Todos (como texto, hasta 300 KB) |
+
+Si el modelo actual no admite un archivo, la bandeja lo avisa antes de enviar («El modelo actual no permite videos») y el chat lo repite al enviarlo. El archivo se manda igual: Lemo sabe que lo enviaste, cómo se llama y dónde está guardado, aunque no pueda verlo.
+
+**Dónde quedan:** los archivos del escritorio se quedan en su sitio (los pegados se guardan en `Descargas\Lemo`). Los del móvil se suben al portátil, a `~/Lemo/Recibidos`. Pídele a Lemo «guárdalo en el portátil» o «muévelo a Documentos» y lo copia o lo mueve con su herramienta de archivos.
+
 ## Voz
 
 En **Ajustes → Voz** activas la lectura en voz alta de las respuestas, eliges la voz (cualquiera de las instaladas en Windows, en español o en otros idiomas) y ajustas la velocidad y el tono, con un botón para probarla antes de guardar. El enlace "Añadir voces en Windows" abre la configuración de voz del sistema para instalar más; aparecen en Lemo al volver a abrir Ajustes.

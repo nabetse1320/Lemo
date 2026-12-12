@@ -1,8 +1,15 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 import { IPC, type AssistantEvent, type HostStatus, type LemoAPI, type McpServerView, type WindowEvent } from "../shared/types";
 
 const api: LemoAPI = {
   sendMessage: (text, options) => ipcRenderer.send(IPC.sendMessage, text, options),
+  pathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return "";
+    }
+  },
   stop: () => ipcRenderer.send(IPC.stop),
   newConversation: () => ipcRenderer.send(IPC.newConversation),
   respondApproval: (id, approved) => ipcRenderer.send(IPC.respondApproval, id, approved),
@@ -15,6 +22,7 @@ const api: LemoAPI = {
   listModels: (provider) => ipcRenderer.invoke(IPC.listModels, provider),
   openExternal: (url) => ipcRenderer.send(IPC.openExternal, url),
   listMemories: () => ipcRenderer.invoke(IPC.listMemories),
+  getExpressions: () => ipcRenderer.invoke(IPC.getExpressions),
   deleteMemory: (id) => ipcRenderer.invoke(IPC.deleteMemory, id),
   clearMemories: () => ipcRenderer.invoke(IPC.clearMemories),
   setSearchKey: (key) => ipcRenderer.invoke(IPC.setSearchKey, key),
@@ -76,6 +84,8 @@ const api: LemoAPI = {
   mcpConnect: (id) => ipcRenderer.invoke(IPC.mcpConnect, id),
   mcpSignOut: (id) => ipcRenderer.invoke(IPC.mcpSignOut, id),
   mcpCancelAuth: () => ipcRenderer.send(IPC.mcpCancelAuth),
+  mcpHostEnable: (id) => ipcRenderer.invoke(IPC.mcpHostEnable, id),
+  mcpHostDisable: (id) => ipcRenderer.invoke(IPC.mcpHostDisable, id),
   onMcpStatus: (cb) => {
     const h = (_e: IpcRendererEvent, s: McpServerView[]) => cb(s);
     ipcRenderer.on(IPC.mcpStatus, h);

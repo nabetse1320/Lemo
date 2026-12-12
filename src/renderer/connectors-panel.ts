@@ -1,7 +1,7 @@
 // Pestaña «Conectores» de Ajustes: servicios conectados por MCP (correo, calendario, documentos…).
 // Los cambios se aplican al momento (no usan el botón Guardar de Ajustes) y valen desde la próxima
 // conversación. Las variables y cabeceras guardadas nunca llegan aquí: solo sus nombres.
-import type { McpApproval, McpServerInput, McpServerView, McpStatus, McpTransport } from "../shared/types";
+import type { HostStatus, McpApproval, McpServerInput, McpServerView, McpStatus, McpTransport } from "../shared/types";
 
 const DELETE_ARM_MS = 4_000;
 
@@ -90,6 +90,25 @@ function statusText(s: McpServerView): { text: string; kind: "ok" | "busy" | "ba
   return map[s.status];
 }
 
+/** Estado del servicio en el Lemo Host (solo si está copiado allí). */
+function hostStatusText(s: McpServerView, hostName: string): { text: string; kind: "ok" | "busy" | "bad" | "off" } {
+  const h = s.host;
+  if (!h) return { text: `En ${hostName}: sin datos (el host no responde)`, kind: "off" };
+  if (!s.enabled) return { text: `En ${hostName}: desactivado`, kind: "off" };
+  switch (h.status) {
+    case "connected":
+      return { text: `En ${hostName}: conectado · ${h.tools} ${h.tools === 1 ? "herramienta" : "herramientas"}`, kind: "ok" };
+    case "connecting":
+      return { text: `En ${hostName}: conectando…`, kind: "busy" };
+    case "needs_auth":
+      return { text: `En ${hostName}: falta iniciar sesión`, kind: "bad" };
+    case "error":
+      return { text: `En ${hostName}: ${h.error ?? "no pude conectar"}`, kind: "bad" };
+    default:
+      return { text: `En ${hostName}: ${h.error ?? "se conecta al usarlo"}`, kind: "off" };
+  }
+}
+
 interface FormState {
   id?: string;
   original?: McpServerView;
@@ -107,6 +126,8 @@ export class ConnectorsPanel {
   private armedDelete: string | null = null;
   private armTimer: number | null = null;
   private form: FormState | null = null;
+  /** Nombre del Lemo Host emparejado, o null si no hay. */
+  private hostName: string | null = null;
 
   // Controles del formulario de alta o cambio.
   private readonly nameInput: HTMLInputElement;
@@ -212,11 +233,16 @@ export class ConnectorsPanel {
       this.servers = servers;
       this.render();
     });
+    window.lemo.onHostStatus((st) => this.setHost(st));
     this.render();
   }
 
   /** Al abrir la pestaña: carga la lista actual. */
   async show(): Promise<void> {
+    window.lemo
+      .getHostStatus()
+      .then((st) => this.setHost(st))
+      .catch(() => undefined);
     try {
       this.servers = await window.lemo.mcpList();
       this.render();
@@ -227,6 +253,13 @@ export class ConnectorsPanel {
 
   hide(): void {
     this.disarm();
+  }
+
+  private setHost(st: HostStatus): void {
+    const name = st.state === "unpaired" ? null : (st.hostName ?? "el host");
+    if (name === this.hostName) return;
+    this.hostName = name;
+    this.render();
   }
 
   // ---------- Lista ----------
@@ -333,6 +366,8 @@ export class ConnectorsPanel {
     const nodes: Node[] = [head, where, status];
     if (s.signedIn) nodes.push(make("p", "task-line", "Sesión iniciada"));
     nodes.push(approvalRow, actions);
+    const hostRow = this.hostRow(s, busy);
+    if (hostRow) nodes.push(...hostRow);
 
     if (s.tools.length > 0) {
       const open = this.openTools.has(s.id);
@@ -359,6 +394,53 @@ export class ConnectorsPanel {
     }
     card.append(...nodes);
     return card;
+  }
+
+  /** Uso en el Lemo Host (tareas programadas): estado y botones. null si no hay host emparejado. */
+  private hostRow(s: McpServerView, busy: boolean): Node[] | null {
+    const host = this.hostName;
+    if (!host) return null;
+    const out: Node[] = [];
+    const actions = make("div", "task-actions");
+    if (!s.onHost) {
+      const use = button(`Usar en las tareas de ${host}`, "btn btn-small btn-ghost");
+      use.disabled = busy;
+      use.title = "Las tareas programadas se ejecutan en el host: copia allí este servicio (cifrado).";
+      use.addEventListener("click", () => void this.enableOnHost(s, host));
+      actions.append(use);
+    } else {
+      const st = hostStatusText(s, host);
+      const line = make("p", `task-line connector-status is-${st.kind}`, st.text);
+      line.setAttribute("aria-live", "polite");
+      out.push(line);
+      if (s.host?.status === "needs_auth" || s.host?.status === "error") {
+        const again = button(`Conectar en ${host}`, "btn btn-small btn-primary");
+        again.disabled = busy;
+        again.addEventListener("click", () => void this.enableOnHost(s, host));
+        actions.append(again);
+      }
+      const remove = button(`Quitar de ${host}`, "btn btn-small btn-ghost");
+      remove.disabled = busy;
+      remove.addEventListener("click", () =>
+        void this.mutate(s.id, async () => {
+          this.servers = await window.lemo.mcpHostDisable(s.id);
+          this.setStatus(`${s.name} ya no se usa en ${host}.`, false);
+        }),
+      );
+      actions.append(remove);
+    }
+    out.push(actions);
+    return out;
+  }
+
+  private enableOnHost(s: McpServerView, host: string): Promise<void> {
+    return this.mutate(s.id, async () => {
+      if (s.transport === "http") {
+        this.setStatus(`Si ${s.name} pide iniciar sesión, se abrirá el navegador: esa sesión será la de ${host}.`, false);
+      }
+      this.servers = await window.lemo.mcpHostEnable(s.id);
+      this.setStatus(`${s.name} copiado a ${host}: las tareas nuevas ya pueden usarlo.`, false);
+    });
   }
 
   private onDelete(s: McpServerView): void {

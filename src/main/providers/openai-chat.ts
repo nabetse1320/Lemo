@@ -1,4 +1,6 @@
 // Motor para APIs compatibles con Chat Completions (OpenRouter, DeepSeek, Gemini, xAI, Ollama, otras).
+import { chatContent, prepareAttachments, type EngineAttachment } from "./attachments";
+import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
 import OpenAI from "openai";
 import type { CharacterState, ProviderId, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
@@ -134,7 +136,7 @@ export class ChatAssistant implements IAssistant {
   }
 
   /** Nunca lanza: los problemas se notifican con emit({type:"error"}). */
-  async send(text: string): Promise<void> {
+  async send(text: string, attachments?: readonly EngineAttachment[]): Promise<void> {
     if (this._busy) {
       this.deps.emit({
         type: "error",
@@ -199,7 +201,10 @@ export class ChatAssistant implements IAssistant {
         this.screenSection = this.deps.computer.promptSection();
         this.screenPending = false;
       }
-      history.push({ role: "user", content: text });
+      const config = settings.providers[this.provider];
+      const prepared = prepareAttachments(attachments, this.provider, config.model, config.vision);
+      for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+      history.push({ role: "user", content: chatContent(text, prepared) });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
       ctx.mcp = this.mcp;
       this.setState("thinking");
@@ -411,7 +416,8 @@ export class ChatAssistant implements IAssistant {
       (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.mcp ? `\n\n${this.mcp.section}` : "") +
-      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
+      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "") +
+      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "");
     const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
     const chatTools: ChatTool[] = [];
     if (vision) {
@@ -449,6 +455,13 @@ export class ChatAssistant implements IAssistant {
       chatTools.push({
         type: "function",
         function: { name: BROWSER_TOOL_NAME, description: BROWSER_TOOL_DESCRIPTION, parameters: BROWSER_TOOL_PARAMETERS },
+      });
+    }
+    // Expresiones de la cara: texto, así que con o sin visión.
+    if (this.deps.expressions) {
+      chatTools.push({
+        type: "function",
+        function: { name: EXPRESSIONS_TOOL_NAME, description: EXPRESSIONS_TOOL_DESCRIPTION, parameters: EXPRESSIONS_TOOL_PARAMETERS },
       });
     }
     // Tareas programadas y aviso al móvil: texto, así que con o sin visión.

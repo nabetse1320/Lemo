@@ -117,7 +117,13 @@ data class BrainStatus(
     val reason: String? = null,
     val busy: List<String> = emptyList(),
     val approvals: List<PendingApproval> = emptyList(),
+    /** Clases de adjunto que admite el modelo ("image", "pdf", "audio", "video", "text"); null en hosts antiguos. */
+    val attachments: List<String>? = null,
 )
+
+/** Respuesta de PUT /v1/agent/upload: dónde quedó guardado el adjunto en el portátil. */
+@Serializable
+data class AgentUploadResponse(val path: String, val name: String = "", val size: Long = 0L)
 
 /** Resumen de una conversación (GET /v1/agent/sessions). */
 @Serializable

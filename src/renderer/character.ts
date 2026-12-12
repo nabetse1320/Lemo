@@ -2,6 +2,7 @@ import { LAYOUT } from "../shared/types";
 import type { CharacterState, WindowLayout } from "../shared/types";
 import { characterScreenPos, getLayout, loadSavedPosition, savePosition } from "./layout";
 import type { Point } from "./layout";
+import { BUILTIN_EXPRESSIONS, DEFAULT_COLOR, DEFAULT_MOUTH, normalizeEmoji, type FaceExpression } from "../shared/expressions";
 
 /**
  * Lemo: robotito dentro de un monitor, animado en SVG (la cara azul vive en la pantalla y la
@@ -95,6 +96,63 @@ const SVG_MARKUP = `
     </g>
   </g>
 </svg>`;
+
+// Expresiones (ojos alternativos, boca en reposo y detalles, en coordenadas del monitor): las de
+// fábrica más las que crea Lemo con face_expressions, que llegan de main sin actualizar la app.
+let expressionsByName = new Map<string, FaceExpression>();
+let expressionByEmoji = new Map<string, string>();
+let cueEmoji = /(?!)/gu;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Sustituye las expresiones propias. Un emoji de una propia gana al de una de fábrica. */
+export function setCustomExpressions(custom: readonly FaceExpression[]): void {
+  const all = [...BUILTIN_EXPRESSIONS, ...custom];
+  expressionsByName = new Map(all.map((e) => [e.name, e]));
+  expressionByEmoji = new Map();
+  for (const e of all) for (const emoji of e.emojis) expressionByEmoji.set(normalizeEmoji(emoji), e.name);
+  // Los más largos primero, para que una secuencia (👩‍💻) gane a su primer emoji.
+  const emojis = [...expressionByEmoji.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp);
+  cueEmoji = emojis.length > 0 ? new RegExp(emojis.join("|"), "gu") : /(?!)/gu;
+}
+setCustomExpressions([]);
+
+type Tone = string;
+
+/** Tiempo mínimo que se ve cada expresión cuando hay otra esperando (ms). */
+const EXPRESSION_MIN_MS = 1400;
+/** Expresiones como mucho en cola: si llegan más deprisa, se descartan las más antiguas. */
+const EXPRESSION_QUEUE_MAX = 6;
+const MOUTH_COLOR = "#B98CFF";
+
+/** Sustituye el código (bloques, también sin cerrar, y en línea) por espacios: conserva las posiciones. */
+function maskCode(text: string): string {
+  return text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, (m) => ' '.repeat(m.length));
+}
+
+/** Expresiones de los emojis del texto, en orden. */
+function emojiCues(text: string): Tone[] {
+  const tones: Tone[] = [];
+  for (const m of normalizeEmoji(text).matchAll(cueEmoji)) {
+    const name = expressionByEmoji.get(m[0]);
+    if (name) tones.push(name);
+  }
+  return tones;
+}
+
+/** Tono de una respuesta sin emojis, por sus primeras palabras. */
+function keywordTone(text: string): Tone | undefined {
+  const prose = maskCode(text);
+  const intro = prose.slice(0, 240).toLowerCase();
+  if (/\b(perd[oó]n|lo siento|me equivoqu[eé]|ups)\b/u.test(intro.normalize('NFD').replace(/\p{M}/gu, ''))) return 'shy';
+  if (/qu[eé] alivio|por fin|menos mal/.test(intro)) return 'relieved';
+  if (/¡(vaya|wow|anda|qu[eé] sorpresa)/.test(intro)) return 'surprised';
+  if (/es broma|te pill[eé]/.test(intro)) return 'wink';
+  if (/\b(listo|genial|perfecto|enhorabuena|me alegra|ya funciona)\b/.test(intro)) return 'happy';
+  if (/¿|buena pregunta|d[eé]jame pensar|podr[ií]a ser/.test(intro)) return 'thoughtful';
+}
 
 const APPEAR_FRAMES: Keyframe[] = [
   { transform: "translateY(130px) scale(0.3)", opacity: 0, offset: 0, easing: "cubic-bezier(0.2, 0.7, 0.3, 1)" },
@@ -265,7 +323,167 @@ export class Character {
     if (saved) window.lemo.moveCharacterTo(saved.x, saved.y, false);
   }
 
+  // ---------- Expresiones de las respuestas ----------
+  // Solo cambian la cara, sin sustituir el estado de voz ni mover las pupilas. Cada emoji de la
+  // respuesta es una expresión: se ven en orden, mientras llega el texto y mientras se lee en voz alta.
+
+  private expressionTimer?: number;
+  private expressionQueue: Tone[] = [];
+  private currentTone: Tone | null = null;
+  private toneShownAt = 0;
+  /** Texto de la respuesta que va llegando y hasta dónde se ha mirado si trae emojis. */
+  private streamText = "";
+  private streamScanned = 0;
+  private streamCued = false;
+
+  /** Llega un trozo de la respuesta: sus emojis cambian la cara al aparecer en el chat. */
+  cueStream(delta: string): void {
+    this.streamText += delta;
+    this.scanStream(false);
+  }
+
+  /** Mira los emojis nuevos del texto recibido; con `final`, también los del final. */
+  private scanStream(final: boolean): void {
+    // Un emoji partido entre dos trozos (mitad de un par sustituto, o una secuencia que sigue con
+    // ZWJ o un selector de variación) se mira con el siguiente.
+    const tail = /(?:\p{Extended_Pictographic}[\uFE0F\u200D]*|\u200D)+$|[\uD800-\uDBFF]$/u.exec(this.streamText);
+    const end = tail && !final ? tail.index : this.streamText.length;
+    if (end <= this.streamScanned) return;
+    const fresh = maskCode(this.streamText).slice(this.streamScanned, end);
+    this.streamScanned = end;
+    for (const tone of emojiCues(fresh)) {
+      this.streamCued = true;
+      this.enqueueTone(tone);
+    }
+  }
+
+  /** Suena un trozo de la respuesta leída en voz alta: sus emojis cambian la cara en ese momento. */
+  cueSpeech(text: string): void {
+    for (const tone of emojiCues(text)) this.enqueueTone(tone);
+  }
+
+  /**
+   * Termina la respuesta. Si no trajo emojis en el streaming (proveedor sin streaming), se muestran
+   * ahora todos en orden; si se va a leer en voz alta, la lectura los repite al decir cada frase.
+   * Sin emojis, el tono sale de sus primeras palabras.
+   */
+  reactToReply(text: string, willSpeak: boolean): void {
+    // Los emojis del final que esperaban al siguiente trozo.
+    this.scanStream(true);
+    const streamed = this.streamCued;
+    this.resetStream();
+    if (this.state === "error") return;
+    const cues = emojiCues(maskCode(text));
+    if (cues.length === 0) {
+      const tone = keywordTone(text);
+      if (tone) this.enqueueTone(tone);
+      return;
+    }
+    if (willSpeak) this.expressionQueue = [];
+    else if (!streamed) cues.forEach((tone) => this.enqueueTone(tone));
+  }
+
+  /** Empieza otra respuesta (o se descarta la actual): fuera expresiones y texto pendiente. */
+  resetReply(): void {
+    this.clearExpression();
+    this.resetStream();
+  }
+
+  private resetStream(): void {
+    this.streamText = "";
+    this.streamScanned = 0;
+    this.streamCued = false;
+  }
+
+  private enqueueTone(tone: Tone): void {
+    if (this.state === "error") return;
+    if (this.currentTone === null) {
+      this.showTone(tone);
+      return;
+    }
+    if (this.expressionQueue.length === 0 && tone === this.currentTone) {
+      this.scheduleNextTone();
+      return;
+    }
+    this.expressionQueue.push(tone);
+    if (this.expressionQueue.length > EXPRESSION_QUEUE_MAX) this.expressionQueue.shift();
+    this.scheduleNextTone();
+  }
+
+  /** Programa el cambio: la siguiente de la cola tras el tiempo mínimo, o quitar la última. */
+  private scheduleNextTone(): void {
+    if (this.currentTone === null) return;
+    window.clearTimeout(this.expressionTimer);
+    const hold = expressionsByName.get(this.currentTone)?.holdMs ?? 4500;
+    const wait = this.expressionQueue.length > 0 ? Math.min(hold, EXPRESSION_MIN_MS) : hold;
+    const remaining = Math.max(0, wait - (performance.now() - this.toneShownAt));
+    this.expressionTimer = window.setTimeout(() => {
+      const next = this.expressionQueue.shift();
+      if (next) this.showTone(next);
+      else this.clearExpression();
+    }, remaining);
+  }
+
+  /** Muestra ya una expresión por su nombre (face_expressions preview), delante de las que esperan. */
+  previewExpression(name: string): void {
+    if (!expressionsByName.has(name) || this.state === 'error') return;
+    this.expressionQueue = [];
+    this.showTone(name);
+  }
+
+  private showTone(tone: Tone): void {
+    this.removeExpressionFace();
+    const def = expressionsByName.get(tone);
+    if (!def) {
+      this.currentTone = null;
+      return;
+    }
+    this.currentTone = tone;
+    this.toneShownAt = performance.now();
+    const face = this.el.querySelector('.lemo-face')!;
+    if (def.eyes && def.hideEyes !== 'none') {
+      face.querySelectorAll<SVGGElement>('.eye').forEach((eye) => {
+        const side = eye.classList.contains('eye-l') ? 'left' : 'right';
+        if (def.hideEyes === 'both' || def.hideEyes === side) eye.style.visibility = 'hidden';
+      });
+    }
+    const smile = face.querySelector('.mouth-smile')!;
+    smile.setAttribute('d', def.mouth || DEFAULT_MOUTH);
+    if (def.color !== DEFAULT_COLOR) smile.setAttribute('stroke', def.color);
+    const detail = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    detail.setAttribute('class', 'reply-detail');
+    detail.setAttribute('d', `${def.eyes} ${def.accent}`.trim() || 'M0 0');
+    detail.setAttribute('fill', 'none');
+    detail.setAttribute('stroke', def.color);
+    detail.setAttribute('stroke-width', '4');
+    detail.setAttribute('stroke-linecap', 'round');
+    detail.setAttribute('stroke-linejoin', 'round');
+    face.append(detail);
+    this.scheduleNextTone();
+  }
+
+  /** Quita la expresión que se ve y las que esperaban. */
+  private clearExpression(): void {
+    window.clearTimeout(this.expressionTimer);
+    this.expressionQueue = [];
+    this.currentTone = null;
+    this.removeExpressionFace();
+  }
+
+  private removeExpressionFace(): void {
+    const detail = this.el.querySelector('.reply-detail');
+    if (!detail) return;
+    detail.remove();
+    this.el.querySelectorAll<SVGGElement>('.eye').forEach(eye => eye.style.removeProperty('visibility'));
+    const smile = this.el.querySelector('.mouth-smile')!;
+    smile.setAttribute('d', DEFAULT_MOUTH);
+    smile.setAttribute('stroke', MOUTH_COLOR);
+  }
+
   setState(next: CharacterState): void {
+    // Entre los pasos de una tarea (pensar, usar herramientas) se conserva la cara: el agente sigue
+    // escribiendo la misma respuesta. Se limpia al enviar otro mensaje (resetReply) o con un error.
+    if (next === 'error') this.resetReply();
     if (next === this.state) return;
     for (const s of STATES) this.el.classList.remove(`state-${s}`);
     this.el.classList.add(`state-${next}`);

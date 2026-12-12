@@ -45,50 +45,60 @@ data class GlassTokens(
     /** Relleno más opaco para barras y la caja de escribir. */
     val strongTop: Color,
     val strongBottom: Color,
-    /** Canto del cristal: brillo arriba, casi nada en medio, reflejo suave abajo. */
+    /** Canto del cristal: aquí vive el morado (arriba violeta, abajo orquídea). */
     val edgeTop: Color,
     val edgeMid: Color,
     val edgeBottom: Color,
     val shadow: Color,
-    /** Degradado de los botones principales. */
+    /** Degradado del canto de los botones principales. */
     val accentStart: Color,
     val accentEnd: Color,
+    /** Color de los iconos y el texto de los botones principales (sobre cristal). */
+    val onAccent: Color,
+    /** Líneas de la cuadrícula del fondo: dan algo que deformar al cristal. */
+    val grid: Color,
 )
 
+// Fondo blanco grisáceo (claro) o grafito (oscuro): neutros. El morado queda solo en los cantos del
+// cristal y en los botones, como luz que se cuela por el borde.
 val DarkGlass = GlassTokens(
-    baseTop = Color(0xFF120A26),
-    baseBottom = Color(0xFF07040F),
-    glowA = Color(0xFF7B3FF2).copy(alpha = 0.55f),
-    glowB = Color(0xFFC23FD8).copy(alpha = 0.34f),
-    glowC = Color(0xFF3B34C8).copy(alpha = 0.42f),
-    fillTop = Color.White.copy(alpha = 0.105f),
-    fillBottom = Color.White.copy(alpha = 0.04f),
-    strongTop = Color(0xFF2A1B4D).copy(alpha = 0.78f),
-    strongBottom = Color(0xFF1A1033).copy(alpha = 0.86f),
-    edgeTop = Color.White.copy(alpha = 0.42f),
-    edgeMid = Color.White.copy(alpha = 0.07f),
-    edgeBottom = Color(0xFFD9C2FF).copy(alpha = 0.18f),
-    shadow = Color(0xFF05010F),
-    accentStart = Color(0xFF8B5CFF),
-    accentEnd = Color(0xFFC04CEB),
+    baseTop = Color(0xFF1D1D23),
+    baseBottom = Color(0xFF0E0E12),
+    glowA = Color.White.copy(alpha = 0.10f),
+    glowB = Color(0xFFB9A6FF).copy(alpha = 0.07f),
+    glowC = Color.White.copy(alpha = 0.06f),
+    fillTop = Color.White.copy(alpha = 0.09f),
+    fillBottom = Color.White.copy(alpha = 0.035f),
+    strongTop = Color(0xFF2A2A31).copy(alpha = 0.80f),
+    strongBottom = Color(0xFF1B1B21).copy(alpha = 0.88f),
+    edgeTop = Color(0xFFC3A4FF).copy(alpha = 0.95f),
+    edgeMid = Color(0xFFB48CFF).copy(alpha = 0.28f),
+    edgeBottom = Color(0xFFD86BFF).copy(alpha = 0.65f),
+    shadow = Color(0xFF000000),
+    accentStart = Color(0xFFA77BFF),
+    accentEnd = Color(0xFFD86BFF),
+    onAccent = Color(0xFFD9C4FF),
+    grid = Color.White.copy(alpha = 0.075f),
 )
 
 val LightGlass = GlassTokens(
-    baseTop = Color(0xFFF6F1FF),
-    baseBottom = Color(0xFFEBE2FF),
-    glowA = Color(0xFFB794FF).copy(alpha = 0.55f),
-    glowB = Color(0xFFF2A6FF).copy(alpha = 0.42f),
-    glowC = Color(0xFF9DA8FF).copy(alpha = 0.40f),
-    fillTop = Color.White.copy(alpha = 0.66f),
-    fillBottom = Color.White.copy(alpha = 0.40f),
-    strongTop = Color.White.copy(alpha = 0.84f),
-    strongBottom = Color(0xFFF7F2FF).copy(alpha = 0.90f),
-    edgeTop = Color.White.copy(alpha = 0.95f),
-    edgeMid = Color.White.copy(alpha = 0.35f),
-    edgeBottom = Color(0xFFB79BFF).copy(alpha = 0.35f),
-    shadow = Color(0xFF5B2BB8),
+    baseTop = Color(0xFFFBFBFC),
+    baseBottom = Color(0xFFF0F0F4),
+    glowA = Color.White.copy(alpha = 0.95f),
+    glowB = Color(0xFFB9A6FF).copy(alpha = 0.07f),
+    glowC = Color(0xFFD9D9E2).copy(alpha = 0.45f),
+    fillTop = Color.White.copy(alpha = 0.62f),
+    fillBottom = Color.White.copy(alpha = 0.36f),
+    strongTop = Color.White.copy(alpha = 0.86f),
+    strongBottom = Color(0xFFF8F8FA).copy(alpha = 0.92f),
+    edgeTop = Color(0xFF9B6BFF).copy(alpha = 0.95f),
+    edgeMid = Color(0xFFB48CFF).copy(alpha = 0.35f),
+    edgeBottom = Color(0xFFD04CF0).copy(alpha = 0.75f),
+    shadow = Color(0xFF3B2A66),
     accentStart = Color(0xFF7A45F0),
-    accentEnd = Color(0xFFB342E0),
+    accentEnd = Color(0xFFC04CEB),
+    onAccent = Color(0xFF6A35E0),
+    grid = Color(0xFF5B5B78).copy(alpha = 0.16f),
 )
 
 val LocalGlass = staticCompositionLocalOf { DarkGlass }
@@ -112,10 +122,10 @@ fun LiquidBackdrop(modifier: Modifier = Modifier) {
  * Cristal: relleno translúcido en degradado, canto brillante y una veta de luz en la parte de arriba.
  * `strong` = más opaco (barras, caja de escribir), para leer bien sobre contenido que pasa por debajo.
  */
-fun Modifier.glass(shape: Shape, strong: Boolean = false, elevation: Dp = 0.dp, tint: Color? = null): Modifier =
+fun Modifier.glass(shape: Shape, strong: Boolean = false, elevation: Dp = 0.dp, tint: Color? = null, bottomEdgeOnly: Boolean = false, liquid: Boolean = true): Modifier =
     composed {
         // Android 13+: cristal líquido de verdad (dobla lo que hay detrás). Si no, el esmerilado de abajo.
-        if (liquidActive()) return@composed this.liquidGlass(shape, liquidLook(strong, tint)).clip(shape)
+        if (liquid && liquidActive()) return@composed this.liquidGlass(shape, liquidLook(strong, tint).copy(bottomOnly = bottomEdgeOnly)).clip(shape)
         val g = LocalGlass.current
         val top = if (strong) g.strongTop else g.fillTop
         val bottom = if (strong) g.strongBottom else g.fillBottom
@@ -151,7 +161,7 @@ private fun Color.compositeOver(background: Color): Color {
     )
 }
 
-fun glassEdge(g: GlassTokens, width: Dp = 1.dp): BorderStroke =
+fun glassEdge(g: GlassTokens, width: Dp = 1.5.dp): BorderStroke =
     BorderStroke(width, Brush.verticalGradient(0f to g.edgeTop, 0.45f to g.edgeMid, 1f to g.edgeBottom))
 
 /** Degradado de acento (violeta → orquídea) para botones y burbujas propias. */
@@ -175,9 +185,12 @@ fun GlassSurface(
     strong: Boolean = false,
     elevation: Dp = 0.dp,
     contentColor: Color = MaterialTheme.colorScheme.onSurface,
+    bottomEdgeOnly: Boolean = false,
+    /** false: cristal esmerilado barato (para lo que va dentro de listas que otras piezas de cristal ven). */
+    liquid: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    val glassModifier = modifier.glass(shape, strong, elevation, tint)
+    val glassModifier = modifier.glass(shape, strong, elevation, tint, bottomEdgeOnly, liquid)
     if (onClick != null) {
         Surface(onClick = onClick, enabled = enabled, shape = shape, color = Color.Transparent, contentColor = contentColor, modifier = glassModifier, content = content)
     } else {
@@ -185,24 +198,29 @@ fun GlassSurface(
     }
 }
 
-/** Relleno de acento (degradado + canto de cristal) para botones redondos o píldoras. */
+/**
+ * Botón principal: cristal con el canto en degradado morado (violeta → orquídea). El relleno es
+ * neutro; en cristal líquido (Android 13+) el relleno lo pone la lente y aquí solo va el canto.
+ */
 fun Modifier.accentFill(shape: Shape, enabled: Boolean = true): Modifier = composed {
     val g = LocalGlass.current
+    val liquid = liquidActive()
     if (!enabled) {
-        this.clip(shape).background(Brush.verticalGradient(listOf(g.fillTop, g.fillBottom))).border(glassEdge(g), shape)
+        this.clip(shape)
+            .then(if (liquid) Modifier else Modifier.background(Brush.verticalGradient(listOf(g.fillTop, g.fillBottom))))
+            .then(if (liquid) Modifier else Modifier.border(glassEdge(g, 1.dp), shape))
     } else {
+        // Canto suave: el color se desvanece hacia el centro del degradado en vez de ser una línea dura.
+        val edge = BorderStroke(1.dp, Brush.linearGradient(listOf(g.accentStart.copy(alpha = 0.55f), g.accentEnd.copy(alpha = 0.30f))))
         this
-            .shadow(10.dp, shape, clip = false, ambientColor = g.accentStart, spotColor = g.accentEnd)
+            .then(if (liquid) Modifier else Modifier.shadow(8.dp, shape, clip = false, ambientColor = g.accentStart, spotColor = g.accentEnd))
             .clip(shape)
-            .background(Brush.linearGradient(listOf(g.accentStart, g.accentEnd)))
-            .drawBehind {
-                drawRect(Brush.verticalGradient(0f to Color.White.copy(alpha = 0.22f), 0.5f to Color.Transparent))
-            }
-            .border(glassEdge(g), shape)
+            .then(if (liquid) Modifier else Modifier.background(Brush.verticalGradient(listOf(g.strongTop, g.strongBottom))))
+            .then(if (liquid) Modifier else Modifier.border(edge, shape))
     }
 }
 
-/** Botón píldora con degradado de acento (p. ej. «Nueva conversación»). */
+/** Botón píldora de cristal con canto morado (p. ej. «Nueva conversación»). */
 @Composable
 fun AccentPill(
     text: String,
@@ -210,8 +228,12 @@ fun AccentPill(
     modifier: Modifier = Modifier,
     icon: (@Composable () -> Unit)? = null,
 ) {
+    val g = LocalGlass.current
     val shape = RoundedCornerShape(50)
-    Surface(onClick = onClick, shape = shape, color = Color.Transparent, contentColor = Color.White, modifier = modifier.accentFill(shape)) {
+    // Casi transparente y con poco difuminado, para que se vea cómo dobla la cuadrícula y las conversaciones.
+    val look = liquidLook(strong = false, tint = null)
+    val lens = if (liquidActive()) Modifier.liquidGlass(shape, look.copy(tint = look.tint.copy(alpha = 0.34f), blur = look.blur * 0.9f, depth = look.depth * 1.3f)) else Modifier
+    Surface(onClick = onClick, shape = shape, color = Color.Transparent, contentColor = g.onAccent, modifier = modifier.then(lens).accentFill(shape)) {
         androidx.compose.foundation.layout.Row(
             Modifier.padding(horizontal = 22.dp, vertical = 16.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,

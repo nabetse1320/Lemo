@@ -18,6 +18,8 @@ import {
   type AgentSessionsResponse,
   HOST_DEFAULT_PORT,
   type BrainCredentials,
+  type BrainMcpPut,
+  type BrainMcpStatus,
   type BrainSettingsPatch,
   type BrainStatus,
   type PairCodeResponse,
@@ -74,6 +76,7 @@ const SCREEN_HOLD_EXTRA_MS = 15_000;
 const SCREEN_OLD_MESSAGE = "Tu Lemo Host no controla pantallas: actualízalo.";
 const BRAIN_TIMEOUT_MS = 10_000;
 const BRAIN_OLD_MESSAGE = "Tu Lemo Host no tiene cerebro: actualízalo.";
+const MCP_OLD_MESSAGE = "Tu Lemo Host no admite servicios conectados: actualízalo.";
 const TASKS_OLD_MESSAGE = "Tu Lemo Host no tiene tareas programadas: actualízalo.";
 const BRAIN_STATUS_PATH = "/v1/brain/status";
 const AGENT_EVENTS_PATH = "/v1/agent/events";
@@ -83,6 +86,7 @@ const AGENT_SESSIONS_PATH = "/v1/agent/sessions";
 const AGENT_STREAM_IDLE_MS = AGENT_SSE_PING_MS * 2 + 5_000;
 const BRAIN_SETTINGS_PATH = "/v1/brain/settings";
 const BRAIN_CREDENTIALS_PATH = "/v1/brain/credentials";
+const BRAIN_MCP_PATH = "/v1/brain/mcp";
 const PAIR_NEW_PATH = "/v1/pair/new";
 const VNC_INFO_PATH = "/v1/vnc/info";
 const VNC_TUNNEL_PATH = "/v1/vnc/tunnel";
@@ -455,6 +459,13 @@ function brainFailure(err: unknown, address: string, signal?: AbortSignal): Erro
   return e;
 }
 
+/** Error de las rutas de servicios conectados: un 404 significa que el host es anterior a ellas. */
+function mcpFailure(err: unknown, address: string): Error {
+  const e = toHostError(err, address);
+  if (e instanceof HostApiError && e.status === 404) return new HostApiError(MCP_OLD_MESSAGE, 404);
+  return e;
+}
+
 /** Tamaño máximo de una captura de ejecución que acepta el cliente (2 MB). */
 const TASK_SHOT_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -802,6 +813,33 @@ export class HostClient {
       return await this.call<BrainStatus>("DELETE", BRAIN_CREDENTIALS_PATH, undefined, BRAIN_TIMEOUT_MS);
     } catch (err) {
       throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Servicios conectados (MCP) del cerebro del host y su estado. */
+  async brainMcp(): Promise<BrainMcpStatus> {
+    try {
+      return await this.call<BrainMcpStatus>("GET", BRAIN_MCP_PATH, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw mcpFailure(err, this.address);
+    }
+  }
+
+  /** Copia (o actualiza) un servicio conectado en el host, cifrado allí. */
+  async putBrainMcp(req: BrainMcpPut): Promise<BrainMcpStatus> {
+    try {
+      return await this.call<BrainMcpStatus>("PUT", BRAIN_MCP_PATH, req, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw mcpFailure(err, this.address);
+    }
+  }
+
+  /** Quita un servicio conectado del host (y su sesión allí). */
+  async deleteBrainMcp(id: string): Promise<BrainMcpStatus> {
+    try {
+      return await this.call<BrainMcpStatus>("DELETE", BRAIN_MCP_PATH, { id }, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw mcpFailure(err, this.address);
     }
   }
 

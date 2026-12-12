@@ -5,6 +5,7 @@ import { Assistant } from "../agent/assistant";
 import { ChatAssistant } from "./openai-chat";
 import { ResponsesAssistant } from "./openai-responses";
 import type { EngineDeps, IAssistant } from "./types";
+import type { EngineAttachment } from "./attachments";
 
 interface ActiveEngine {
   engine: IAssistant;
@@ -37,7 +38,7 @@ export class AssistantRouter implements IAssistant {
   }
 
   /** Nunca lanza: los problemas se notifican como evento de error. */
-  async send(text: string): Promise<void> {
+  async send(text: string, attachments?: readonly EngineAttachment[]): Promise<void> {
     try {
       const settings = this.deps.getSettings();
       const provider = settings.provider;
@@ -49,7 +50,7 @@ export class AssistantRouter implements IAssistant {
       if (!current || current.provider !== provider || current.model !== model || current.vision !== vision) {
         this.switchEngine(provider, model, vision);
       }
-      await this.active?.engine.send(text);
+      await this.active?.engine.send(text, attachments);
     } catch (err) {
       this.deps.emit({ type: "error", message: err instanceof Error ? err.message : "Error inesperado." });
       this.deps.emit({ type: "message_done", text: "" });

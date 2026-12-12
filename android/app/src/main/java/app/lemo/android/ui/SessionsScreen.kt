@@ -3,7 +3,13 @@
 package app.lemo.android.ui
 
 import app.lemo.android.ui.theme.AccentPill
+import app.lemo.android.ui.theme.BackdropSource
 import app.lemo.android.ui.theme.GlassSurface
+import app.lemo.android.ui.theme.LocalBackdrop
+import app.lemo.android.ui.theme.backdropSource
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -83,6 +89,8 @@ fun SessionsScreen(vm: AppViewModel) {
     var batteryHelp by remember { mutableStateOf(false) }
     val hostName = config?.hostName?.takeIf { it.isNotBlank() } ?: "el portátil"
     val context = LocalContext.current
+    val listSource = remember { BackdropSource() }
+    val behind = LocalBackdrop.current
 
     // Respuesta del permiso de notificaciones: sin él no hay avisos, así que el ajuste queda apagado.
     val notificationPermission = rememberLauncherForActivityResult(
@@ -186,7 +194,7 @@ fun SessionsScreen(vm: AppViewModel) {
             ) {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().backdropSource(listSource),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -256,15 +264,18 @@ fun SessionsScreen(vm: AppViewModel) {
             }
         }
 
-        AccentPill(
-            text = "Nueva conversación",
-            onClick = { vm.openChat(null) },
-            icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
-                .padding(20.dp),
-        )
+        // El botón es de cristal líquido: dobla la cuadrícula y las conversaciones que pasan por debajo.
+        CompositionLocalProvider(LocalBackdrop provides behind + listSource) {
+            AccentPill(
+                text = "Nueva conversación",
+                onClick = { vm.openChat(null) },
+                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(20.dp),
+            )
+        }
     }
 
     toDelete?.let { session ->
@@ -385,15 +396,18 @@ private fun Banner(
 
 @Composable
 private fun SessionRow(session: SessionSummary, onClick: () -> Unit, onLongClick: () -> Unit) {
-    GlassSurface(
-        shape = RoundedCornerShape(18.dp),
+    // Fila plana (sin cápsula) separada de la anterior por una línea, para no confundirla con los
+    // botones de cristal de «Tareas programadas» y «Pantalla del portátil».
+    val line = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+    val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 4.dp.toPx() }
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .drawBehind { drawLine(line, Offset(0f, -gap), Offset(size.width, -gap), strokeWidth = 1.dp.toPx()) }
             .combinedClickable(onClick = onClick, onLongClick = onLongClick, onLongClickLabel = "Borrar"),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {

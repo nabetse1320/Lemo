@@ -3,6 +3,7 @@ package app.lemo.android.ui
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
@@ -26,6 +27,27 @@ object LemoIcons {
                 arcTo(7f, 7f, 0f, false, false, 19f, 11f)
                 moveTo(12f, 18f)
                 lineTo(12f, 21f)
+            }
+        }
+    }
+
+    /** Clip de adjuntar. */
+    val Attach: ImageVector by lazy {
+        icon("Attach") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(20.5f, 11.5f)
+                lineTo(12.4f, 19.6f)
+                arcToRelative(5f, 5f, 0f, false, true, -7.1f, -7.1f)
+                lineToRelative(8.5f, -8.5f)
+                arcToRelative(3.3f, 3.3f, 0f, false, true, 4.7f, 4.7f)
+                lineToRelative(-8.5f, 8.5f)
+                arcToRelative(1.7f, 1.7f, 0f, false, true, -2.4f, -2.4f)
+                lineToRelative(7.8f, -7.8f)
             }
         }
     }

@@ -16,12 +16,16 @@ const UNAVAILABLE_MESSAGE =
   "Windows no tiene un reconocedor de voz en español disponible. Instala el idioma español en Configuración → Hora e idioma → Voz.";
 const CRASHED_MESSAGE = "El reconocedor de voz de Windows se cerró inesperadamente.";
 const BUSY_MESSAGE = "Ya estoy escuchando.";
+const SERVICE_MESSAGE =
+  "El servicio de dictado en línea de Windows no respondió (falla en algunas versiones de Windows aunque el micrófono funcione). Usa «Whisper en tu equipo» en Ajustes → Voz.";
+/** Estados de WinRT que indican que falló el servicio en línea de Microsoft, no el micrófono. */
+const SERVICE_FAILURES = new Set(["Unknown", "UserCanceled", "NetworkFailure"]);
 
 /** Mensajes que el auxiliar envía por stdout. */
 type HelperMessage =
   | { type: "ready"; language?: string }
   | { type: "fatal"; code?: string; message?: string }
-  | { type: "result"; status?: string; text?: string; message?: string };
+  | { type: "result"; status?: string; text?: string; message?: string; reason?: string };
 
 /** Resultado del arranque: listo (con el idioma) o un fallo ya explicado para la interfaz. */
 type ReadyOutcome = { ok: true } | { ok: false; failure: WindowsListenResult };
@@ -174,7 +178,7 @@ function safeMessage(message: string | undefined): string {
   return message && message.trim() !== "" ? message : "No pude escuchar con el reconocedor de Windows.";
 }
 
-function toListenResult(msg: { status?: string; text?: string; message?: string }): WindowsListenResult {
+function toListenResult(msg: { status?: string; text?: string; message?: string; reason?: string }): WindowsListenResult {
   switch (msg.status) {
     case "ok": {
       const text = typeof msg.text === "string" ? msg.text.trim() : "";
@@ -187,6 +191,9 @@ function toListenResult(msg: { status?: string; text?: string; message?: string 
     case "privacy":
       return { status: "privacy", text: "", message: PRIVACY_MESSAGE };
     default:
+      if (msg.reason !== undefined && SERVICE_FAILURES.has(msg.reason)) {
+        return { status: "error", text: "", message: SERVICE_MESSAGE };
+      }
       return { status: "error", text: "", message: safeMessage(msg.message) };
   }
 }

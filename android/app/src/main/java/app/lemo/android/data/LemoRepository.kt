@@ -1,5 +1,6 @@
 package app.lemo.android.data
 
+import app.lemo.android.protocol.AgentUploadResponse
 import android.content.Context
 import android.os.Build
 import app.lemo.android.LemoApp
@@ -264,8 +265,12 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     suspend fun deleteSession(id: String) = authed { LemoApi.deleteSession(it, id, System.currentTimeMillis()) }
 
-    suspend fun sendMessage(sessionId: String?, text: String): String =
-        authed { LemoApi.send(it, sessionId, text) }
+    suspend fun sendMessage(sessionId: String?, text: String, attachments: List<Pair<String, String>> = emptyList()): String =
+        authed { LemoApi.send(it, sessionId, text, attachments) }
+
+    /** Sube un adjunto a ~/Lemo/Recibidos en el portátil (ver LemoApi.uploadAttachment). */
+    suspend fun uploadAttachment(name: String, mime: String, size: Long, open: () -> java.io.InputStream): AgentUploadResponse =
+        authed { LemoApi.uploadAttachment(it, name, mime, size, open) }
 
     suspend fun stop(sessionId: String) = authed { LemoApi.stop(it, sessionId) }
 

@@ -1,4 +1,4 @@
-# Auxiliar de reconocimiento de voz de Windows (WinRT) para Lemo. PowerShell 5.1.
+﻿# Auxiliar de reconocimiento de voz de Windows (WinRT) para Lemo. PowerShell 5.1.
 # Proceso largo: lee órdenes por stdin ("listen", "stop", "quit") y responde por stdout con una
 # línea JSON por mensaje, en UTF-8 sin BOM. Ver src/main/stt/windows.ts.
 $ErrorActionPreference = 'Stop'
@@ -28,6 +28,8 @@ try {
   Add-Type -AssemblyName System.Runtime.WindowsRuntime
   $asTaskMethod = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
 
+  $asCancellableTaskMethod = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 2 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' -and $_.GetParameters()[1].ParameterType -eq [System.Threading.CancellationToken] })[0]
+
   function Start-WinTask($op, [Type]$resultType) {
     return $asTaskMethod.MakeGenericMethod($resultType).Invoke($null, @($op))
   }
@@ -46,9 +48,9 @@ try {
   }
 
   $rec = New-Object Windows.Media.SpeechRecognition.SpeechRecognizer ($lang)
-  $rec.Timeouts.InitialSilenceTimeout = [TimeSpan]::FromSeconds(8)
+  # Ojo: con más de ~6 s el reconocedor de Windows falla (se cuelga o devuelve UserCanceled/Unknown).
+  $rec.Timeouts.InitialSilenceTimeout = [TimeSpan]::FromSeconds(5)
   $rec.Timeouts.EndSilenceTimeout = [TimeSpan]::FromSeconds(0.9)
-  $rec.Timeouts.BabbleTimeout = [TimeSpan]::FromSeconds(0)
 
   # Sin restricciones: se usa la gramática de dictado predeterminada.
   $compile = Start-WinTask ($rec.CompileConstraintsAsync()) ([Windows.Media.SpeechRecognition.SpeechRecognitionCompilationResult])
@@ -89,7 +91,7 @@ function Send-ListenResult($task, [bool]$stopRequested) {
   } elseif ($status -eq 'Success' -or $status -eq 'TimeoutExceeded' -or $status -eq 'PauseLimitExceeded') {
     Send-Line @{ type = 'result'; status = 'silence'; text = '' }
   } else {
-    Send-Line @{ type = 'result'; status = 'error'; text = ''; message = ('Windows no pudo reconocer la voz (estado: ' + $status + ').') }
+    Send-Line @{ type = 'result'; status = 'error'; text = ''; reason = $status; message = ('Windows no pudo reconocer la voz (estado: ' + $status + ').') }
   }
 }
 
@@ -97,6 +99,7 @@ $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [Sys
 $readTask = $reader.ReadLineAsync()
 $recTask = $null
 $recOp = $null
+$cancelSource = $null
 $stopRequested = $false
 $running = $true
 
@@ -110,6 +113,7 @@ while ($running) {
       Send-ListenResult $recTask $stopRequested
       $recTask = $null
       $recOp = $null
+      if ($null -ne $cancelSource) { $cancelSource.Dispose(); $cancelSource = $null }
       $stopRequested = $false
     }
 
@@ -127,7 +131,8 @@ while ($running) {
           if ($null -eq $recTask) {
             try {
               $recOp = $rec.RecognizeAsync()
-              $recTask = Start-WinTask $recOp ([Windows.Media.SpeechRecognition.SpeechRecognitionResult])
+              $cancelSource = New-Object System.Threading.CancellationTokenSource
+              $recTask = $asCancellableTaskMethod.MakeGenericMethod([Windows.Media.SpeechRecognition.SpeechRecognitionResult]).Invoke($null, @($recOp, $cancelSource.Token))
             } catch {
               # RecognizeAsync puede lanzar de forma síncrona (p. ej. privacidad sin aceptar).
               if (Test-PrivacyError $_.Exception) {
@@ -137,12 +142,13 @@ while ($running) {
               }
               $recTask = $null
               $recOp = $null
+              if ($null -ne $cancelSource) { $cancelSource.Dispose(); $cancelSource = $null }
             }
           }
         } elseif ($cmd -eq 'stop') {
           if ($null -ne $recOp) {
             $stopRequested = $true
-            $recOp.Cancel()
+            $cancelSource.Cancel()
           }
         }
       }

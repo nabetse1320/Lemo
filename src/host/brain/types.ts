@@ -6,6 +6,7 @@ import type {
   AgentSendResponse,
   AgentSessionsResponse,
   BrainCredentials,
+  BrainMcpStatus,
   BrainSettingsPatch,
   BrainStatus,
   BrainErrorCode,
@@ -55,6 +56,11 @@ export interface IBrain {
   putCredentials(c: BrainCredentials): Promise<BrainStatus>;
   /** Con ChatGPT revoca el refresh token (mejor esfuerzo) antes de olvidarlo. */
   deleteCredentials(): Promise<BrainStatus>;
+  /** Servicios conectados (MCP) del host y su estado. */
+  mcpStatus(): BrainMcpStatus;
+  /** Alta o cambio de un servicio (BrainMcpPut, se valida aquí). */
+  putMcp(raw: unknown): Promise<BrainMcpStatus>;
+  deleteMcp(id: unknown): Promise<BrainMcpStatus>;
   sessions(): AgentSessionsResponse;
   /**
    * Empieza a responder en segundo plano y devuelve enseguida el id de la conversación (nueva si

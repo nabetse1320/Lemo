@@ -1,4 +1,6 @@
 // Motor de la OpenAI Responses API (clave de OpenAI o plan de ChatGPT, que solo admite POST /v1/responses).
+import { prepareAttachments, responsesContent, type EngineAttachment } from "./attachments";
+import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
 import OpenAI from "openai";
 import type { CharacterState, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
@@ -117,7 +119,7 @@ export class ResponsesAssistant implements IAssistant {
   }
 
   /** Nunca lanza: los problemas se notifican con emit({type:"error"}). */
-  async send(text: string): Promise<void> {
+  async send(text: string, attachments?: readonly EngineAttachment[]): Promise<void> {
     if (this._busy) {
       this.deps.emit({
         type: "error",
@@ -179,7 +181,10 @@ export class ResponsesAssistant implements IAssistant {
         this.screenSection = this.deps.computer.promptSection();
         this.screenPending = false;
       }
-      history.push({ role: "user", content: [{ type: "input_text", text }] });
+      const config = settings.providers[this.provider];
+      const prepared = prepareAttachments(attachments, this.provider, config.model, config.vision);
+      for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+      history.push({ role: "user", content: responsesContent(text, prepared) });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
       ctx.mcp = this.mcp;
       this.setState("thinking");
@@ -424,6 +429,16 @@ export class ResponsesAssistant implements IAssistant {
         strict: false,
       });
     }
+    // Expresiones de la cara: texto, así que con o sin visión.
+    if (this.deps.expressions) {
+      tools.push({
+        type: "function",
+        name: EXPRESSIONS_TOOL_NAME,
+        description: EXPRESSIONS_TOOL_DESCRIPTION,
+        parameters: EXPRESSIONS_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
     // Tareas programadas y aviso al móvil: texto, así que con o sin visión.
     if (this.tasksActive) {
       tools.push({
@@ -484,7 +499,8 @@ export class ResponsesAssistant implements IAssistant {
       (this.browserActive && this.browserSection ? `\n\n${this.browserSection}` : "") +
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.mcp ? `\n\n${this.mcp.section}` : "") +
-      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "");
+      (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "") +
+      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "");
 
     // No se envían max_output_tokens, temperature, top_p, truncation, metadata, user ni previous_response_id
     // (el plan de ChatGPT los rechaza). effortParams solo produce el campo de razonamiento.

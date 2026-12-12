@@ -5,7 +5,12 @@ import { connect, type Socket } from "node:net";
 import { timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import type { Duplex } from "node:stream";
-import { realpath } from "node:fs/promises";
+import { mkdir, realpath } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { ATTACHMENTS_MAX_COUNT, ATTACHMENT_MAX_BYTES, formatBytes, safeFileName } from "../shared/attachments";
+import type { AgentUploadResponse } from "../shared/host-protocol";
+import { agentInboxDir } from "./inbox";
 import { pipeline } from "node:stream/promises";
 import {
   AGENT_SSE_PING_MS,
@@ -54,7 +59,7 @@ import { lanAddresses, readScreenSettings, readToolsEnabled, readVncPort, type H
 import type { HostStorage, RecordCollection } from "./storage";
 import { parseActionBody, ScreenController, ScreenError, screenErrorStatus } from "./screen";
 import { BrowserError, HostBrowser, parseBrowserRequest } from "./browser";
-import { browserDownloadDir } from "./browser-downloads";
+import { browserDownloadDir, uniqueFileName } from "./browser-downloads";
 import { execContextFor, fsContextFor, hostFlavor, requireToolsEnabled, toolsInfo } from "./tools";
 import { describeError, HOST_VERSION, HostError, isRecord, log, logError, SerialQueue } from "./util";
 
@@ -145,8 +150,10 @@ type RouteName =
   | "brain_status"
   | "brain_settings"
   | "brain_credentials"
+  | "brain_mcp"
   | "agent_sessions"
   | "agent_send"
+  | "agent_upload"
   | "agent_stop"
   | "agent_approval"
   | "agent_events"
@@ -251,6 +258,8 @@ function resolveRoute(path: string): Route | null {
           pattern: "/v1/brain/credentials",
           methods: ["PUT", "DELETE"],
         };
+      case "mcp":
+        return { name: "brain_mcp", pattern: "/v1/brain/mcp", methods: ["GET", "PUT", "DELETE"] };
       default:
         return null;
     }
@@ -263,6 +272,8 @@ function resolveRoute(path: string): Route | null {
         return { name: "agent_sessions", pattern: "/v1/agent/sessions", methods: ["GET"] };
       case "send":
         return { name: "agent_send", pattern: "/v1/agent/send", methods: ["POST"] };
+      case "upload":
+        return { name: "agent_upload", pattern: "/v1/agent/upload", methods: ["PUT"] };
       case "stop":
         return { name: "agent_stop", pattern: "/v1/agent/stop", methods: ["POST"] };
       case "approval":
@@ -504,7 +515,19 @@ function parseSendRequest(raw: unknown): AgentSendRequest {
   if (raw.sessionId === undefined || raw.sessionId === null) sessionId = raw.sessionId;
   else sessionId = reqId(raw, "sessionId");
   if (typeof raw.text !== "string") throw badRequest("Falta «text».");
-  return { sessionId, text: raw.text };
+  const out: AgentSendRequest = { sessionId, text: raw.text };
+  if (raw.attachments !== undefined && raw.attachments !== null) {
+    if (!Array.isArray(raw.attachments) || raw.attachments.length > ATTACHMENTS_MAX_COUNT) {
+      throw badRequest(`«attachments» debe ser una lista de como mucho ${ATTACHMENTS_MAX_COUNT} archivos.`);
+    }
+    out.attachments = raw.attachments.map((a: unknown) => {
+      if (!isRecord(a) || typeof a.path !== "string" || a.path === "" || a.path.length > 4096) {
+        throw badRequest("Cada adjunto necesita «path».");
+      }
+      return typeof a.mime === "string" && a.mime.length <= 200 ? { path: a.path, mime: a.mime } : { path: a.path };
+    });
+  }
+  return out;
 }
 
 function sendJson(req: IncomingMessage, res: ServerResponse, status: number, body: unknown): void {
@@ -725,6 +748,15 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         const creds = parseCredentials(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
         return deps.brain.putCredentials(creds);
       }
+      case "brain_mcp": {
+        const d = authenticate(deps, req);
+        if (req.method === "GET") return deps.brain.mcpStatus();
+        const body = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+        // Solo el dispositivo: nunca URLs, cabeceras ni sesiones.
+        log(`Servicios conectados del cerebro cambiados por ${d.name}.`);
+        if (req.method === "DELETE") return deps.brain.deleteMcp(isRecord(body) ? body.id : undefined);
+        return deps.brain.putMcp(body);
+      }
       case "agent_sessions":
         authenticate(deps, req);
         return deps.brain.sessions();
@@ -898,6 +930,30 @@ export function startServer(deps: ServerDeps): Promise<Server> {
   }
 
   /**
+   * Adjunto del chat del móvil: lo guarda en la carpeta de recibidos con un nombre libre. No depende
+   * de que las herramientas de archivos estén activas (solo escribe en esa carpeta).
+   */
+  async function handleAgentUpload(deps: ServerDeps, req: IncomingMessage, url: URL): Promise<AgentUploadResponse> {
+    const d = authenticate(deps, req);
+    const rawName = url.searchParams.get("name");
+    if (!rawName) throw new ToolError("bad_request", "Falta el parámetro «name».");
+    const lenHeader = req.headers["content-length"];
+    if (lenHeader === undefined) throw new HostError(411, "longitud_requerida", "Falta la cabecera Content-Length.");
+    if (!/^\d+$/.test(lenHeader)) throw new HostError(400, "bad_request", "Content-Length no es válido.");
+    const length = Number(lenHeader);
+    if (!Number.isSafeInteger(length) || length > ATTACHMENT_MAX_BYTES) {
+      throw new HostError(413, "demasiado_grande", `El archivo supera el máximo de ${formatBytes(ATTACHMENT_MAX_BYTES)}.`);
+    }
+    const dir = agentInboxDir();
+    await mkdir(dir, { recursive: true });
+    const name = uniqueFileName(safeFileName(rawName), (candidate) => existsSync(join(dir, candidate)));
+    const abs = join(dir, name);
+    const result = await streamToFile(abs, req, length, false, hostFlavor());
+    log(`Adjunto recibido de ${d.name} (${result.size} bytes).`);
+    return { path: abs, name, size: result.size };
+  }
+
+  /**
    * Eventos del cerebro (SSE). La respuesta no termina hasta que el cliente se va: el promise resuelve
    * al cerrarse la conexión, para que el registro de la petición dure lo que la conexión.
    */
@@ -1062,8 +1118,8 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         status = await handleDownload(deps, req, res, url);
       } else if (route.name === "task_shot") {
         status = await handleTaskShot(deps, req, res, route);
-      } else if (route.name === "upload") {
-        const payload = await handleUpload(deps, req, url);
+      } else if (route.name === "upload" || route.name === "agent_upload") {
+        const payload = route.name === "upload" ? await handleUpload(deps, req, url) : await handleAgentUpload(deps, req, url);
         status = 200;
         sendJson(req, res, status, payload);
       } else if (route.name === "agent_events") {
@@ -1082,7 +1138,7 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         sendJson(req, res, status, { error: err.code, message: err.message });
       } else if (err instanceof ToolError) {
         status = toolErrorStatus(err.code);
-        if (pattern === "/v1/tools/upload" && !req.complete) res.setHeader("Connection", "close");
+        if ((pattern === "/v1/tools/upload" || pattern === "/v1/agent/upload") && !req.complete) res.setHeader("Connection", "close");
         sendJson(req, res, status, { error: err.code, message: err.message });
       } else if (err instanceof ScreenError) {
         status = screenErrorStatus(err.code);

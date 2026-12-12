@@ -82,7 +82,7 @@ fun ChatItemView(
 ) {
     when (item) {
         is ChatItem.Note -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            GlassSurface(shape = RoundedCornerShape(50)) {
+            Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f)) {
                 Text(
                     text = item.text,
                     style = MaterialTheme.typography.labelMedium,
@@ -93,23 +93,32 @@ fun ChatItemView(
             }
         }
         is ChatItem.User -> Row(Modifier.fillMaxWidth().padding(start = 48.dp), horizontalArrangement = Arrangement.End) {
-            // Burbuja propia: degradado violeta → orquídea con canto de cristal.
+            // Burbuja propia: cristal con un velo de violeta y el canto morado.
             val bubble = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
+            // Sin efecto de cristal: el cristal es solo de la barra superior, la caja de escribir y el botón de bajar.
             Surface(
                 shape = bubble,
-                color = Color.Transparent,
-                contentColor = Color.White,
-                modifier = Modifier
-                    .clip(bubble)
-                    .background(accentBrush())
-                    .border(glassEdge(LocalGlass.current), bubble),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
             ) {
-                SelectionContainer {
-                    Text(
-                        item.text,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    )
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    item.attachments.forEach { file ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 4.dp)) {
+                            Text(attachmentEmoji(file.kind))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "${file.name} · ${formatSize(file.size)}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (item.text.isNotEmpty()) {
+                        SelectionContainer {
+                            Text(item.text, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
                 }
             }
         }
@@ -202,6 +211,7 @@ fun FileCard(
     GlassSurface(
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+        liquid = false,
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -283,7 +293,8 @@ fun ApprovalCard(
     val accent = if (handoff) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
     GlassSurface(
         shape = RoundedCornerShape(24.dp),
-        tint = accent.copy(alpha = 0.32f),
+        tint = accent.copy(alpha = 0.14f),
+        liquid = false,
         elevation = 6.dp,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
@@ -376,7 +387,7 @@ fun ApprovalCard(
 fun StatusLine(text: String) {
     // Píldora de cristal: los mensajes pasan por debajo y el texto se sigue leyendo.
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-        GlassSurface(shape = RoundedCornerShape(50), strong = true) {
+        GlassSurface(shape = RoundedCornerShape(50), strong = true, liquid = false) {
             Row(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -412,6 +423,7 @@ fun ScreenPreviewCard(
 
     GlassSurface(
         shape = RoundedCornerShape(18.dp),
+        liquid = false,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         if (!preview.expanded) {
@@ -526,4 +538,14 @@ fun formatFileSize(bytes: Long): String {
     val number = String.format(java.util.Locale.forLanguageTag("es-CO"), "%.${digits}f", value)
         .removeSuffix(",0")
     return "$number ${units[unit]}"
+}
+
+/** Icono de un adjunto según su clase. */
+fun attachmentEmoji(kind: String): String = when (kind) {
+    "image" -> "🖼️"
+    "pdf" -> "📄"
+    "audio" -> "🎵"
+    "video" -> "🎬"
+    "text" -> "📝"
+    else -> "📎"
 }

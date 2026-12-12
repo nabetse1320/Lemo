@@ -2,6 +2,7 @@ package app.lemo.android.net
 
 import app.lemo.android.protocol.AddressesResponse
 import app.lemo.android.protocol.AgentSendResponse
+import app.lemo.android.protocol.AgentUploadResponse
 import app.lemo.android.protocol.AgentSessionsResponse
 import app.lemo.android.protocol.BrainStatus
 import app.lemo.android.protocol.ErrorResponse
@@ -33,9 +34,15 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody
+import okio.BufferedSink
+import okio.source
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -100,14 +107,64 @@ object LemoApi {
         execute(c, Request.Builder().url(c.baseUrl + "/v1/c/sessions/$id").delete(payload.toRequestBody(jsonType)))
     }
 
-    /** Envía un mensaje. `sessionId` null = conversación nueva. Devuelve el id de la conversación. */
-    suspend fun send(c: LemoConnection, sessionId: String?, text: String): String {
+    /**
+     * Envía un mensaje. `sessionId` null = conversación nueva. Devuelve el id de la conversación.
+     * `attachments`: rutas en el portátil (de uploadAttachment) con su tipo MIME.
+     */
+    suspend fun send(
+        c: LemoConnection,
+        sessionId: String?,
+        text: String,
+        attachments: List<Pair<String, String>> = emptyList(),
+    ): String {
         val payload = buildJsonObject {
             put("sessionId", if (sessionId == null) JsonNull else JsonPrimitive(sessionId))
             put("text", text)
+            if (attachments.isNotEmpty()) {
+                put(
+                    "attachments",
+                    buildJsonArray {
+                        attachments.forEach { (path, mime) ->
+                            add(buildJsonObject {
+                                put("path", path)
+                                if (mime.isNotBlank()) put("mime", mime)
+                            })
+                        }
+                    },
+                )
+            }
         }.toString()
         val request = Request.Builder().url(c.baseUrl + "/v1/agent/send").post(payload.toRequestBody(jsonType))
         return decode(c, request, AgentSendResponse.serializer()).sessionId
+    }
+
+    /**
+     * Sube un adjunto del chat a la carpeta de recibidos del portátil (~/Lemo/Recibidos) en streaming.
+     * `size` es la longitud exacta del contenido que da `open`.
+     */
+    suspend fun uploadAttachment(
+        c: LemoConnection,
+        name: String,
+        mime: String,
+        size: Long,
+        open: () -> InputStream,
+    ): AgentUploadResponse {
+        val type = (mime.ifBlank { "application/octet-stream" }).toMediaTypeOrNull()
+        val body = object : RequestBody() {
+            override fun contentType() = type
+            override fun contentLength() = size
+            override fun writeTo(sink: BufferedSink) {
+                open().use { input -> sink.writeAll(input.source()) }
+            }
+        }
+        val url = c.baseUrl + "/v1/agent/upload?name=" + pathSegment(name)
+        return try {
+            decode(c, Request.Builder().url(url).put(body), AgentUploadResponse.serializer())
+        } catch (e: LemoException) {
+            // Hosts anteriores a los adjuntos no tienen esta ruta.
+            if (e.status == 404 || e.status == 405) throw LemoException("Actualiza Lemo Host en el portátil para poder enviarle archivos.", e.status, e.code)
+            throw e
+        }
     }
 
     suspend fun stop(c: LemoConnection, sessionId: String) {

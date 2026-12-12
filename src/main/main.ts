@@ -47,6 +47,9 @@ import {
 import { Computer } from "./computer/computer";
 import { ScreenRouter } from "./screen";
 import { AssistantRouter } from "./providers/router";
+import type { EngineAttachment } from "./providers/attachments";
+import { receiveAttachments } from "./attachments";
+import { ATTACHMENTS_ONLY_TEXT, turnTextWithAttachments } from "../shared/attachments";
 import { Hands } from "./hands/hands";
 import { downloadToPc } from "./hands";
 import { HostBrowserTool } from "./browser/browser";
@@ -82,6 +85,8 @@ import { ScreenViewer } from "./screen-viewer";
 import { WindowsSpeech } from "./stt/windows";
 import { transcribeWithOpenAI } from "./stt/openai";
 import { McpManager } from "./mcp/manager";
+import { McpHostSync } from "./mcp/host-sync";
+import { ExpressionStore } from "./expressions";
 
 /** Dominios (y sus subdominios) a los que Lemo puede abrir enlaces. */
 const OPENABLE_DOMAINS: readonly string[] = [
@@ -139,6 +144,10 @@ let screenRouter: ScreenRouter;
 let assistant: IAssistant;
 /** Servicios conectados (MCP). */
 let mcp: McpManager;
+/** Copia de servicios conectados al Lemo Host (tareas programadas). */
+let mcpHost: McpHostSync;
+/** Expresiones de la cara que crea Lemo (userData/expressions.json). */
+let expressions: ExpressionStore;
 /** Archivos compartidos en el chat durante la sesión de la app (id -> archivo). */
 const sharedFiles = new Map<string, SharedFile>();
 /** Rutas guardadas en este PC con downloadSharedFile: solo se pueden abrir o mostrar estas. */
@@ -208,6 +217,12 @@ async function start(): Promise<void> {
   await secrets.load();
   store = new SettingsStore();
   await store.load(secrets);
+
+  // Las expresiones nuevas llegan al personaje al momento (sin pasar por la grabación de sesiones).
+  expressions = new ExpressionStore({
+    onChange: (list) => sendToRenderer(IPC.assistantEvent, { type: "expressions", list }),
+    onPreview: (name) => sendToRenderer(IPC.assistantEvent, { type: "expression_preview", name }),
+  });
 
   memory = new MemoryStore();
   try {
@@ -355,12 +370,19 @@ async function start(): Promise<void> {
 
   // Servicios conectados (MCP): servidores guardados cifrados en secrets.json. Sus herramientas
   // piden permiso por su cuenta (requestApproval), según lo elegido para cada servicio.
+  mcpHost = new McpHostSync({
+    mcp: () => mcp,
+    client: () => hostManager.getClient(),
+    openExternal: (url: string) => shell.openExternal(url),
+    clientVersion: app.getVersion(),
+  });
   mcp = new McpManager({
     secrets,
     requestApproval,
     openExternal: (url: string) => shell.openExternal(url),
     onChange: (servers) => sendToRenderer(IPC.mcpStatus, servers),
     clientVersion: app.getVersion(),
+    hostView: (id) => mcpHost.hostView(id),
   });
 
   assistant = new AssistantRouter({
@@ -374,6 +396,7 @@ async function start(): Promise<void> {
     browser,
     tasks,
     mcp,
+    expressions,
     getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
     onWorkingChange: (working: boolean) => {
       if (!working) endComputerAction();
@@ -1217,14 +1240,29 @@ function toBuffer(data: unknown): Buffer {
 
 function registerIpc(): void {
   onIpc(IPC.sendMessage, (text, options) => {
-    if (typeof text !== "string" || text.trim() === "") return;
+    if (typeof text !== "string") return;
+    const opts = typeof options === "object" && options !== null ? (options as SendOptions) : {};
+    const hasFiles = Array.isArray(opts.attachments) && opts.attachments.length > 0;
+    if (text.trim() === "" && !hasFiles) return;
     bumpActivity();
-    // El historial guarda solo el texto del usuario (recorder); el modelo recibe la indicación de llamada.
-    recorder.onUserMessage(text);
-    const voiceCall =
-      typeof options === "object" && options !== null && (options as SendOptions).voiceCall === true;
-    const outgoing = voiceCall ? `${text}\n\n${VOICE_CALL_HINT}` : text;
-    assistant.send(outgoing).catch((err: unknown) => emitError(errorMessage(err)));
+    void (async () => {
+      let files: EngineAttachment[] = [];
+      if (hasFiles) {
+        try {
+          files = await receiveAttachments(opts.attachments, path.join(app.getPath("downloads"), "Lemo"));
+        } catch (err) {
+          emitError(errorMessage(err));
+          emit({ type: "message_done", text: "" });
+          emit({ type: "state", state: "idle" });
+          return;
+        }
+      }
+      // El historial guarda el texto del usuario y sus adjuntos (recorder); el modelo recibe la indicación de llamada.
+      recorder.onUserMessage(turnTextWithAttachments(text, files));
+      const base = text.trim() === "" ? ATTACHMENTS_ONLY_TEXT : text;
+      const outgoing = opts.voiceCall === true ? `${base}\n\n${VOICE_CALL_HINT}` : base;
+      await assistant.send(outgoing, files);
+    })().catch((err: unknown) => emitError(errorMessage(err)));
   });
 
   handleIpc(IPC.transcribeOpenAI, async (data) => {
@@ -1352,6 +1390,7 @@ function registerIpc(): void {
   handleIpc(IPC.listModels, (provider) => listModels(parseProviderId(provider), secrets, store.get()));
 
   handleIpc(IPC.listMemories, () => memory.list());
+  handleIpc(IPC.getExpressions, () => expressions.list());
 
   handleIpc(IPC.deleteMemory, async (id) => {
     if (typeof id !== "string" || id.trim() === "") throw new Error("Id de recuerdo no válido.");
@@ -1587,15 +1626,39 @@ function registerIpc(): void {
   });
 
   // Servicios conectados (MCP). Las vistas nunca llevan valores de variables ni cabeceras.
-  handleIpc(IPC.mcpList, () => mcp.views());
-  handleIpc(IPC.mcpSave, (input) => mcp.save(input));
-  handleIpc(IPC.mcpRemove, (id) => {
-    if (typeof id !== "string") throw new Error("Servicio no válido.");
-    return mcp.remove(id);
+  handleIpc(IPC.mcpList, () => {
+    void mcpHost.refresh();
+    return mcp.views();
   });
-  handleIpc(IPC.mcpSetEnabled, (id, enabled) => {
+  handleIpc(IPC.mcpSave, async (input) => {
+    const views = await mcp.save(input);
+    const id = typeof (input as { id?: unknown } | null)?.id === "string" ? (input as { id: string }).id : "";
+    if (id) void mcpHost.push(id);
+    return views;
+  });
+  handleIpc(IPC.mcpRemove, async (id) => {
+    if (typeof id !== "string") throw new Error("Servicio no válido.");
+    const wasOnHost = mcp.config(id)?.onHost === true;
+    const views = await mcp.remove(id);
+    if (wasOnHost) void mcpHost.forget(id);
+    return views;
+  });
+  handleIpc(IPC.mcpSetEnabled, async (id, enabled) => {
     if (typeof id !== "string" || typeof enabled !== "boolean") throw new Error("Servicio no válido.");
-    return mcp.setEnabled(id, enabled);
+    const views = await mcp.setEnabled(id, enabled);
+    void mcpHost.push(id);
+    return views;
+  });
+  handleIpc(IPC.mcpHostEnable, async (id) => {
+    if (typeof id !== "string") throw new Error("Servicio no válido.");
+    bumpActivity();
+    await mcpHost.enable(id);
+    return mcp.views();
+  });
+  handleIpc(IPC.mcpHostDisable, async (id) => {
+    if (typeof id !== "string") throw new Error("Servicio no válido.");
+    await mcpHost.disable(id);
+    return mcp.views();
   });
   handleIpc(IPC.mcpConnect, (id) => {
     if (typeof id !== "string") throw new Error("Servicio no válido.");
@@ -1606,7 +1669,10 @@ function registerIpc(): void {
     if (typeof id !== "string") throw new Error("Servicio no válido.");
     return mcp.signOut(id);
   });
-  onIpc(IPC.mcpCancelAuth, () => mcp.cancelAuth());
+  onIpc(IPC.mcpCancelAuth, () => {
+    mcp.cancelAuth();
+    mcpHost.cancel();
+  });
 
   onIpc(IPC.activity, () => bumpActivity());
   onIpc(IPC.focusForKeyboard, () => focusLemoForKeyboard());

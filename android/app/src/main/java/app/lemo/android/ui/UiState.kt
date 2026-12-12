@@ -84,7 +84,7 @@ data class FileItem(val id: String, val file: SharedFile, val download: Download
 sealed interface ChatItem {
     val key: Long
 
-    data class User(override val key: Long, val text: String) : ChatItem
+    data class User(override val key: Long, val text: String, val attachments: List<Attachment> = emptyList()) : ChatItem
 
     /** Respuesta de Lemo; `streaming` mientras llegan fragmentos. */
     data class Lemo(
@@ -122,9 +122,64 @@ data class ChatUi(
     val input: String = "",
     /** Envío en curso (hasta recibir el id de la conversación). */
     val sending: Boolean = false,
+    /** Archivos elegidos para el próximo mensaje. */
+    val attachments: List<Attachment> = emptyList(),
     val listening: Boolean = false,
     val screen: ScreenPreview? = null,
     val screenDismissed: Boolean = false,
     /** Pantalla que controla Lemo ("host" o "pc"); para avisar de cambios. */
     val screenTarget: String? = null,
 )
+
+/** Archivo adjunto del chat: elegido para enviar o ya enviado (se sube a ~/Lemo/Recibidos en el portátil). */
+data class Attachment(val key: Long, val uri: String, val name: String, val mime: String, val size: Long) {
+    /** "image", "pdf", "audio", "video", "text" u "other" (como en shared/attachments.ts del escritorio). */
+    val kind: String get() = attachmentKind(name, mime)
+}
+
+private val TEXT_EXTENSIONS = setOf(
+    "txt", "md", "csv", "tsv", "json", "xml", "yaml", "yml", "toml", "ini", "log", "html", "htm", "css", "js",
+    "ts", "kt", "kts", "py", "java", "c", "h", "cpp", "cs", "go", "rs", "sh", "sql", "srt", "vtt",
+)
+
+fun attachmentKind(name: String, mime: String): String {
+    val m = mime.lowercase()
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return when {
+        m.startsWith("image/") -> "image"
+        m == "application/pdf" || ext == "pdf" -> "pdf"
+        m.startsWith("audio/") -> "audio"
+        m.startsWith("video/") -> "video"
+        m.startsWith("text/") || m == "application/json" || ext in TEXT_EXTENSIONS -> "text"
+        else -> "other"
+    }
+}
+
+private val KIND_NAMES = mapOf(
+    "image" to "imágenes",
+    "pdf" to "PDF",
+    "audio" to "audios",
+    "video" to "videos",
+    "text" to "archivos de texto",
+)
+
+/**
+ * Aviso si el modelo del portátil no puede recibir el adjunto (null = sí puede o no se sabe).
+ * `supported` es BrainStatus.attachments. El archivo se envía igual: queda guardado en el portátil.
+ */
+fun attachmentWarning(attachment: Attachment, supported: List<String>?, model: String): String? {
+    if (supported == null) return null
+    val kind = attachment.kind
+    if (kind in supported) return null
+    val what = KIND_NAMES[kind] ?: return "El modelo no puede abrir este archivo; se guardará en el portátil."
+    val who = if (model.isBlank()) "El modelo actual" else "El modelo actual ($model)"
+    return "$who no permite $what; se guardará en el portátil sin que Lemo lo vea."
+}
+
+/** Tamaño en español: 512 B, 1,5 KB, 3 MB. */
+fun formatSize(bytes: Long): String = when {
+    bytes < 0 -> ""
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+    else -> String.format(java.util.Locale("es"), "%.1f MB", bytes / (1024.0 * 1024.0))
+}

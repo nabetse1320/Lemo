@@ -185,9 +185,15 @@ export class LiquidLens {
     }
     mctx.putImageData(mimg, 0, 0);
 
+    // El morado no es un borde duro: un velo ancho y suave que entra desde el canto y una línea fina,
+    // con tono violeta arriba a la izquierda → orquídea abajo a la derecha (como en el móvil).
     const keyLight = [-0.55, -0.85];
     const fillLight = [0.6, 0.8];
-    const rim = dark ? 0.55 : 0.85;
+    const toneDir = [-0.6 / Math.hypot(0.6, 0.8), -0.8 / Math.hypot(0.6, 0.8)];
+    const top = dark ? [195, 164, 255] : [122, 69, 240];
+    const bottom = dark ? [216, 107, 255] : [192, 76, 235];
+    const rim = dark ? 0.9 : 1.0;
+    const lineW = 2.2;
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) {
         const px = (x + 0.5) / dpr;
@@ -197,16 +203,20 @@ export class LiquidLens {
         const o = (y * W + x) * 4;
         kimg.data[o + 3] = Math.round(cover * 255);
         if (cover <= 0) continue;
-        const s = 1 - Math.min(-d / bevel, 1);
         const [nx, ny] = normal(px, py);
-        const edge = Math.pow(s, 5);
         const key = Math.max(nx * keyLight[0] + ny * keyLight[1], 0);
         const fill = Math.max(nx * fillLight[0] + ny * fillLight[1], 0);
-        const line = Math.min(Math.max(1 - -d / 1.6, 0), 1) * 0.35;
-        const a = Math.min((edge * (key * 0.85 + fill * 0.35 + 0.08) + line) * rim, 1) * cover;
-        simg.data[o] = 255;
-        simg.data[o + 1] = 255;
-        simg.data[o + 2] = 255;
+        const lit = 0.3 + 0.7 * Math.max(key, fill * 0.8);
+        const tone = Math.min(Math.max(0.5 - 0.5 * (nx * toneDir[0] + ny * toneDir[1]), 0), 1);
+        const t = Math.min(Math.max((tone - 0.1) / 0.8, 0), 1);
+        const k = t * t * (3 - 2 * t);
+        const reach = Math.min(Math.max(1 - -d / (bevel * 1.7), 0), 1);
+        const veil = Math.pow(reach, 2.4) * lit * rim;
+        const line = Math.min(Math.max(1 - -d / lineW, 0), 1) * (0.55 + 0.45 * lit) * rim;
+        const a = Math.min(veil * 0.42 + line * 0.9, 0.92) * cover;
+        simg.data[o] = Math.round(top[0] + (bottom[0] - top[0]) * k);
+        simg.data[o + 1] = Math.round(top[1] + (bottom[1] - top[1]) * k);
+        simg.data[o + 2] = Math.round(top[2] + (bottom[2] - top[2]) * k);
         simg.data[o + 3] = Math.round(a * 255);
       }
     }

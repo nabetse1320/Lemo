@@ -384,6 +384,11 @@ export interface BrainStatus {
   reason?: string;
   /** Conversaciones que están respondiendo ahora. */
   busy: string[];
+  /**
+   * Clases de adjunto que el modelo activo puede recibir ("image", "pdf", "audio", "video", "text";
+   * ver attachmentSupport en shared/attachments.ts). Ausente en hosts antiguos.
+   */
+  attachments?: string[];
   /** Permisos pendientes (para mostrarlos al abrir la app). kind handoff: el usuario tiene que hacer algo en el host. */
   approvals: Array<{ id: string; sessionId: string; summary: string; at: number; kind?: "handoff" }>;
 }
@@ -407,6 +412,49 @@ export interface PairCodeResponse {
   fingerprint256: string;
 }
 
+// ---------- Servicios conectados (MCP) del cerebro del host ----------
+//   GET    /v1/brain/mcp                       → BrainMcpStatus
+//   PUT    /v1/brain/mcp     BrainMcpPut       → BrainMcpStatus (alta o cambio de un servidor)
+//   DELETE /v1/brain/mcp     { id }            → BrainMcpStatus
+// La app de escritorio copia aquí, a petición del usuario, los servicios que quiere usar también en
+// las tareas y conversaciones del host. Se guardan cifrados en ~/.lemo-host/mcp.json. Los servicios
+// con inicio de sesión OAuth llevan una sesión PROPIA del host (los refresh tokens rotan).
+
+/** Servidor MCP (mismo formato que McpServerConfig de la app, sin campos propios de la app). */
+export interface BrainMcpServer {
+  id: string;
+  name: string;
+  transport: "http" | "stdio";
+  url?: string;
+  headers?: Record<string, string>;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  enabled: boolean;
+  approval: "writes" | "always" | "never";
+}
+
+export interface BrainMcpPut {
+  server: BrainMcpServer;
+  /**
+   * Sesión OAuth del host para este servidor (forma del SDK de MCP). Ausente: se conserva la guardada
+   * (salvo que cambie la URL). null: se olvida.
+   */
+  oauth?: Record<string, unknown> | null;
+}
+
+export interface BrainMcpStatus {
+  servers: Array<{
+    id: string;
+    name: string;
+    status: "off" | "connecting" | "connected" | "needs_auth" | "authorizing" | "error";
+    error?: string;
+    signedIn: boolean;
+    tools: number;
+  }>;
+}
+
 export interface AgentSessionsResponse {
   items: Array<{
     id: string;
@@ -422,7 +470,34 @@ export interface AgentSessionsResponse {
 export interface AgentSendRequest {
   /** null o ausente = conversación nueva. */
   sessionId?: string | null;
+  /** Puede ir vacío si hay adjuntos. */
   text: string;
+  /** Archivos subidos antes con PUT /v1/agent/upload (como mucho ATTACHMENTS_MAX_COUNT). */
+  attachments?: AgentAttachmentRef[];
+}
+
+/**
+ * Adjuntos del chat del móvil. Primero se sube cada archivo:
+ *   PUT /v1/agent/upload?name=<nombre urlencoded>  cuerpo: bytes crudos (Content-Length obligatorio,
+ *       ≤ ATTACHMENT_MAX_BYTES de shared/attachments.ts) → 200 AgentUploadResponse
+ * El host lo guarda en AGENT_INBOX_DIR («foto (2).jpg» si el nombre ya existe) y devuelve su ruta.
+ * Luego se manda el mensaje con attachments: [{ path }]. Solo se aceptan rutas de esa carpeta.
+ * Los archivos se quedan guardados en el portátil; Lemo puede moverlos a donde pida el usuario.
+ */
+export const AGENT_INBOX_DIR = "~/Lemo/Recibidos";
+
+export interface AgentUploadResponse {
+  /** Ruta absoluta en el portátil. */
+  path: string;
+  /** Nombre final del archivo. */
+  name: string;
+  size: number;
+}
+
+export interface AgentAttachmentRef {
+  path: string;
+  /** Tipo MIME que dio el móvil (si no, se deduce de la extensión). */
+  mime?: string;
 }
 
 export interface AgentSendResponse {

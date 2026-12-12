@@ -1,6 +1,6 @@
 import type { AssistantEvent, CharacterState, HostStatus, PublicSettings, WindowEvent } from "../shared/types";
 import { CallController } from "./call";
-import { Character } from "./character";
+import { Character, setCustomExpressions } from "./character";
 import { ChatPanel } from "./chat";
 import { SettingsPanel } from "./settings";
 import { Dictation, SttHolder } from "./dictation";
@@ -35,6 +35,8 @@ function speakReply(text: string, s: PublicSettings): void {
 setSpeechListener({
   onStart: () => setCharState("talking"),
   onWord: (word, rate) => character.sayWord(word, rate),
+  // Los emojis cambian la cara cuando la voz llega a ellos.
+  onText: (text) => character.cueSpeech(text),
   onEnd: () => {
     if (charState === "talking") setCharState("idle");
   },
@@ -55,6 +57,7 @@ const chat = new ChatPanel(stage, {
     cancelSpeech();
     // Al enviar, lo dictado hasta ahora ya está en el mensaje: se corta lo que se estaba diciendo.
     dictation.abort();
+    character.resetReply();
     setCharState("thinking");
   },
   onStop: () => {
@@ -192,6 +195,7 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       break;
     case "text_delta":
       chat.appendDelta(e.text);
+      character.cueStream(e.text);
       break;
     case "progress":
       chat.setStatus(e.text);
@@ -201,6 +205,8 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       break;
     case "message_done":
       chat.finishMessage(e.text);
+      // En una llamada la respuesta se lee siempre; si no, solo con la lectura activada.
+      character.reactToReply(e.text, call.isActive() || settings?.voice === true);
       chat.setStatus(null);
       chat.setBusy(false);
       // En una llamada la respuesta se lee siempre (aunque la lectura esté desactivada) y no dos veces.
@@ -225,11 +231,18 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       break;
     case "conversation_reset":
       cancelSpeech();
+      character.resetReply();
       chat.reset(e.reason);
       call.onConversationReset();
       break;
     case "notice":
       chat.showNotice(e.text);
+      break;
+    case "expressions":
+      setCustomExpressions(e.list);
+      break;
+    case "expression_preview":
+      character.previewExpression(e.name);
       break;
     case "error":
       chat.showError(e.message);
@@ -307,6 +320,7 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
 
 async function init(): Promise<void> {
   character.restorePosition();
+  window.lemo.getExpressions().then(setCustomExpressions, () => undefined);
   try {
     settings = await window.lemo.getSettings();
     chat.showWelcome(settings);

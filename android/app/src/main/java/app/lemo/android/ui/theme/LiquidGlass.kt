@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
@@ -88,6 +89,12 @@ data class GlassLook(
     val tint: Color,
     val lift: Float,
     val rim: Float,
+    /** Colores del canto (arriba y abajo) y su grosor en px. */
+    val rimTop: Color,
+    val rimBottom: Color,
+    val edgeW: Float,
+    /** Solo el borde de abajo (barras pegadas al borde de la pantalla). */
+    val bottomOnly: Boolean = false,
 )
 
 internal fun Shape.toGlassShape(size: Size, scope: DrawScope, at: Offset = Offset.Zero): GlassShape {
@@ -118,6 +125,10 @@ uniform float bevel;        // ancho del canto curvo (px)
 uniform float4 tint;        // tinte (alfa = cuánto)
 uniform float lift;         // aclarado del interior
 uniform float rim;          // fuerza del brillo del canto
+uniform float4 rimTop;      // color del canto arriba
+uniform float4 rimBottom;   // color del canto abajo
+uniform float edgeW;        // grosor de la línea del canto (px)
+uniform float bottomOnly;   // 1: solo se ve el borde de abajo
 
 float sdBox(float2 p, float4 r4, float4 radii) {
     float2 c = (r4.xy + r4.zw) * 0.5;
@@ -146,6 +157,13 @@ half4 main(float2 coord) {
     float cover = clamp(0.5 - d, 0.0, 1.0);
     if (cover <= 0.0) return half4(0.0);
 
+    // Interior profundo (casi todos los píxeles): sin lente ni canto, una sola muestra. Es lo que
+    // mantiene barato el cristal grande (cabecera, caja de escribir).
+    if (-d > bevel * 1.7) {
+        float3 inner = mix(content.eval(coord).rgb, tint.rgb, tint.a) + lift;
+        return half4(half3(inner), 1.0);
+    }
+
     // Normal hacia fuera (gradiente del campo de distancias).
     float2 n = float2(sdf(p + float2(1.0, 0.0)) - sdf(p - float2(1.0, 0.0)),
                       sdf(p + float2(0.0, 1.0)) - sdf(p - float2(0.0, 1.0)));
@@ -169,13 +187,22 @@ half4 main(float2 coord) {
     col = mix(col, tint.rgb, tint.a);
     col += lift;
 
-    // Brillo del canto: luz desde arriba a la izquierda y un reflejo más débil abajo a la derecha.
-    float edge = pow(s, 5.0);
+    // El morado no es un borde: es el color que el cristal refleja. Un velo ancho y suave que entra
+    // desde el canto, cuyo tono cambia de violeta (arriba a la izquierda) a orquídea (abajo a la
+    // derecha) y que brilla más donde da la luz, con apenas una línea de brillo en el borde.
     float key = max(dot(n, normalize(float2(-0.55, -0.85))), 0.0);
     float fill = max(dot(n, normalize(float2(0.6, 0.8))), 0.0);
-    col += edge * (key * 0.85 + fill * 0.35 + 0.08) * rim;
-    // Línea fina de luz justo en el borde.
-    col += smoothstep(1.8, 0.0, -d) * 0.18 * rim;
+    // Barras pegadas arriba: sin borde por arriba ni por los lados rectos, solo por abajo y sus esquinas.
+    float side = mix(1.0, smoothstep(0.05, 0.55, n.y), bottomOnly);
+    float lit = (0.30 + 0.70 * max(key, fill * 0.8)) * side;
+    float tone = clamp(0.5 - 0.5 * dot(n, normalize(float2(-0.6, -0.8))), 0.0, 1.0);
+    float3 rimCol = mix(rimTop.rgb, rimBottom.rgb, smoothstep(0.1, 0.9, tone));
+    float reach = clamp(1.0 - (-d) / (bevel * 1.7), 0.0, 1.0);
+    float veil = pow(reach, 2.4) * lit * rim;
+    // Más el borde de antes: una línea de color algo más firme, en el mismo degradado violeta → orquídea.
+    float line = smoothstep(edgeW, 0.0, -d) * (0.55 + 0.45 * lit) * rim;
+    col = mix(col, rimCol, clamp(veil * 0.42 + line * 0.9, 0.0, 0.92));
+    col += pow(s, 5.0) * key * 0.12 * rim * side;   // un toque de brillo blanco
 
     return half4(half3(col * cover), half(cover));
 }
@@ -185,7 +212,18 @@ half4 main(float2 coord) {
 private class LensRenderer {
     private val shader = RuntimeShader(LENS_SHADER)
 
+    private var key: List<Any?>? = null
+    private var cached: androidx.compose.ui.graphics.RenderEffect? = null
+
+    /** El efecto solo depende de la forma y el aspecto, no de dónde está en pantalla: se reutiliza. */
     fun effect(origin: Offset, a: GlassShape, b: GlassShape?, smoothK: Float, look: GlassLook): androidx.compose.ui.graphics.RenderEffect {
+        val k = listOf(origin, a, b, smoothK, look)
+        cached?.let { if (k == key) return it }
+        key = k
+        return build(origin, a, b, smoothK, look).also { cached = it }
+    }
+
+    private fun build(origin: Offset, a: GlassShape, b: GlassShape?, smoothK: Float, look: GlassLook): androidx.compose.ui.graphics.RenderEffect {
         shader.setFloatUniform("origin", origin.x, origin.y)
         shader.setFloatUniform("rectA", a.rect.left, a.rect.top, a.rect.right, a.rect.bottom)
         shader.setFloatUniform("radiiA", a.topLeft, a.topRight, a.bottomRight, a.bottomLeft)
@@ -199,6 +237,10 @@ private class LensRenderer {
         shader.setFloatUniform("tint", look.tint.red, look.tint.green, look.tint.blue, look.tint.alpha)
         shader.setFloatUniform("lift", look.lift)
         shader.setFloatUniform("rim", look.rim)
+        shader.setFloatUniform("rimTop", look.rimTop.red, look.rimTop.green, look.rimTop.blue, 1f)
+        shader.setFloatUniform("rimBottom", look.rimBottom.red, look.rimBottom.green, look.rimBottom.blue, 1f)
+        shader.setFloatUniform("edgeW", look.edgeW)
+        shader.setFloatUniform("bottomOnly", if (look.bottomOnly) 1f else 0f)
         val lens = RenderEffect.createRuntimeShaderEffect(shader, "content")
         val effect = if (look.blur > 0.5f) {
             // Primero difumina, después dobla: createChainEffect(exterior, interior).
@@ -209,6 +251,12 @@ private class LensRenderer {
         return effect.asComposeRenderEffect()
     }
 }
+
+/** La lente se calcula a media resolución y se amplía: es la mitad de ancho y de alto, un cuarto de píxeles. */
+private const val LENS_SCALE = 0.5f
+
+private fun GlassShape.scaled(k: Float) =
+    GlassShape(Rect(rect.left * k, rect.top * k, rect.right * k, rect.bottom * k), topLeft * k, topRight * k, bottomRight * k, bottomLeft * k)
 
 /** Pinta en `layer` lo que hay detrás de este elemento y lo hace pasar por la lente. */
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
@@ -222,22 +270,30 @@ private fun DrawScope.drawLens(
     smoothK: Float,
     look: GlassLook,
 ) {
+    val k = LENS_SCALE
     // Área grabada: la caja de las formas más un margen para que la lente y el difuminado tengan de dónde tirar.
     val box = if (b == null) a.rect else Rect(minOf(a.rect.left, b.rect.left), minOf(a.rect.top, b.rect.top), maxOf(a.rect.right, b.rect.right), maxOf(a.rect.bottom, b.rect.bottom))
     val pad = ceil(look.depth + look.blur * 2f + 4f)
     val left = (box.left - pad).toInt()
     val top = (box.top - pad).toInt()
-    val w = (box.width + pad * 2).toInt().coerceAtLeast(1)
-    val h = (box.height + pad * 2).toInt().coerceAtLeast(1)
+    val w = ((box.width + pad * 2) * k).toInt().coerceAtLeast(1)
+    val h = ((box.height + pad * 2) * k).toInt().coerceAtLeast(1)
     layer.record(IntSize(w, h)) {
-        for (s in sources) {
-            val src = s.layer ?: continue
-            val o = s.origin()
-            translate(o.x - me.x - left, o.y - me.y - top) { drawLayer(src) }
+        scale(k, k, pivot = Offset.Zero) {
+            for (s in sources) {
+                val src = s.layer ?: continue
+                val o = s.origin()
+                translate(o.x - me.x - left, o.y - me.y - top) { drawLayer(src) }
+            }
         }
     }
     layer.topLeft = IntOffset(left, top)
-    layer.renderEffect = renderer.effect(Offset(left.toFloat(), top.toFloat()), a, b, smoothK, look)
+    layer.pivotOffset = Offset.Zero
+    layer.scaleX = 1f / k
+    layer.scaleY = 1f / k
+    val small = look.copy(depth = look.depth * k, bevel = look.bevel * k, blur = look.blur * k, edgeW = look.edgeW * k)
+    val effect = renderer.effect(Offset(left * k, top * k), a.scaled(k), b?.scaled(k), smoothK * k, small)
+    if (layer.renderEffect !== effect) layer.renderEffect = effect
     drawLayer(layer)
 }
 
@@ -248,17 +304,20 @@ fun liquidLook(strong: Boolean, tint: Color?): GlassLook {
     val dark = g === DarkGlass
     val density = LocalDensity.current.density
     val base = when {
-        tint != null -> tint.copy(alpha = (tint.alpha * 0.7f).coerceIn(0.22f, 0.6f))
-        strong -> if (dark) Color(0xFF1A1033).copy(alpha = 0.5f) else Color.White.copy(alpha = 0.5f)
-        else -> if (dark) Color(0xFF2A1B4D).copy(alpha = 0.16f) else Color.White.copy(alpha = 0.28f)
+        tint != null -> tint.copy(alpha = (tint.alpha * 0.7f).coerceIn(0.1f, 0.6f))
+        strong -> if (dark) Color(0xFF1B1B21).copy(alpha = 0.62f) else Color.White.copy(alpha = 0.66f)
+        else -> if (dark) Color(0xFF2A2A31).copy(alpha = 0.16f) else Color.White.copy(alpha = 0.34f)
     }
     return GlassLook(
         depth = 12f * density,
         bevel = 14f * density,
-        blur = (if (strong) 10f else 2.5f) * density,
+        blur = (if (strong) 3f else 1.5f) * density,
         tint = base,
         lift = if (dark) 0.025f else 0.035f,
-        rim = if (dark) 0.7f else 0.9f,
+        rim = if (dark) 0.8f else 1.0f,
+        rimTop = g.accentStart,
+        rimBottom = g.accentEnd,
+        edgeW = 2.0f * density,
     )
 }
 

@@ -124,6 +124,9 @@ export class SttHolder {
       }
       try {
         await prepareWhisper(model, (p) => {
+          // Con el modelo ya en caché, transformers.js también emite "download"/"progress" mientras lo lee
+          // de la caché: no es una descarga, así que basta con el "Preparando Whisper…" del temporizador.
+          if (downloaded) return;
           if (p.phase === "download") onStatus(`Descargando Whisper (${label})…${percent(p.fraction)}`);
           else if (p.phase === "load") onStatus("Preparando Whisper…");
         });

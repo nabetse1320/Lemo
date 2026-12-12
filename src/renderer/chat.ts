@@ -1,4 +1,5 @@
 import { renderMarkdown } from "./markdown";
+import { ATTACH_ICON, AttachmentTray, sentAttachmentsRow } from "./attachments";
 import { SettingsPanel, type SettingsTab } from "./settings";
 import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
@@ -178,6 +179,9 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly sendBtn: HTMLButtonElement;
   private readonly stopBtn: HTMLButtonElement;
   private readonly micBtn: HTMLButtonElement;
+  /** Clip para adjuntar archivos y la bandeja con los pendientes de enviar. */
+  private readonly attachBtn: HTMLButtonElement;
+  private readonly tray: AttachmentTray;
   private readonly callBtn: HTMLButtonElement;
   /** «Tomar el control del portátil»: solo visible con un host emparejado. */
   private readonly desktopBtn: HTMLButtonElement;
@@ -349,7 +353,14 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.stopBtn.setAttribute("aria-label", "Detener");
     this.stopBtn.innerHTML = STOP_ICON;
     this.stopBtn.hidden = true;
-    row.append(this.input, this.micBtn, this.sendBtn, this.stopBtn);
+    this.tray = new AttachmentTray(() => this.scheduleUpdate());
+    this.attachBtn = make("button", "mic-btn attach-btn interactive");
+    this.attachBtn.type = "button";
+    this.attachBtn.title = "Adjuntar archivos (también puedes arrastrarlos o pegarlos)";
+    this.attachBtn.setAttribute("aria-label", "Adjuntar archivos");
+    this.attachBtn.innerHTML = ATTACH_ICON;
+    this.attachBtn.addEventListener("click", () => this.tray.openPicker());
+    row.append(this.input, this.attachBtn, this.micBtn, this.sendBtn, this.stopBtn);
     // Cristal líquido: la caja (con el micrófono) y el botón de enviar o detener son una sola gota
     // que dobla los mensajes que pasan por debajo.
     new LiquidLens(
@@ -390,7 +401,33 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.screenThumb.addEventListener("click", () => window.lemo.openScreenViewer());
     screenOpen.addEventListener("click", () => window.lemo.openScreenViewer());
 
-    this.mainView.append(this.callBar, this.screenPreview, this.list, this.statusEl, this.approvalEl, row);
+    this.mainView.append(this.callBar, this.screenPreview, this.list, this.statusEl, this.approvalEl, this.tray.el, row);
+
+    // Arrastrar archivos al chat o pegarlos en la caja los adjunta. Fuera del chat, soltar un archivo
+    // no hace nada (Electron abriría el archivo en la ventana).
+    document.addEventListener("dragover", (e) => e.preventDefault());
+    document.addEventListener("drop", (e) => e.preventDefault());
+    this.mainView.addEventListener("dragover", (e) => {
+      if (!e.dataTransfer?.types.includes("Files")) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      this.mainView.classList.add("is-dropping");
+    });
+    this.mainView.addEventListener("dragleave", (e) => {
+      if (e.target === this.mainView) this.mainView.classList.remove("is-dropping");
+    });
+    this.mainView.addEventListener("drop", (e) => {
+      e.preventDefault();
+      this.mainView.classList.remove("is-dropping");
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length > 0) this.tray.add(files);
+    });
+    this.input.addEventListener("paste", (e) => {
+      const files = Array.from(e.clipboardData?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      this.tray.add(files);
+    });
 
     this.settings = new SettingsPanel({
       onClose: () => this.hideSettings(),
@@ -713,6 +750,7 @@ export class ChatPanel implements VoiceUi, CallUi {
 
   /** Muestra el proveedor y modelo activos bajo el nombre de Lemo. */
   updateActive(s: PublicSettings): void {
+    this.tray.setSettings(s);
     const info = getProvider(s.provider);
     const model = s.providers[s.provider].model.trim();
     const name = shortProviderLabel(info);
@@ -1094,14 +1132,30 @@ export class ChatPanel implements VoiceUi, CallUi {
 
   private send(): void {
     const text = this.input.value.trim();
-    if (!text || this.busy) return;
-    this.appendMessage("user").textContent = text;
+    if ((!text && this.tray.count === 0) || this.busy) return;
+    const body = this.appendMessage("user");
+    body.textContent = text;
     this.input.value = "";
     this.autoGrow();
     this.setBusy(true);
     this.setStatus(null);
-    window.lemo.sendMessage(text);
-    this.hooks.onSend();
+    if (this.tray.count === 0) {
+      window.lemo.sendMessage(text);
+      this.hooks.onSend();
+      return;
+    }
+    this.tray
+      .take((f) => window.lemo.pathForFile(f))
+      .then(({ attachments, chips }) => {
+        body.append(sentAttachmentsRow(chips));
+        this.scrollToEnd();
+        window.lemo.sendMessage(text, { attachments });
+        this.hooks.onSend();
+      })
+      .catch((err: unknown) => {
+        this.setBusy(false);
+        this.appendMessage("error").textContent = `No pude leer los adjuntos: ${cleanErrorText(err)}`;
+      });
   }
 
   private stop(): void {
