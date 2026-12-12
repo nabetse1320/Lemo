@@ -8,7 +8,8 @@ import { normalizeTurns } from "../sessions/turns";
 import type { McpToolset } from "../mcp/toolset";
 import type { EngineDeps, IAssistant } from "./types";
 import { computeContextUsage, type ToolSpec } from "../context/usage";
-import { contextWindow } from "../context/window";
+import { contextWindow, rememberWindow } from "../context/window";
+import { HistoryCompactor, estimateTokens } from "../context/compact";
 import {
   MEMORY_TOOL_DESCRIPTION,
   MEMORY_TOOL_NAME,
@@ -105,6 +106,8 @@ export class ResponsesAssistant implements IAssistant {
   private clientKey = "";
   /** Instrucciones y herramientas de la última petición, para el uso de contexto. */
   private lastRequest: { system: string; tools: ToolSpec[] } | null = null;
+  /** Resume el historial al acercarse al límite de contexto (ver context/compact.ts). */
+  private readonly compactor = new HistoryCompactor<InputItem>((e) => this.deps.emit(e));
   private abort: AbortController | null = null;
   private _busy = false;
 
@@ -190,6 +193,7 @@ export class ResponsesAssistant implements IAssistant {
       const config = settings.providers[this.provider];
       const prepared = prepareAttachments(attachments, this.provider, config.model, config.vision);
       for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+      this.compactor.beginTurn(history.length);
       history.push({ role: "user", content: responsesContent(text, prepared) });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
       ctx.mcp = this.mcp;
@@ -232,6 +236,7 @@ export class ResponsesAssistant implements IAssistant {
     this.stop();
     // Se reemplaza el array (no se vacía) para que una petición en curso no escriba en la nueva conversación.
     this.items = [];
+    this.compactor.reset();
     this.memorySection = "";
     this.webSearchActive = false;
     this.handsActive = false;
@@ -270,6 +275,7 @@ export class ResponsesAssistant implements IAssistant {
   loadHistory(turns: readonly SessionTurn[]): void {
     this.stop();
     // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
+    this.compactor.reset();
     this.items = normalizeTurns(turns).map(
       (t): InputItem =>
         t.role === "user"
@@ -325,7 +331,7 @@ export class ResponsesAssistant implements IAssistant {
 
       const client = await this.clientFor(label);
       keepRecentResponseImages(history);
-      const turn = await this.streamTurn(client, settings, history, signal);
+      const turn = await this.fitTurn(client, settings, history, signal);
 
       // Solo texto visible y llamadas: nunca se devuelven elementos de razonamiento.
       if (turn.text) history.push({ role: "assistant", content: turn.text });
@@ -363,6 +369,36 @@ export class ResponsesAssistant implements IAssistant {
 
     this.deps.emit({ type: "error", message: "Llegué al límite de pasos para esta tarea." });
     this.setState("error");
+  }
+
+  /** Un turno que cabe en el contexto: resume el historial antes si hace falta (o si el servidor lo rechaza). */
+  private fitTurn(client: OpenAI, settings: Settings, history: InputItem[], signal: AbortSignal): Promise<StreamedTurn> {
+    const model = settings.providers[this.provider].model.trim();
+    return this.compactor.guard(history, {
+      signal,
+      window: async () => (await contextWindow(this.provider, model)).tokens,
+      estimate: () => estimateTokens([this.lastRequest?.system, this.lastRequest?.tools, history]),
+      onWindow: (tokens) => rememberWindow(this.provider, model, tokens),
+      complete: async (system, user, sig) => {
+        // En streaming y sin max_output_tokens: el plan de ChatGPT no acepta otra cosa.
+        const stream = await client.responses.create(
+          {
+            model,
+            instructions: system,
+            input: [{ role: "user", content: [{ type: "input_text", text: user }] }],
+            stream: true,
+            store: false,
+          },
+          { signal: sig },
+        );
+        let text = "";
+        for await (const event of stream) {
+          if (event.type === "response.output_text.delta") text += event.delta;
+        }
+        return text;
+      },
+      request: () => this.streamTurn(client, settings, history, signal),
+    });
   }
 
   /** Un turno con reintento sin parámetros de razonamiento si el proveedor los rechaza. */
@@ -507,7 +543,8 @@ export class ResponsesAssistant implements IAssistant {
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.mcp ? `\n\n${this.mcp.section}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "") +
-      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "");
+      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "") +
+      this.compactor.section();
 
     this.lastRequest = {
       system: instructions,

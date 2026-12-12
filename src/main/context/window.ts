@@ -13,6 +13,11 @@ export interface ContextWindow {
 const TIMEOUT_MS = 6000;
 /** Si la consulta falla, se vuelve a intentar pasado este tiempo. */
 const RETRY_MS = 10 * 60_000;
+/**
+ * Un valor conocido se vuelve a preguntar pasado este tiempo: un servidor local (llama.cpp, Basalt…)
+ * puede reiniciarse con otra ventana sin que cambie el nombre del modelo.
+ */
+const KNOWN_TTL_MS = 5 * 60_000;
 const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models";
 
 const cache = new Map<string, { value: ContextWindow; until: number }>();
@@ -42,11 +47,16 @@ export function contextWindow(provider: ProviderId, model: string, source: Windo
       asked = undefined;
     }
     const value: ContextWindow = asked && asked > 0 ? { tokens: asked, known: true } : { tokens: guessWindow(model), known: false };
-    cache.set(key, { value, until: value.known ? Number.POSITIVE_INFINITY : Date.now() + RETRY_MS });
+    cache.set(key, { value, until: Date.now() + (value.known ? KNOWN_TTL_MS : RETRY_MS) });
     return value;
   })().finally(() => inflight.delete(key));
   inflight.set(key, run);
   return run;
+}
+
+/** Guarda la ventana que dijo el propio servidor (p. ej. en un error de contexto). */
+export function rememberWindow(provider: ProviderId, model: string, tokens: number): void {
+  cache.set(`${provider}\n${model}`, { value: { tokens, known: true }, until: Date.now() + KNOWN_TTL_MS });
 }
 
 async function askProvider(provider: ProviderId, model: string, source: WindowSource): Promise<number | undefined> {

@@ -38,7 +38,8 @@ import { SYSTEM_PROMPT } from "./prompt";
 import { claudeContent, prepareAttachments, type EngineAttachment } from "../providers/attachments";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
 import { computeContextUsage, type ToolSpec } from "../context/usage";
-import { contextWindow } from "../context/window";
+import { contextWindow, rememberWindow } from "../context/window";
+import { HistoryCompactor, SUMMARY_MAX_TOKENS, estimateTokens } from "../context/compact";
 
 type BetaMessageParam = Anthropic.Beta.BetaMessageParam;
 type BetaMessage = Anthropic.Beta.BetaMessage;
@@ -100,6 +101,8 @@ export class Assistant implements IAssistant {
   private containerId: string | undefined = undefined;
   /** Prompt de sistema y herramientas de la última petición, para el uso de contexto. */
   private lastRequest: { instructions: string; memory: string; mcp: string; tools: ToolSpec[] } | null = null;
+  /** Resume el historial al acercarse al límite de contexto (ver context/compact.ts). */
+  private readonly compactor = new HistoryCompactor<BetaMessageParam>((e) => this.deps.emit(e));
   private client: Anthropic | null = null;
   private clientKey: string | undefined = undefined;
   private abort: AbortController | null = null;
@@ -187,6 +190,7 @@ export class Assistant implements IAssistant {
       }
       const prepared = prepareAttachments(attachments, "anthropic", model, settings.providers.anthropic.vision);
       for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+      this.compactor.beginTurn(history.length);
       history.push({ role: "user", content: claudeContent(text, prepared) });
       this.setState("thinking");
 
@@ -272,6 +276,7 @@ export class Assistant implements IAssistant {
     this.mcp = null;
     this.mcpPending = false;
     this.containerId = undefined;
+    this.compactor.reset();
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
@@ -279,6 +284,7 @@ export class Assistant implements IAssistant {
   loadHistory(turns: readonly SessionTurn[]): void {
     this.stop();
     // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
+    this.compactor.reset();
     this.messages = normalizeTurns(turns).map(
       (t): BetaMessageParam => ({ role: t.role, content: t.text }),
     );
@@ -341,7 +347,7 @@ export class Assistant implements IAssistant {
     for (let i = 0; i < MAX_ITERATIONS; i++) {
       if (signal.aborted) return;
 
-      const msg = await this.streamTurn(client, settings, model, history, signal);
+      const msg = await this.fitTurn(client, settings, model, history, signal);
       if (msg.container?.id) this.containerId = msg.container.id;
       // Se añade tal cual llega (incluidos bloques de thinking): el historial es append-only.
       history.push({ role: "assistant", content: msg.content });
@@ -397,6 +403,30 @@ export class Assistant implements IAssistant {
     this.setState("error");
   }
 
+  /** Un turno que cabe en el contexto: resume el historial antes si hace falta (o si la API lo rechaza). */
+  private fitTurn(
+    client: Anthropic,
+    settings: Settings,
+    model: string,
+    history: BetaMessageParam[],
+    signal: AbortSignal,
+  ): Promise<BetaMessage> {
+    return this.compactor.guard(history, {
+      signal,
+      window: async () => (await contextWindow("anthropic", model, { anthropic: client })).tokens,
+      estimate: () => estimateTokens([this.lastRequest?.instructions, this.lastRequest?.tools, history]),
+      onWindow: (tokens) => rememberWindow("anthropic", model, tokens),
+      complete: async (system, user, sig) => {
+        const res = await client.beta.messages.create(
+          { model, max_tokens: SUMMARY_MAX_TOKENS, system, messages: [{ role: "user", content: user }] },
+          { signal: sig },
+        );
+        return res.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+      },
+      request: () => this.streamTurn(client, settings, model, history, signal),
+    });
+  }
+
   private async streamTurn(
     client: Anthropic,
     settings: Settings,
@@ -416,7 +446,8 @@ export class Assistant implements IAssistant {
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.mcp ? `\n\n${this.mcp.section}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "") +
-      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "");
+      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "") +
+      this.compactor.section();
     // Los tools personalizados no llevan toolset_name. cache_control va en la última herramienta.
     const memoryTool: BetaTool = {
       name: MEMORY_TOOL_NAME,

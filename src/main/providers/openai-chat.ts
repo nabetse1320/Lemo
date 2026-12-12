@@ -8,7 +8,8 @@ import { normalizeTurns } from "../sessions/turns";
 import type { McpToolset } from "../mcp/toolset";
 import type { EngineDeps, Credentials, IAssistant } from "./types";
 import { computeContextUsage, type ToolSpec } from "../context/usage";
-import { contextWindow } from "../context/window";
+import { contextWindow, rememberWindow } from "../context/window";
+import { HistoryCompactor, SUMMARY_MAX_TOKENS, estimateTokens } from "../context/compact";
 import {
   MEMORY_TOOL_DESCRIPTION,
   MEMORY_TOOL_NAME,
@@ -131,6 +132,8 @@ export class ChatAssistant implements IAssistant {
   private lastRequest: { system: string; tools: ToolSpec[] } | null = null;
   /** URL base y clave de la conversación, para preguntar la ventana de contexto del modelo. */
   private windowSource: { baseUrl: string; apiKey?: string } | null = null;
+  /** Resume el historial al acercarse al límite de contexto (ver context/compact.ts). */
+  private readonly compactor: HistoryCompactor<ChatMessage>;
 
   // Estado por petición (send).
   private visibleTurns: string[] = [];
@@ -139,7 +142,9 @@ export class ChatAssistant implements IAssistant {
   constructor(
     private readonly deps: EngineDeps,
     private readonly provider: ProviderId,
-  ) {}
+  ) {
+    this.compactor = new HistoryCompactor<ChatMessage>((e) => this.deps.emit(e));
+  }
 
   get busy(): boolean {
     return this._busy;
@@ -216,6 +221,7 @@ export class ChatAssistant implements IAssistant {
       const config = settings.providers[this.provider];
       const prepared = prepareAttachments(attachments, this.provider, config.model, config.vision);
       for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+      this.compactor.beginTurn(history.length);
       history.push({ role: "user", content: chatContent(text, prepared) });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
       ctx.mcp = this.mcp;
@@ -258,6 +264,7 @@ export class ChatAssistant implements IAssistant {
     this.stop();
     // Se reemplaza el array (no se vacía) para que una petición en curso no escriba en la nueva conversación.
     this.messages = [];
+    this.compactor.reset();
     this.memorySection = "";
     this.webSearchActive = false;
     this.handsActive = false;
@@ -293,6 +300,7 @@ export class ChatAssistant implements IAssistant {
   loadHistory(turns: readonly SessionTurn[]): void {
     this.stop();
     // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
+    this.compactor.reset();
     this.messages = normalizeTurns(turns).map(
       (t): ChatMessage => (t.role === "user" ? { role: "user", content: t.text } : { role: "assistant", content: t.text }),
     );
@@ -345,7 +353,7 @@ export class ChatAssistant implements IAssistant {
       if (signal.aborted) return;
 
       keepRecentChatImages(history);
-      const turn = await this.streamTurn(client, settings, history, signal);
+      const turn = await this.fitTurn(client, settings, history, signal);
 
       // Se añade tal cual llega (con reasoning_content si lo hubo): el historial es append-only.
       const assistant: AssistantParam = { role: "assistant", content: turn.text || null };
@@ -388,6 +396,33 @@ export class ChatAssistant implements IAssistant {
 
     this.deps.emit({ type: "error", message: "Llegué al límite de pasos para esta tarea." });
     this.setState("error");
+  }
+
+  /** Un turno que cabe en el contexto: resume el historial antes si hace falta (o si el servidor lo rechaza). */
+  private fitTurn(client: OpenAI, settings: Settings, history: ChatMessage[], signal: AbortSignal): Promise<StreamedTurn> {
+    const model = settings.providers[this.provider].model.trim();
+    return this.compactor.guard(history, {
+      signal,
+      window: async () => (await contextWindow(this.provider, model, this.windowSource ?? {})).tokens,
+      estimate: () => estimateTokens([this.lastRequest?.system, this.lastRequest?.tools, history]),
+      onWindow: (tokens) => rememberWindow(this.provider, model, tokens),
+      complete: async (system, user, sig) => {
+        const res = await client.chat.completions.create(
+          {
+            model,
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: user },
+            ],
+            max_tokens: SUMMARY_MAX_TOKENS,
+            stream: false,
+          },
+          { signal: sig },
+        );
+        return res.choices[0]?.message?.content ?? "";
+      },
+      request: () => this.streamTurn(client, settings, history, signal),
+    });
   }
 
   /** Un turno con reintento sin parámetros de razonamiento si el proveedor los rechaza. */
@@ -434,7 +469,8 @@ export class ChatAssistant implements IAssistant {
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.mcp ? `\n\n${this.mcp.section}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "") +
-      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "");
+      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "") +
+      this.compactor.section();
     const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
     const chatTools: ChatTool[] = [];
     if (vision) {
