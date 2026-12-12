@@ -3426,3 +3426,154 @@ select {
   outline-offset: -6px;
   border-radius: 16px;
 }
+
+/* ---------- Contexto ocupado (context-meter.ts) ---------- */
+:root {
+  --ctx-system: #8b5cff;
+  --ctx-memory: #d86bff;
+  --ctx-tools: #4f8cff;
+  --ctx-mcp: #1fb5c9;
+  --ctx-messages: #ff7aa8;
+  --ctx-tool_use: #34b785;
+  --ctx-files: #f0a73a;
+  --ctx-thinking: #98a2b3;
+  --ctx-free: rgba(127, 127, 140, 0.2);
+}
+
+.context-btn svg {
+  width: 20px;
+  height: 20px;
+  transform: rotate(-90deg);
+}
+
+.context-ring-track,
+.context-ring-fill {
+  fill: none;
+  stroke-width: 2.6;
+}
+
+.context-ring-track {
+  stroke: var(--ctx-free);
+}
+
+.context-ring-fill {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transition: stroke-dasharray 0.4s ease, stroke 0.2s ease;
+}
+
+.context-btn.is-warn .context-ring-fill {
+  stroke: #f0a73a;
+}
+
+.context-btn.is-full .context-ring-fill {
+  stroke: var(--danger);
+}
+
+.chat-main > .context-panel {
+  flex: none;
+}
+
+.context-panel {
+  margin: 0 10px 6px;
+  padding: 10px 12px;
+  border-radius: 16px;
+  background: linear-gradient(160deg, rgba(167, 123, 255, 0.16), rgba(167, 123, 255, 0.06));
+  border: 1px solid rgba(167, 123, 255, 0.32);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.context-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.context-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.context-summary {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-bar {
+  display: flex;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--ctx-free);
+  margin-bottom: 8px;
+}
+
+.context-seg {
+  height: 100%;
+  min-width: 2px;
+}
+
+.context-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.context-row {
+  display: grid;
+  grid-template-columns: 10px 1fr auto 3.2em;
+  align-items: center;
+  gap: 8px;
+  cursor: default;
+}
+
+.context-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+}
+
+.context-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-tokens,
+.context-pct {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-pct {
+  color: var(--muted);
+}
+
+.context-note {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.ctx-system { background: var(--ctx-system); }
+.ctx-memory { background: var(--ctx-memory); }
+.ctx-tools { background: var(--ctx-tools); }
+.ctx-mcp { background: var(--ctx-mcp); }
+.ctx-messages { background: var(--ctx-messages); }
+.ctx-tool_use { background: var(--ctx-tool_use); }
+.ctx-files { background: var(--ctx-files); }
+.ctx-thinking { background: var(--ctx-thinking); }
+.ctx-free { background: var(--ctx-free); }
+
+/* Con el desglose abierto, los mensajes no pasan por debajo del cristal de la caja. */
+.chat-main:has(> .input-row.liquid):has(> .status-line[hidden]):has(> .approval[hidden]):has(> .context-panel:not([hidden])) > .messages {
+  margin-bottom: 0;
+  padding-bottom: 8px;
+}

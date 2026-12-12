@@ -4,9 +4,10 @@ import { SettingsPanel, type SettingsTab } from "./settings";
 import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
-import type { PublicSettings, ScreenTarget, Session, SharedFile, UpdateStatus } from "../shared/types";
+import type { ContextUsage, PublicSettings, ScreenTarget, Session, SharedFile, UpdateStatus } from "../shared/types";
 import { computePanelPlacement, getLayout } from "./layout";
 import { LiquidLens, shapeOf } from "./liquid";
+import { ContextMeter } from "./context-meter";
 import type { NoticeAction, VoiceUi } from "./dictation";
 import type { CallUi } from "./call";
 
@@ -182,6 +183,8 @@ export class ChatPanel implements VoiceUi, CallUi {
   /** Clip para adjuntar archivos y la bandeja con los pendientes de enviar. */
   private readonly attachBtn: HTMLButtonElement;
   private readonly tray: AttachmentTray;
+  /** Anillo de contexto ocupado y su desglose. */
+  private readonly context: ContextMeter;
   private readonly callBtn: HTMLButtonElement;
   /** «Tomar el control del portátil»: solo visible con un host emparejado. */
   private readonly desktopBtn: HTMLButtonElement;
@@ -360,7 +363,8 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.attachBtn.setAttribute("aria-label", "Adjuntar archivos");
     this.attachBtn.innerHTML = ATTACH_ICON;
     this.attachBtn.addEventListener("click", () => this.tray.openPicker());
-    row.append(this.input, this.attachBtn, this.micBtn, this.sendBtn, this.stopBtn);
+    this.context = new ContextMeter(() => this.scheduleUpdate());
+    row.append(this.input, this.context.button, this.attachBtn, this.micBtn, this.sendBtn, this.stopBtn);
     // Cristal líquido: la caja (con el micrófono) y el botón de enviar o detener son una sola gota
     // que dobla los mensajes que pasan por debajo.
     new LiquidLens(
@@ -401,7 +405,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.screenThumb.addEventListener("click", () => window.lemo.openScreenViewer());
     screenOpen.addEventListener("click", () => window.lemo.openScreenViewer());
 
-    this.mainView.append(this.callBar, this.screenPreview, this.list, this.statusEl, this.approvalEl, this.tray.el, row);
+    this.mainView.append(this.callBar, this.screenPreview, this.list, this.statusEl, this.approvalEl, this.tray.el, this.context.panel, row);
 
     // Arrastrar archivos al chat o pegarlos en la caja los adjunta. Fuera del chat, soltar un archivo
     // no hace nada (Electron abriría el archivo en la ventana).
@@ -743,9 +747,15 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.streamText = "";
     this.dropLocalApprovals();
     this.clearScreenPreview();
+    this.context.clear();
     this.list.replaceChildren(make("div", "msg-note", reason));
     this.setBusy(false);
     this.setStatus(null);
+  }
+
+  /** Contexto ocupado por la conversación tras la última respuesta del modelo. */
+  setContextUsage(usage: ContextUsage): void {
+    this.context.set(usage);
   }
 
   /** Muestra el proveedor y modelo activos bajo el nombre de Lemo. */
@@ -932,6 +942,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.streamText = "";
     this.dropLocalApprovals();
     this.clearScreenPreview();
+    this.context.clear();
     const when = new Intl.DateTimeFormat("es", {
       day: "numeric",
       month: "long",

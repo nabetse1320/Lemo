@@ -37,6 +37,8 @@ import type { McpToolset } from "../mcp/toolset";
 import { SYSTEM_PROMPT } from "./prompt";
 import { claudeContent, prepareAttachments, type EngineAttachment } from "../providers/attachments";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
+import { computeContextUsage, type ToolSpec } from "../context/usage";
+import { contextWindow } from "../context/window";
 
 type BetaMessageParam = Anthropic.Beta.BetaMessageParam;
 type BetaMessage = Anthropic.Beta.BetaMessage;
@@ -96,6 +98,8 @@ export class Assistant implements IAssistant {
    * (búsqueda/lectura web). Se reenvía en las peticiones siguientes de la misma conversación.
    */
   private containerId: string | undefined = undefined;
+  /** Prompt de sistema y herramientas de la última petición, para el uso de contexto. */
+  private lastRequest: { instructions: string; memory: string; mcp: string; tools: ToolSpec[] } | null = null;
   private client: Anthropic | null = null;
   private clientKey: string | undefined = undefined;
   private abort: AbortController | null = null;
@@ -341,6 +345,7 @@ export class Assistant implements IAssistant {
       if (msg.container?.id) this.containerId = msg.container.id;
       // Se añade tal cual llega (incluidos bloques de thinking): el historial es append-only.
       history.push({ role: "assistant", content: msg.content });
+      this.reportUsage(client, model, history, msg.usage);
       if (signal.aborted) return;
 
       let turnText = "";
@@ -467,6 +472,12 @@ export class Assistant implements IAssistant {
     // cache_control va en la última herramienta (la caché cubre todo el bloque de herramientas).
     const lastTool = tools.length - 1;
     tools[lastTool] = { ...tools[lastTool], cache_control: { type: "ephemeral" } };
+    this.lastRequest = {
+      instructions: system,
+      memory: this.memorySection,
+      mcp: this.mcp?.section ?? "",
+      tools: tools.map((tool) => toolSpec(tool, this.mcp)),
+    };
 
     const stream = client.beta.messages.stream(
       {
@@ -732,9 +743,52 @@ export class Assistant implements IAssistant {
     });
   }
 
+  /** Emite el uso de contexto tras una respuesta. No bloquea: la ventana del modelo se pide aparte. */
+  private reportUsage(client: Anthropic, model: string, history: BetaMessageParam[], usage: BetaMessage["usage"] | undefined): void {
+    const request = this.lastRequest;
+    if (!request) return;
+    const input = (usage?.input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0);
+    const actual = usage ? { input, output: usage.output_tokens ?? 0 } : undefined;
+    const snapshot = [...history];
+    void contextWindow("anthropic", model, { anthropic: client }).then((window) => {
+      // Si la conversación cambió mientras tanto (reinicio, otra cargada), no se avisa.
+      if (this.messages !== history) return;
+      this.deps.emit({
+        type: "context_usage",
+        usage: computeContextUsage({
+          model,
+          system: {
+            // El prompt completo menos lo que va en otras categorías.
+            instructions: request.instructions.replace(request.memory, "").replace(request.mcp, ""),
+            memory: request.memory,
+            mcp: request.mcp,
+          },
+          tools: request.tools,
+          history: snapshot,
+          actual,
+          limit: window.tokens,
+          limitKnown: window.known,
+        }),
+      });
+    });
+  }
+
   private setState(state: CharacterState): void {
     this.deps.emit({ type: "state", state });
   }
+}
+
+/** Definición de herramienta para el uso de contexto. Las de servidor de Anthropic, a tanto fijo. */
+function toolSpec(tool: BetaToolUnion, mcp: McpToolset | null): ToolSpec {
+  const t = tool as { name?: string; description?: string; input_schema?: unknown; type?: string };
+  if (t.type === "computer_toolset_20260801") return { name: "computer", fixedTokens: 1500 };
+  if (t.input_schema === undefined) return { name: t.name, fixedTokens: 300 };
+  return {
+    name: t.name,
+    description: t.description,
+    parameters: t.input_schema,
+    mcp: t.name !== undefined && (mcp?.has(t.name) ?? false),
+  };
 }
 
 // ---------------------------------------------------------------------------

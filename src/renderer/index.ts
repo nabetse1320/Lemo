@@ -238,6 +238,9 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
     case "notice":
       chat.showNotice(e.text);
       break;
+    case "context_usage":
+      chat.setContextUsage(e.usage);
+      break;
     case "expressions":
       setCustomExpressions(e.list);
       break;

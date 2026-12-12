@@ -7,6 +7,8 @@ import { getProvider, webSearchMode } from "../../shared/types";
 import { normalizeTurns } from "../sessions/turns";
 import type { McpToolset } from "../mcp/toolset";
 import type { EngineDeps, IAssistant } from "./types";
+import { computeContextUsage, type ToolSpec } from "../context/usage";
+import { contextWindow } from "../context/window";
 import {
   MEMORY_TOOL_DESCRIPTION,
   MEMORY_TOOL_NAME,
@@ -65,6 +67,8 @@ interface StreamedTurn {
   text: string;
   calls: PendingCall[];
   incomplete: boolean;
+  /** Uso que devolvió la API al completar la respuesta. */
+  usage?: { input: number; output: number };
 }
 
 export class ResponsesAssistant implements IAssistant {
@@ -99,6 +103,8 @@ export class ResponsesAssistant implements IAssistant {
   private mcpPending = false;
   private client: OpenAI | null = null;
   private clientKey = "";
+  /** Instrucciones y herramientas de la última petición, para el uso de contexto. */
+  private lastRequest: { system: string; tools: ToolSpec[] } | null = null;
   private abort: AbortController | null = null;
   private _busy = false;
 
@@ -326,6 +332,7 @@ export class ResponsesAssistant implements IAssistant {
       for (const call of turn.calls) {
         history.push({ type: "function_call", call_id: call.call_id, name: call.name, arguments: call.arguments });
       }
+      this.reportUsage(settings, history, turn.usage);
       if (signal.aborted) return;
 
       if (turn.text.trim()) this.visibleTurns.push(turn.text.trim());
@@ -502,6 +509,19 @@ export class ResponsesAssistant implements IAssistant {
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "") +
       (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "");
 
+    this.lastRequest = {
+      system: instructions,
+      tools: tools.map((tool): ToolSpec => {
+        if (tool.type !== "function") return { name: tool.type, fixedTokens: 300 };
+        return {
+          name: tool.name,
+          description: tool.description ?? undefined,
+          parameters: tool.parameters,
+          mcp: this.mcp?.has(tool.name) ?? false,
+        };
+      }),
+    };
+
     // No se envían max_output_tokens, temperature, top_p, truncation, metadata, user ni previous_response_id
     // (el plan de ChatGPT los rechaza). effortParams solo produce el campo de razonamiento.
     const body: ResponsesCreateParams = {
@@ -521,6 +541,7 @@ export class ResponsesAssistant implements IAssistant {
     const calls: PendingCall[] = [];
     let completed = false;
     let incomplete = false;
+    let usage: StreamedTurn["usage"];
     // Búsquedas ya anunciadas (una sola línea de estado por llamada).
     const searchesNoted = new Set<string>();
 
@@ -552,10 +573,12 @@ export class ResponsesAssistant implements IAssistant {
           }
           break;
         case "response.completed":
+          if (event.response.usage) usage = { input: event.response.usage.input_tokens, output: event.response.usage.output_tokens };
           completed = true;
           if (event.response.status === "incomplete") incomplete = true;
           break;
         case "response.incomplete":
+          if (event.response.usage) usage = { input: event.response.usage.input_tokens, output: event.response.usage.output_tokens };
           completed = true;
           incomplete = true;
           break;
@@ -572,7 +595,33 @@ export class ResponsesAssistant implements IAssistant {
     if (!completed) {
       throw new Error("La conexión se cortó antes de terminar la respuesta.");
     }
-    return { text, calls, incomplete };
+    return { text, calls, incomplete, usage };
+  }
+
+  /** Emite el uso de contexto tras una respuesta. No bloquea: la ventana del modelo se pide aparte. */
+  private reportUsage(settings: Settings, history: InputItem[], usage: StreamedTurn["usage"]): void {
+    const request = this.lastRequest;
+    if (!request) return;
+    const model = settings.providers[this.provider].model.trim();
+    const snapshot = [...history];
+    const memory = this.memorySection;
+    const mcp = this.mcp?.section ?? "";
+    void contextWindow(this.provider, model).then((window) => {
+      // Si la conversación cambió mientras tanto (reinicio, otra cargada), no se avisa.
+      if (this.items !== history) return;
+      this.deps.emit({
+        type: "context_usage",
+        usage: computeContextUsage({
+          model,
+          system: { instructions: request.system.replace(memory, "").replace(mcp, ""), memory, mcp },
+          tools: request.tools,
+          history: snapshot,
+          actual: usage && usage.input > 0 ? usage : undefined,
+          limit: window.tokens,
+          limitKnown: window.known,
+        }),
+      });
+    });
   }
 
   private setState(state: CharacterState): void {

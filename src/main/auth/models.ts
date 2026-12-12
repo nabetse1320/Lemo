@@ -1,7 +1,14 @@
 // Lista los modelos disponibles de cada proveedor con las credenciales guardadas.
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
-import { getProvider, type ModelInfo, type ProviderId, type Settings } from "../../shared/types";
+import {
+  getProvider,
+  normalizeApiBaseUrl,
+  type ModelInfo,
+  type ModelListDraft,
+  type ProviderId,
+  type Settings,
+} from "../../shared/types";
 import { getChatGPTAccessToken } from "./oauth-chatgpt";
 import type { ISecretStore } from "./types";
 
@@ -41,8 +48,10 @@ export async function listModels(
   provider: ProviderId,
   store: ISecretStore,
   settings: Settings,
+  draft: ModelListDraft = {},
 ): Promise<ModelInfo[]> {
-  const key = store.get().apiKeys[provider]?.trim() ?? "";
+  // Lo escrito en el formulario (sin guardar) manda; si no llega, se usa lo guardado.
+  const key = draft.apiKey?.trim() || (store.get().apiKeys[provider]?.trim() ?? "");
 
   switch (provider) {
     case "anthropic":
@@ -66,10 +75,10 @@ export async function listModels(
     case "custom": {
       const baseUrl =
         provider === "ollama" || provider === "custom"
-          ? settings.providers[provider].baseUrl.trim()
+          ? normalizeApiBaseUrl(draft.baseUrl?.trim() || settings.providers[provider].baseUrl)
           : getProvider(provider).baseUrl;
-      if (!baseUrl) throw new Error("Indica la URL base del proveedor en Ajustes (⚙).");
-      return guard(() => listCompatible(provider, baseUrl, key || "no-key"));
+      if (!baseUrl) throw new Error("Escribe la URL de la API (p. ej. http://127.0.0.1:8080/v1).");
+      return guard(() => listCompatible(provider, baseUrl, key));
     }
   }
 }
@@ -161,13 +170,24 @@ function deepseekVision(id: string): boolean | undefined {
   return undefined;
 }
 
+/** `GET {base}/models` en formato OpenAI (`data[].id`). Sin clave no se manda `Authorization`. */
 async function listCompatible(provider: ProviderId, baseUrl: string, key: string): Promise<ModelInfo[]> {
-  const client = new OpenAI({ apiKey: key, baseURL: baseUrl, timeout: TIMEOUT_MS, maxRetries: 0 });
+  const headers: Record<string, string> = key ? { Authorization: `Bearer ${key}` } : {};
+  const json = await fetchJson(`${baseUrl.replace(/\/+$/, "")}/models`, headers);
+  if (!isRecord(json) || !Array.isArray(json.data)) throw new Error("respuesta inesperada del servidor.");
+
   const isGemini = provider === "gemini";
-  const models = (await listIds(client)).map((raw) => {
+  const models: ModelInfo[] = [];
+  for (const m of json.data) {
+    const raw = isRecord(m) ? str(m.id) : undefined;
+    if (!raw) continue;
     const id = isGemini ? raw.replace(/^models\//, "") : raw;
-    return model(id, id, VISION_HINT.test(id) ? true : undefined);
-  });
+    // Algunos servidores (OpenRouter, Basalt…) dicen qué entradas acepta el modelo.
+    const arch = isRecord(m) && isRecord(m.architecture) ? m.architecture : undefined;
+    const modalities = stringList(arch?.input_modalities);
+    const vision = modalities.length > 0 ? modalities.includes("image") : VISION_HINT.test(id) ? true : undefined;
+    models.push(model(id, str((m as Raw).name) ?? id, vision));
+  }
   models.sort((a, b) => a.id.localeCompare(b.id));
   return models;
 }

@@ -1,7 +1,7 @@
 // Helpers compartidos por los motores OpenAI-compatibles (Chat Completions y Responses).
 import OpenAI from "openai";
 import type { Effort, EffortStyle, ProviderId, Settings } from "../../shared/types";
-import { getProvider } from "../../shared/types";
+import { getProvider, normalizeApiBaseUrl } from "../../shared/types";
 import type { ToolOutput } from "../computer/types";
 import { READ_ONLY_ACTIONS } from "../computer/types";
 import { HANDS_TOOL_NAMES } from "../hands/types";
@@ -285,7 +285,7 @@ export function keepRecentResponseImages(items: OpenAI.Responses.ResponseInputIt
 /** URL base de la API: Ajustes para ollama/custom; si no, la del proveedor. */
 export function resolveBaseUrl(provider: ProviderId, settings: Settings): string {
   if (provider === "ollama" || provider === "custom") {
-    const url = settings.providers[provider].baseUrl.trim();
+    const url = normalizeApiBaseUrl(settings.providers[provider].baseUrl);
     if (!url) throw new Error("Configura la URL de la API en Ajustes.");
     return url;
   }

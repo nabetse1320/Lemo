@@ -2026,7 +2026,11 @@ export class SettingsPanel {
     this.setModelStatus("Cargando…", false);
     this.renderMenu();
     try {
-      const models = await window.lemo.listModels(provider);
+      // Lo escrito y aún sin guardar (URL y clave) se usa para listar; vacío = lo guardado.
+      const draft = hasBaseUrlField(provider)
+        ? { baseUrl: this.baseUrlInput.value.trim(), apiKey: this.keyInput.value.trim() }
+        : { apiKey: this.keyInput.value.trim() };
+      const models = await window.lemo.listModels(provider, draft);
       this.modelCache.set(provider, models);
       if (provider === this.selected) {
         this.setModelStatus(
@@ -2872,7 +2876,13 @@ export class SettingsPanel {
     const info = getProvider(this.selected);
     const cfg = this.drafts[this.selected];
     if (!cfg.model) {
-      this.failSave("Elige o escribe un modelo.", "ia", this.modelInput);
+      this.failSave(
+        hasBaseUrlField(info.id)
+          ? "Falta el modelo: pulsa Actualizar para cargar la lista o escribe su id."
+          : "Elige o escribe un modelo.",
+        "ia",
+        this.modelInput,
+      );
       return;
     }
     if (hasBaseUrlField(info.id) && !/^https?:\/\//i.test(cfg.baseUrl)) {

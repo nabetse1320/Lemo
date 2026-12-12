@@ -7,6 +7,8 @@ import { getProvider, webSearchMode } from "../../shared/types";
 import { normalizeTurns } from "../sessions/turns";
 import type { McpToolset } from "../mcp/toolset";
 import type { EngineDeps, Credentials, IAssistant } from "./types";
+import { computeContextUsage, type ToolSpec } from "../context/usage";
+import { contextWindow } from "../context/window";
 import {
   MEMORY_TOOL_DESCRIPTION,
   MEMORY_TOOL_NAME,
@@ -83,6 +85,8 @@ interface StreamedTurn {
   reasoning: string;
   toolCalls: ComputerCall[];
   finishReason: string | null;
+  /** Uso que devolvió la API (stream_options.include_usage), si lo dio. */
+  usage?: { input: number; output: number };
 }
 
 export class ChatAssistant implements IAssistant {
@@ -121,6 +125,12 @@ export class ChatAssistant implements IAssistant {
 
   /** Tras un rechazo por parámetros de razonamiento, no se vuelven a enviar. */
   private omitEffort = false;
+  /** Tras un rechazo de stream_options (servidores antiguos), no se vuelve a pedir el uso. */
+  private omitUsage = false;
+  /** Prompt de sistema y herramientas de la última petición, para el uso de contexto. */
+  private lastRequest: { system: string; tools: ToolSpec[] } | null = null;
+  /** URL base y clave de la conversación, para preguntar la ventana de contexto del modelo. */
+  private windowSource: { baseUrl: string; apiKey?: string } | null = null;
 
   // Estado por petición (send).
   private visibleTurns: string[] = [];
@@ -168,7 +178,9 @@ export class ChatAssistant implements IAssistant {
       }
 
       const creds = await this.deps.getCredentials(this.provider);
-      const client = this.getClient(creds, resolveBaseUrl(this.provider, settings));
+      const baseUrl = resolveBaseUrl(this.provider, settings);
+      const client = this.getClient(creds, baseUrl);
+      this.windowSource = { baseUrl, apiKey: creds.apiKey ?? creds.accessToken };
 
       // Se captura la referencia: si reset() se llama durante la petición,
       // esta lista queda desconectada y no contamina la nueva conversación.
@@ -348,6 +360,7 @@ export class ChatAssistant implements IAssistant {
       }
       if (turn.reasoning) assistant.reasoning_content = turn.reasoning;
       history.push(assistant);
+      this.reportUsage(settings, history, turn.usage);
       if (signal.aborted) return;
 
       if (turn.text.trim()) this.visibleTurns.push(turn.text.trim());
@@ -391,6 +404,10 @@ export class ChatAssistant implements IAssistant {
     try {
       return await this.streamOnce(client, settings, history, effort, signal);
     } catch (err) {
+      if (!this.omitUsage && !signal.aborted && isStreamOptionsRejection(err)) {
+        this.omitUsage = true;
+        return this.streamTurn(client, settings, history, signal);
+      }
       if (sentEffort && !signal.aborted && isReasoningRejection(err)) {
         this.omitEffort = true;
         return this.streamOnce(client, settings, history, {}, signal);
@@ -518,6 +535,18 @@ export class ChatAssistant implements IAssistant {
       }
     }
     const tools: ChatTool[] | undefined = chatTools.length > 0 ? chatTools : undefined;
+    this.lastRequest = {
+      system,
+      tools: chatTools.map((tool): ToolSpec => {
+        const fn = tool.type === "function" ? tool.function : undefined;
+        return {
+          name: fn?.name,
+          description: fn?.description,
+          parameters: fn?.parameters,
+          mcp: fn !== undefined && (this.mcp?.has(fn.name) ?? false),
+        };
+      }),
+    };
 
     // effortParams solo produce campos válidos para este estilo; el cast evita tipar cada proveedor.
     const body: ChatCreateParams = {
@@ -525,6 +554,7 @@ export class ChatAssistant implements IAssistant {
       messages,
       tools,
       stream: true,
+      ...(this.omitUsage ? {} : { stream_options: { include_usage: true } }),
       ...(extra as Partial<ChatCreateParams>),
       ...webPlugins,
     };
@@ -537,8 +567,11 @@ export class ChatAssistant implements IAssistant {
     let finishReason: string | null = null;
     const calls = new Map<number, { id: string; name: string; args: string }>();
 
+    let usage: StreamedTurn["usage"];
     for await (const chunk of stream) {
-      const choice = chunk.choices[0];
+      // El uso llega en el último fragmento, a menudo sin choices.
+      if (chunk.usage) usage = { input: chunk.usage.prompt_tokens ?? 0, output: chunk.usage.completion_tokens ?? 0 };
+      const choice = chunk.choices?.[0];
       if (!choice) continue;
 
       // El tipo del SDK no incluye reasoning_content (DeepSeek); ChunkDelta lo añade como opcional.
@@ -574,7 +607,33 @@ export class ChatAssistant implements IAssistant {
         argumentsJson: call.args || "{}",
       }));
 
-    return { text, reasoning, toolCalls, finishReason };
+    return { text, reasoning, toolCalls, finishReason, usage };
+  }
+
+  /** Emite el uso de contexto tras una respuesta. No bloquea: la ventana del modelo se pide aparte. */
+  private reportUsage(settings: Settings, history: ChatMessage[], usage: StreamedTurn["usage"]): void {
+    const request = this.lastRequest;
+    if (!request) return;
+    const model = settings.providers[this.provider].model.trim();
+    const snapshot = [...history];
+    const memory = this.memorySection;
+    const mcp = this.mcp?.section ?? "";
+    void contextWindow(this.provider, model, this.windowSource ?? {}).then((window) => {
+      // Si la conversación cambió mientras tanto (reinicio, otra cargada), no se avisa.
+      if (this.messages !== history) return;
+      this.deps.emit({
+        type: "context_usage",
+        usage: computeContextUsage({
+          model,
+          system: { instructions: request.system.replace(memory, "").replace(mcp, ""), memory, mcp },
+          tools: request.tools,
+          history: snapshot,
+          actual: usage && usage.input > 0 ? usage : undefined,
+          limit: window.tokens,
+          limitKnown: window.known,
+        }),
+      });
+    });
   }
 
   private setState(state: CharacterState): void {
@@ -598,6 +657,11 @@ function closeDanglingToolCalls(history: ChatMessage[], reason: string): void {
   for (const call of last.tool_calls) {
     history.push({ role: "tool", tool_call_id: call.id, content: reason });
   }
+}
+
+/** Servidores que no aceptan stream_options (lo piden con un 400 que lo nombra). */
+function isStreamOptionsRejection(err: unknown): boolean {
+  return err instanceof OpenAI.BadRequestError && /stream_options|include_usage/i.test(err.message);
 }
 
 function isReasoningRejection(err: unknown): boolean {

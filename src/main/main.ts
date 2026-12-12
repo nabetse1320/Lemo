@@ -43,6 +43,7 @@ import {
   type WindowEvent,
   type WindowLayout,
   type WindowsSettingsPage,
+  type ModelListDraft,
 } from "../shared/types";
 import { Computer } from "./computer/computer";
 import { ScreenRouter } from "./screen";
@@ -433,6 +434,22 @@ function parseProviderId(value: unknown): ProviderId {
   const found = PROVIDERS.find((p) => p.id === value);
   if (!found) throw new Error("Proveedor no válido.");
   return found.id;
+}
+
+/** Borrador del formulario para listar modelos: solo cadenas http(s) cortas; lo demás se ignora. */
+function parseModelListDraft(value: unknown): ModelListDraft {
+  if (typeof value !== "object" || value === null) return {};
+  const raw = value as Record<string, unknown>;
+  const draft: ModelListDraft = {};
+  if (typeof raw.baseUrl === "string") {
+    const url = raw.baseUrl.trim();
+    if (url !== "" && !/^https?:\/\/\S+$/i.test(url)) {
+      throw new Error("La URL de la API debe empezar por http:// o https://");
+    }
+    if (url.length <= 2048) draft.baseUrl = url;
+  }
+  if (typeof raw.apiKey === "string" && raw.apiKey.length <= 4096) draft.apiKey = raw.apiKey.trim();
+  return draft;
 }
 
 /** Credenciales para un motor. Lanza Error en español si el proveedor no tiene acceso configurado. */
@@ -1387,7 +1404,9 @@ function registerIpc(): void {
     return toPublic();
   });
 
-  handleIpc(IPC.listModels, (provider) => listModels(parseProviderId(provider), secrets, store.get()));
+  handleIpc(IPC.listModels, (provider, draft) =>
+    listModels(parseProviderId(provider), secrets, store.get(), parseModelListDraft(draft)),
+  );
 
   handleIpc(IPC.listMemories, () => memory.list());
   handleIpc(IPC.getExpressions, () => expressions.list());

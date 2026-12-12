@@ -194,6 +194,28 @@ export function getProvider(id: ProviderId): ProviderInfo {
   return p;
 }
 
+/**
+ * URL base de una API compatible con OpenAI: sin espacios ni barras finales y, si solo trae el
+ * servidor (p. ej. `http://127.0.0.1:8080`), con `/v1` añadido. Una URL con ruta se respeta.
+ */
+export function normalizeApiBaseUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (trimmed === "") return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.pathname === "/" || parsed.pathname === "") return `${trimmed}/v1`;
+  } catch {
+    // Si no se puede analizar, se usa tal cual y el error saldrá al conectar.
+  }
+  return trimmed;
+}
+
+/** Valores del formulario de Ajustes sin guardar para listar modelos. Vacío = usar lo guardado. */
+export interface ModelListDraft {
+  baseUrl?: string;
+  apiKey?: string;
+}
+
 /** Ajustes por proveedor (no secretos). */
 export interface ProviderConfig {
   model: string;
@@ -527,11 +549,43 @@ export interface ModelInfo {
 }
 
 // ---------------------------------------------------------------------------
+// Uso de contexto
+
+/**
+ * Categorías del contexto: instrucciones del sistema, memoria, definiciones de herramientas,
+ * servicios conectados (MCP), mensajes, uso de herramientas (llamadas y resultados), imágenes y
+ * archivos, y razonamiento.
+ */
+export type ContextPartId = "system" | "memory" | "tools" | "mcp" | "messages" | "tool_use" | "files" | "thinking";
+
+export interface ContextPart {
+  id: ContextPartId;
+  tokens: number;
+}
+
+/** Cuánto contexto ocupa la conversación tras la última respuesta del modelo. */
+export interface ContextUsage {
+  model: string;
+  /** Tokens ocupados (suma de parts). */
+  used: number;
+  /** Ventana de contexto del modelo. */
+  limit: number;
+  /** false si la ventana es una aproximación (el proveedor no la dijo). */
+  limitKnown: boolean;
+  /** true si el total es una estimación (la API no devolvió el uso). */
+  estimated: boolean;
+  /** Reparto por categorías (solo las que ocupan algo), en orden fijo. */
+  parts: ContextPart[];
+}
+
+// ---------------------------------------------------------------------------
 // Eventos
 
 /** Eventos del asistente hacia la UI. */
 export type AssistantEvent =
   | { type: "state"; state: CharacterState }
+  /** Uso de contexto de la conversación tras cada respuesta del modelo (ver main/context/usage.ts). */
+  | { type: "context_usage"; usage: ContextUsage }
   /** Fragmento de texto de la respuesta en curso. */
   | { type: "text_delta"; text: string }
   /** Nota breve de progreso entre acciones ("Abriendo el navegador..."). */
@@ -729,8 +783,11 @@ export interface LemoAPI {
   cancelOAuth(): void;
   /** Cierra la sesión OAuth (revoca tokens) o borra la clave obtenida por OAuth. */
   logout(provider: ProviderId): Promise<PublicSettings>;
-  /** Lista los modelos del proveedor con las credenciales guardadas. Rechaza con un mensaje en español. */
-  listModels(provider: ProviderId): Promise<ModelInfo[]>;
+  /**
+   * Lista los modelos del proveedor. Usa la URL y la clave del borrador si llegan; si no, las
+   * guardadas. Rechaza con un mensaje en español.
+   */
+  listModels(provider: ProviderId, draft?: ModelListDraft): Promise<ModelInfo[]>;
   /** Abre una URL https en el navegador (solo dominios de proveedores conocidos). */
   openExternal(url: string): void;
   /** Recuerdos de la memoria a largo plazo, del más antiguo al más reciente. */
@@ -964,7 +1021,7 @@ export const IPC = {
   startOAuth: "lemo:start-oauth", // invoke(provider) -> PublicSettings
   cancelOAuth: "lemo:cancel-oauth", // send()
   logout: "lemo:logout", // invoke(provider) -> PublicSettings
-  listModels: "lemo:list-models", // invoke(provider) -> ModelInfo[]
+  listModels: "lemo:list-models", // invoke(provider, draft?) -> ModelInfo[]
   openExternal: "lemo:open-external", // send(url)
   listMemories: "lemo:list-memories", // invoke() -> MemoryItem[]
   getExpressions: "lemo:get-expressions", // invoke() -> FaceExpression[]
