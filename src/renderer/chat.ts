@@ -1,10 +1,11 @@
 import { renderMarkdown } from "./markdown";
 import { ATTACH_ICON, AttachmentTray, sentAttachmentsRow } from "./attachments";
+import { CAMERA_ICON, CameraView } from "./camera";
 import { SettingsPanel, type SettingsTab } from "./settings";
 import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
 import { getProvider } from "../shared/types";
-import type { ContextUsage, PublicSettings, ScreenTarget, Session, SharedFile, UpdateStatus } from "../shared/types";
+import type { CameraRequest, CameraResult, ContextUsage, PublicSettings, ScreenTarget, Session, SharedFile, UpdateStatus } from "../shared/types";
 import { computePanelPlacement, getLayout } from "./layout";
 import { LiquidLens, shapeOf } from "./liquid";
 import { ContextMeter } from "./context-meter";
@@ -183,6 +184,10 @@ export class ChatPanel implements VoiceUi, CallUi {
   /** Clip para adjuntar archivos y la bandeja con los pendientes de enviar. */
   private readonly attachBtn: HTMLButtonElement;
   private readonly tray: AttachmentTray;
+  /** Menú del clip: adjuntar archivos o sacar una foto con la cámara. */
+  private readonly attachMenu: HTMLElement;
+  /** Vista previa de la cámara (foto del usuario o Lemo mirando). */
+  private readonly camera: CameraView;
   /** Anillo de contexto ocupado y su desglose. */
   private readonly context: ContextMeter;
   private readonly callBtn: HTMLButtonElement;
@@ -359,10 +364,55 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.tray = new AttachmentTray(() => this.scheduleUpdate());
     this.attachBtn = make("button", "mic-btn attach-btn interactive");
     this.attachBtn.type = "button";
-    this.attachBtn.title = "Adjuntar archivos (también puedes arrastrarlos o pegarlos)";
-    this.attachBtn.setAttribute("aria-label", "Adjuntar archivos");
+    this.attachBtn.title = "Adjuntar archivos o sacar una foto";
+    this.attachBtn.setAttribute("aria-label", "Adjuntar archivos o sacar una foto");
+    this.attachBtn.setAttribute("aria-haspopup", "menu");
+    this.attachBtn.setAttribute("aria-expanded", "false");
     this.attachBtn.innerHTML = ATTACH_ICON;
-    this.attachBtn.addEventListener("click", () => this.tray.openPicker());
+    this.attachBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.toggleAttachMenu();
+    });
+    // Menú del clip: archivos (también se pueden arrastrar o pegar) o foto con la cámara.
+    this.attachMenu = make("div", "attach-menu interactive");
+    this.attachMenu.hidden = true;
+    this.attachMenu.setAttribute("role", "menu");
+    const menuItem = (icon: string, label: string, hint: string, run: () => void): HTMLButtonElement => {
+      const item = make("button", "attach-menu-item interactive");
+      item.type = "button";
+      item.setAttribute("role", "menuitem");
+      const iconEl = make("span", "attach-menu-icon");
+      iconEl.innerHTML = icon;
+      const text = make("span", "attach-menu-text");
+      text.append(make("span", "attach-menu-label", label), make("span", "attach-menu-hint", hint));
+      item.append(iconEl, text);
+      item.addEventListener("click", () => {
+        this.toggleAttachMenu(false);
+        run();
+      });
+      return item;
+    };
+    this.attachMenu.append(
+      menuItem(ATTACH_ICON, "Adjuntar archivos", "O arrástralos o pégalos aquí", () => this.tray.openPicker()),
+      menuItem(CAMERA_ICON, "Sacar una foto", "Con la cámara, para mandársela a Lemo", () => void this.takePhoto()),
+    );
+    this.attachMenu.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        this.toggleAttachMenu(false);
+        this.attachBtn.focus();
+      }
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (this.attachMenu.hidden) return;
+      const t = e.target as Node | null;
+      if (t && (this.attachMenu.contains(t) || this.attachBtn.contains(t))) return;
+      this.toggleAttachMenu(false);
+    });
+    this.camera = new CameraView(() => {
+      this.mainView.classList.toggle("is-camera", this.camera.isOpen);
+      this.scheduleUpdate();
+    });
     this.context = new ContextMeter(() => this.scheduleUpdate());
     row.append(this.input, this.context.button, this.attachBtn, this.micBtn, this.sendBtn, this.stopBtn);
     // Cristal líquido: la caja (con el micrófono) y el botón de enviar o detener son una sola gota
@@ -405,7 +455,18 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.screenThumb.addEventListener("click", () => window.lemo.openScreenViewer());
     screenOpen.addEventListener("click", () => window.lemo.openScreenViewer());
 
-    this.mainView.append(this.callBar, this.screenPreview, this.list, this.statusEl, this.approvalEl, this.tray.el, this.context.panel, row);
+    this.mainView.append(
+      this.callBar,
+      this.screenPreview,
+      this.list,
+      this.camera.el,
+      this.statusEl,
+      this.approvalEl,
+      this.tray.el,
+      this.context.panel,
+      this.attachMenu,
+      row,
+    );
 
     // Arrastrar archivos al chat o pegarlos en la caja los adjunta. Fuera del chat, soltar un archivo
     // no hace nada (Electron abriría el archivo en la ventana).
@@ -1169,6 +1230,60 @@ export class ChatPanel implements VoiceUi, CallUi {
       });
   }
 
+  private toggleAttachMenu(force?: boolean): void {
+    const open = force ?? this.attachMenu.hidden === true;
+    this.attachMenu.hidden = !open;
+    this.attachBtn.setAttribute("aria-expanded", String(open));
+    this.attachBtn.classList.toggle("is-open", open);
+    if (open) this.attachMenu.querySelector<HTMLButtonElement>(".attach-menu-item")?.focus();
+    this.scheduleUpdate();
+  }
+
+  /** El usuario saca una foto: va a la bandeja de adjuntos, lista para mandarla con su mensaje. */
+  private async takePhoto(): Promise<void> {
+    const photo = await this.camera.takePhoto();
+    if (!photo) return;
+    const d = new Date();
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    const name = `foto-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jpg`;
+    this.tray.add([new File([photo.blob], name, { type: "image/jpeg" })]);
+    this.focusInput();
+  }
+
+  /** Lemo pidió mirar por la cámara (herramienta camera): se ve la vista previa y la foto queda en su respuesta. */
+  async lemoLook(req: CameraRequest): Promise<CameraResult> {
+    this.ensureOpen(false);
+    if (this.settingsVisible) this.hideSettings();
+    else if (this.sessionsVisible) this.hideSessions();
+    const result = await this.camera.lemoLook(req.reason);
+    if (result.ok && result.dataUrl) this.showCameraShot(result.dataUrl);
+    if (!result.ok) return { ok: false, error: result.error };
+    return { ok: true, data: result.data, width: result.width, height: result.height };
+  }
+
+  /** Miniatura de lo que vio Lemo, dentro de su respuesta en curso (como las tarjetas de archivo). */
+  private showCameraShot(dataUrl: string): void {
+    if (!this.streamBody) {
+      this.streamBody = this.appendMessage("lemo");
+      this.streamBody.classList.add("streaming");
+      this.streamText = "";
+    }
+    const msg = this.streamBody.parentElement;
+    if (!msg) return;
+    let files = msg.querySelector<HTMLElement>(":scope > .msg-files");
+    if (!files) {
+      files = make("div", "msg-files");
+      msg.append(files);
+    }
+    const shot = make("figure", "camera-shot");
+    const img = make("img");
+    img.src = dataUrl;
+    img.alt = "Foto que tomó Lemo con la cámara";
+    shot.append(img, make("figcaption", "", "📷 Lo que vio Lemo"));
+    files.append(shot);
+    this.scrollToEnd();
+  }
+
   private stop(): void {
     window.lemo.stop();
     this.streamBody = null;
@@ -1180,6 +1295,11 @@ export class ChatPanel implements VoiceUi, CallUi {
 
   private onEscape(e: KeyboardEvent): void {
     if (e.key !== "Escape" || !this.isOpen()) return;
+    if (!this.attachMenu.hidden) {
+      this.toggleAttachMenu(false);
+      return;
+    }
+    if (this.camera.isOpen) return; // la cámara del usuario se cierra con su propio Escape
     if (this.dictating || this.callActive) {
       this.hooks.onVoiceCancel();
       return;

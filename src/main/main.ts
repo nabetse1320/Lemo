@@ -88,6 +88,7 @@ import { transcribeWithOpenAI } from "./stt/openai";
 import { McpManager } from "./mcp/manager";
 import { McpHostSync } from "./mcp/host-sync";
 import { ExpressionStore } from "./expressions";
+import { RendererCamera } from "./camera";
 
 /** Dominios (y sus subdominios) a los que Lemo puede abrir enlaces. */
 const OPENABLE_DOMAINS: readonly string[] = [
@@ -149,6 +150,8 @@ let mcp: McpManager;
 let mcpHost: McpHostSync;
 /** Expresiones de la cara que crea Lemo (userData/expressions.json). */
 let expressions: ExpressionStore;
+/** Cámara del PC (herramienta camera): la foto la toma la ventana de Lemo. */
+let camera: RendererCamera;
 /** Archivos compartidos en el chat durante la sesión de la app (id -> archivo). */
 const sharedFiles = new Map<string, SharedFile>();
 /** Rutas guardadas en este PC con downloadSharedFile: solo se pueden abrir o mostrar estas. */
@@ -386,6 +389,12 @@ async function start(): Promise<void> {
     hostView: (id) => mcpHost.hostView(id),
   });
 
+  camera = new RendererCamera((id, reason) => {
+    if (!win || win.isDestroyed()) return false;
+    sendToRenderer(IPC.cameraRequest, { id, reason });
+    return true;
+  });
+
   assistant = new AssistantRouter({
     getSettings: () => store.get(),
     computer: screenRouter,
@@ -398,6 +407,7 @@ async function start(): Promise<void> {
     tasks,
     mcp,
     expressions,
+    camera,
     getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
     onWorkingChange: (working: boolean) => {
       if (!working) endComputerAction();
@@ -1225,8 +1235,8 @@ function isOwnWebContents(wc: WebContents | null): boolean {
 }
 
 /**
- * Permisos de la sesión por defecto. Solo se conceden el micrófono (solo audio, desde la ventana
- * de Lemo) y escribir en el portapapeles; el resto se deniega.
+ * Permisos de la sesión por defecto. Solo se conceden el micrófono y la cámara (desde la ventana
+ * de Lemo; sin capturar la pantalla por aquí) y escribir en el portapapeles; el resto se deniega.
  */
 function configurePermissions(): void {
   const ses = session.defaultSession;
@@ -1235,7 +1245,8 @@ function configurePermissions(): void {
     if (isOwnWebContents(wc)) {
       if (permission === "media") {
         const types = "mediaTypes" in details ? (details.mediaTypes ?? []) : [];
-        allow = types.includes("audio") && !types.includes("video");
+        // Micrófono (dictado, llamadas) o cámara (fotos y la herramienta camera).
+        allow = types.length > 0 && types.every((t) => t === "audio" || t === "video");
       } else if (permission === "clipboard-sanitized-write") {
         allow = true;
       }
@@ -1625,6 +1636,7 @@ function registerIpc(): void {
     return toPublic();
   });
   onIpc(IPC.openScreenViewer, () => screenViewer.open());
+  onIpc(IPC.cameraResult, (id, result) => camera.resolve(id, result));
   onIpc(IPC.openTigerVncDownload, () => {
     shell.openExternal("https://tigervnc.org/").catch(() => undefined);
   });

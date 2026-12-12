@@ -8,6 +8,7 @@ import { HANDS_TOOL_NAMES } from "../hands/types";
 import { BROWSER_TOOL_NAME } from "../browser/tool";
 import { isTasksToolName, runTasksTool } from "../tasks/tool";
 import { EXPRESSIONS_TOOL_NAME } from "../expressions";
+import { CAMERA_TOOL_NAME } from "../camera";
 import { MEMORY_TOOL_NAME, parseMemoryArgs, runMemoryCall } from "../memory/tool";
 import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
 import { SCREEN_TOOL_NAME } from "../screen";
@@ -478,6 +479,25 @@ export async function runComputerCalls(
       deps.emit({ type: "state", state: "working" });
       const mcpResult = await ctx.mcp.run(call.name, input, signal, ctx.mcpApproved);
       results.push({ id: call.id, text: mcpResult.text, isError: mcpResult.isError });
+      continue;
+    }
+    // Cámara del PC: sin aprobación de computer use y sin contar como fallo. La foto va como imagen
+    // en el mensaje siguiente, igual que las capturas.
+    if (call.name === CAMERA_TOOL_NAME && deps.camera) {
+      const input = parseObjectArgs(call.argumentsJson || "{}");
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: "Mirando por la cámara" });
+      deps.emit({ type: "state", state: "working" });
+      const cameraResult = await deps.camera.run(input, signal);
+      if (cameraResult.image) {
+        images.push(cameraResult.image);
+        results.push({ id: call.id, text: `${cameraResult.text} Va adjunta en el siguiente mensaje.`, isError: false });
+      } else {
+        results.push({ id: call.id, text: cameraResult.text, isError: cameraResult.isError });
+      }
       continue;
     }
     if (call.name !== "computer") {

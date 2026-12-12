@@ -3577,3 +3577,320 @@ select {
   margin-bottom: 0;
   padding-bottom: 8px;
 }
+
+/* ---------- Clip: menú de adjuntar / sacar foto ---------- */
+
+/* El clip y el micrófono, pegados: se leen como un solo grupo de herramientas de la caja. */
+.input-row .attach-btn {
+  margin-right: -6px;
+}
+
+.input-row .attach-btn.is-open {
+  background: rgba(167, 123, 255, 0.24);
+}
+
+.chat-main {
+  position: relative;
+}
+
+.attach-menu {
+  position: absolute;
+  right: 54px;
+  bottom: 58px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 220px;
+  padding: 6px;
+  border-radius: 14px;
+  background: #ffffff;
+  color: #0f1b2a;
+  border: 1px solid rgba(122, 69, 240, 0.3);
+  box-shadow: 0 10px 28px rgba(20, 6, 50, 0.28);
+  animation: attach-menu-in 0.14s ease-out;
+}
+
+@keyframes attach-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+.attach-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.attach-menu-item:hover,
+.attach-menu-item:focus-visible {
+  background: #efe6ff;
+  outline: none;
+}
+
+.attach-menu-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: rgba(139, 92, 255, 0.14);
+  color: #6b3fe0;
+}
+
+.attach-menu-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.attach-menu-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.attach-menu-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.attach-menu-hint {
+  font-size: 11px;
+  opacity: 0.65;
+}
+
+@media (prefers-color-scheme: dark) {
+  .attach-menu {
+    background: #1d1830;
+    color: #ece6ff;
+    border-color: rgba(167, 123, 255, 0.35);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  }
+
+  .attach-menu-item:hover,
+  .attach-menu-item:focus-visible {
+    background: #2f2550;
+  }
+
+  .attach-menu-icon {
+    background: rgba(167, 123, 255, 0.2);
+    color: #c9b2ff;
+  }
+}
+
+/* ---------- Cámara: foto del usuario o Lemo mirando ---------- */
+
+/* Con la cámara abierta ocupa el sitio de la conversación (vuelve al cerrarla). */
+.chat-main.is-camera > .messages {
+  display: none;
+}
+
+.camera-view {
+  flex: 1;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 10px 6px;
+  outline: none;
+}
+
+.camera-view[hidden] {
+  display: none;
+}
+
+.camera-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 16px;
+  background: #0d0a18;
+  border: 1px solid rgba(167, 123, 255, 0.35);
+}
+
+.camera-video,
+.camera-still {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.camera-video[hidden],
+.camera-still[hidden] {
+  display: none;
+}
+
+/* Lemo mirando: borde que respira para que se note que la cámara está en uso. */
+.camera-view.is-lemo .camera-stage {
+  border-color: var(--accent);
+  animation: camera-watch 1.2s ease-in-out infinite;
+}
+
+@keyframes camera-watch {
+  50% {
+    box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.45);
+  }
+}
+
+.camera-flash {
+  position: absolute;
+  inset: 0;
+  background: #fff;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.camera-view.is-flash .camera-flash {
+  animation: camera-flash 0.35s ease-out;
+}
+
+@keyframes camera-flash {
+  from {
+    opacity: 0.85;
+  }
+}
+
+.camera-caption {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  max-width: calc(100% - 20px);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(13, 10, 24, 0.62);
+  color: #fff;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.camera-error {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 20px;
+  text-align: center;
+  color: #f3ecff;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.camera-error[hidden] {
+  display: none;
+}
+
+.camera-close,
+.camera-flip {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.camera-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: rgba(13, 10, 24, 0.55);
+  color: #fff;
+}
+
+.camera-close svg,
+.camera-flip svg {
+  width: 16px;
+  height: 16px;
+}
+
+.camera-close[hidden],
+.camera-flip[hidden],
+.camera-shutter[hidden] {
+  display: none;
+}
+
+.camera-bar {
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  justify-items: center;
+}
+
+.camera-view.is-lemo .camera-bar {
+  display: none;
+}
+
+.camera-flip {
+  justify-self: start;
+  background: var(--lemo-bubble);
+  color: var(--ink);
+}
+
+.camera-shutter {
+  grid-column: 2;
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border-radius: 50%;
+  border: 4px solid rgba(255, 255, 255, 0.9);
+  background: var(--accent-grad);
+  box-shadow: 0 0 0 2px rgba(122, 69, 240, 0.55), 0 6px 16px rgba(20, 6, 50, 0.3);
+  cursor: pointer;
+  transition: transform 0.1s ease;
+}
+
+.camera-shutter:hover {
+  transform: scale(1.05);
+}
+
+.camera-shutter:active,
+.camera-shutter:disabled {
+  transform: scale(0.94);
+}
+
+/* Lo que vio Lemo, dentro de su respuesta. */
+.camera-shot {
+  margin: 0;
+  max-width: 220px;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--card-border);
+  background: var(--input-bg);
+}
+
+.camera-shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.camera-shot figcaption {
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Si Lemo mira antes de escribir nada, no queda una burbuja vacía encima de la foto. */
+.msg-lemo:has(> .msg-files) > .msg-body:empty {
+  display: none;
+}

@@ -6,7 +6,7 @@ import { SettingsPanel } from "./settings";
 import { Dictation, SttHolder } from "./dictation";
 import { setLayout } from "./layout";
 import { trackOverlayRegions } from "./overlay";
-import { cancelSpeech, setSpeechListener, speak } from "./voice";
+import { cancelSpeech, setSpeechListener, speak, speakQueued } from "./voice";
 
 /** Entrada del renderer: conecta el personaje, el chat, la voz (lectura, dictado y llamadas) y los eventos de main. */
 
@@ -23,12 +23,21 @@ function setCharState(next: CharacterState): void {
 
 // ---------- Voz ----------
 
-/** Lee una respuesta con la voz y velocidad de los ajustes; el personaje habla mientras suena. */
+/** true cuando ya sonó (o espera) algún mensaje de la respuesta en curso. */
+let replySpeaking = false;
+
+/**
+ * Lee un mensaje de la respuesta con la voz y velocidad de los ajustes; el personaje habla mientras
+ * suena. El primero de cada respuesta corta lo que sonara de antes; los siguientes esperan su turno.
+ */
 function speakReply(text: string, s: PublicSettings): void {
-  speak(
-    text,
-    { voiceName: s.voiceName, rate: s.voiceRate, pitch: s.voicePitch },
-  );
+  const opts = { voiceName: s.voiceName, rate: s.voiceRate, pitch: s.voicePitch };
+  if (replySpeaking) {
+    speakQueued(text, opts);
+    return;
+  }
+  replySpeaking = true;
+  speak(text, opts);
 }
 
 // Toda lectura (respuestas y pruebas de voz en Ajustes) hace hablar al personaje, palabra a palabra.
@@ -186,6 +195,14 @@ window.lemo.onHostStatus(onHostStatusChange);
 
 // ---------- Eventos de main ----------
 
+// Lemo quiere mirar por la cámara (herramienta camera): el chat enseña la vista previa y toma la foto.
+window.lemo.onCameraRequest((req) => {
+  void chat
+    .lemoLook(req)
+    .catch((err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : "No pude usar la cámara." }))
+    .then((result) => window.lemo.cameraResult(req.id, result));
+});
+
 window.lemo.onAssistantEvent((e: AssistantEvent) => {
   switch (e.type) {
     case "state":
@@ -203,16 +220,27 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
     case "action":
       chat.setStatus(`⚙ ${e.label}`);
       break;
-    case "message_done":
+    case "message_part":
+      // Un mensaje terminado mientras Lemo sigue trabajando: burbuja propia y se lee ya.
       chat.finishMessage(e.text);
-      // En una llamada la respuesta se lee siempre; si no, solo con la lectura activada.
       character.reactToReply(e.text, call.isActive() || settings?.voice === true);
+      if (call.isActive()) call.onMessagePart(e.text);
+      else if (settings?.voice) speakReply(e.text, settings);
+      break;
+    case "message_done": {
+      // Solo lo que no llegó antes como message_part (rest); el resto ya está en su burbuja.
+      const rest = e.rest ?? e.text;
+      chat.finishMessage(rest);
+      // En una llamada la respuesta se lee siempre; si no, solo con la lectura activada.
+      character.reactToReply(rest, call.isActive() || settings?.voice === true);
       chat.setStatus(null);
       chat.setBusy(false);
       // En una llamada la respuesta se lee siempre (aunque la lectura esté desactivada) y no dos veces.
-      if (call.isActive()) call.onMessageDone(e.text);
-      else if (settings?.voice) speakReply(e.text, settings);
+      if (call.isActive()) call.onMessageDone(e.text, rest);
+      else if (settings?.voice && rest.trim() !== "") speakReply(rest, settings);
+      replySpeaking = false;
       break;
+    }
     case "approval_request":
       chat.showApproval({ id: e.id, summary: e.summary, kind: e.kind, source: e.source, sessionTitle: e.sessionTitle });
       call.onApprovalRequested();
@@ -231,6 +259,7 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       break;
     case "conversation_reset":
       cancelSpeech();
+      replySpeaking = false;
       character.resetReply();
       chat.reset(e.reason);
       call.onConversationReset();

@@ -54,6 +54,15 @@ interface Playback {
 
 let playback: Playback | null = null;
 
+/** Lecturas en espera (speakQueued): suenan una detrás de otra al terminar la actual. */
+interface QueuedSpeech {
+  text: string;
+  opts: SpeakOptions;
+  events: SpeakEvents | undefined;
+}
+
+let queue: QueuedSpeech[] = [];
+
 function hasSpeech(): boolean {
   return "speechSynthesis" in window;
 }
@@ -141,8 +150,41 @@ function wrapLong(sentence: string): string[] {
 export function speak(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
   if (!hasSpeech()) return;
   cancelSpeech();
+  play(text, opts, events);
+}
+
+/**
+ * Lee el texto cuando termine lo que esté sonando (y lo que ya esperaba), sin cortarlo. Un texto que
+ * no se puede leer (vacío) solo dispara su onEnd al llegarle el turno: sirve para saber cuándo acaba
+ * la cola. Sin voz disponible, onEnd se llama enseguida.
+ */
+export function speakQueued(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
+  if (!hasSpeech()) {
+    events?.onEnd?.();
+    return;
+  }
+  if (playback === null && queue.length === 0) play(text, opts, events);
+  else queue.push({ text, opts, events });
+}
+
+/** ¿No suena nada ni hay nada esperando? */
+export function speechIdle(): boolean {
+  return playback === null && queue.length === 0;
+}
+
+/** Empieza la siguiente lectura en espera, si hay. */
+function playNext(): void {
+  const next = queue.shift();
+  if (next) play(next.text, next.opts, next.events);
+}
+
+function play(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
   const chunks = toChunks(text);
-  if (chunks.length === 0) return;
+  if (chunks.length === 0) {
+    events?.onEnd?.();
+    playNext();
+    return;
+  }
 
   const current: Playback = { events };
   playback = current;
@@ -153,6 +195,7 @@ export function speak(text: string, opts: SpeakOptions, events?: SpeakEvents): v
     playback = null;
     current.events?.onEnd?.();
     listener?.onEnd?.();
+    playNext();
   };
 
   chunks.forEach((chunk, index) => {
@@ -204,6 +247,7 @@ export function speak(text: string, opts: SpeakOptions, events?: SpeakEvents): v
 /** Detiene la lectura en curso (si hay) y dispara su onEnd. */
 export function cancelSpeech(): void {
   if (!hasSpeech()) return;
+  queue = [];
   const stopped = playback;
   if (!stopped && !speechSynthesis.speaking && !speechSynthesis.pending) return;
   playback = null;

@@ -362,6 +362,16 @@ export interface OutgoingAttachment {
   data?: ArrayBuffer;
 }
 
+/** Foto que la ventana de Lemo toma para la herramienta camera (JPEG en base64, sin prefijo data:). */
+export type CameraResult = { ok: true; data: string; width: number; height: number } | { ok: false; error: string };
+
+/** Petición de main a la ventana: tomar una foto con la cámara mientras Lemo «mira». */
+export interface CameraRequest {
+  id: string;
+  /** Qué va a mirar Lemo (puede ir vacío). */
+  reason: string;
+}
+
 export interface SendOptions {
   /** Archivos adjuntos (ver shared/attachments.ts). Con adjuntos el texto puede ir vacío. */
   attachments?: OutgoingAttachment[];
@@ -592,8 +602,17 @@ export type AssistantEvent =
   | { type: "progress"; text: string }
   /** Acción de computer use que se va a ejecutar, en español ("Clic en (512, 300)"). */
   | { type: "action"; label: string }
-  /** Fin de la respuesta completa a un mensaje del usuario. `text` es todo el texto visible. */
-  | { type: "message_done"; text: string }
+  /**
+   * Un mensaje de Lemo terminado antes de seguir trabajando (lo que escribió antes de usar
+   * herramientas: «Reviso…»). La UI lo cierra como burbuja propia y lo lee ya; lo siguiente va en otra.
+   */
+  | { type: "message_part"; text: string }
+  /**
+   * Fin de la respuesta completa a un mensaje del usuario. `text` es todo el texto visible (para
+   * guardar la conversación); `rest`, solo lo que no llegó antes como message_part (lo que falta
+   * por mostrar y leer). Sin `rest`, todo `text` es nuevo.
+   */
+  | { type: "message_done"; text: string; rest?: string }
   /** Lemo pide permiso para controlar mouse/teclado. Responder con respondApproval(id, ...). */
   /**
    * Lemo pide permiso (o pide que el usuario haga algo). kind "handoff": el usuario tiene que hacer
@@ -755,6 +774,9 @@ export interface LemoAPI {
   sendMessage(text: string, options?: SendOptions): void;
   /** Ruta en disco de un File elegido o arrastrado ("" si no tiene, p. ej. una imagen pegada). */
   pathForFile(file: File): string;
+  /** Lemo quiere mirar por la cámara: la ventana toma la foto y responde con cameraResult. */
+  onCameraRequest(cb: (req: CameraRequest) => void): () => void;
+  cameraResult(id: string, result: CameraResult): void;
   stop(): void;
   newConversation(): void;
   respondApproval(id: string, approved: boolean): void;
@@ -1069,6 +1091,8 @@ export const IPC = {
   hideDone: "lemo:hide-done", // send()
   requestHide: "lemo:request-hide", // send()
   quit: "lemo:quit", // send()
+  cameraRequest: "lemo:camera-request", // main -> renderer (CameraRequest)
+  cameraResult: "lemo:camera-result", // send(id, CameraResult)
   mcpList: "lemo:mcp-list", // invoke() -> McpServerView[]
   mcpSave: "lemo:mcp-save", // invoke(McpServerInput) -> McpServerView[]
   mcpRemove: "lemo:mcp-remove", // invoke(id) -> McpServerView[]

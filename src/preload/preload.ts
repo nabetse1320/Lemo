@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
-import { IPC, type AssistantEvent, type HostStatus, type LemoAPI, type McpServerView, type WindowEvent } from "../shared/types";
+import { IPC, type AssistantEvent, type CameraRequest, type HostStatus, type LemoAPI, type McpServerView, type WindowEvent } from "../shared/types";
 
 const api: LemoAPI = {
   sendMessage: (text, options) => ipcRenderer.send(IPC.sendMessage, text, options),
@@ -10,6 +10,12 @@ const api: LemoAPI = {
       return "";
     }
   },
+  onCameraRequest: (cb) => {
+    const h = (_e: IpcRendererEvent, req: CameraRequest) => cb(req);
+    ipcRenderer.on(IPC.cameraRequest, h);
+    return () => ipcRenderer.removeListener(IPC.cameraRequest, h);
+  },
+  cameraResult: (id, result) => ipcRenderer.send(IPC.cameraResult, id, result),
   stop: () => ipcRenderer.send(IPC.stop),
   newConversation: () => ipcRenderer.send(IPC.newConversation),
   respondApproval: (id, approved) => ipcRenderer.send(IPC.respondApproval, id, approved),

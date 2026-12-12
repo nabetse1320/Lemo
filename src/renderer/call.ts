@@ -1,7 +1,7 @@
 import { stripMarkdown } from "./markdown";
 import { reportSttError, SttHolder, type VoiceUi } from "./dictation";
 import { SttError, type ListenOptions, type Recognizer } from "./stt";
-import { cancelSpeech, speak } from "./voice";
+import { cancelSpeech, speak, speakQueued, speechIdle } from "./voice";
 import type { CharacterState, PublicSettings } from "../shared/types";
 
 /**
@@ -53,6 +53,8 @@ export class CallController {
   private emptyStreak = 0;
   /** El usuario pulsó "Nueva conversación" mientras Lemo respondía: su respuesta cortada no cuelga la llamada. */
   private expectStopped = false;
+  /** El usuario pulsó «Interrumpir» mientras Lemo seguía trabajando: no se leen más mensajes de esa respuesta. */
+  private silenced = false;
   private recognizer: Recognizer | null = null;
   /** Escucha en curso; al cancelarla cambia, para ignorar su resultado. */
   private listenId = 0;
@@ -129,12 +131,24 @@ export class CallController {
 
   /** Botón "Interrumpir": calla a Lemo y vuelve a escuchar. */
   interrupt(): void {
-    if (this.speaking) cancelSpeech();
+    if (!this.speaking) return;
+    // Si Lemo sigue trabajando, lo que escriba después de esta respuesta ya no se lee.
+    if (this.awaitingReply) this.silenced = true;
+    cancelSpeech();
   }
 
   /** Llega la respuesta completa: se lee en voz alta aunque la lectura esté desactivada en ajustes. */
-  onMessageDone(text: string): void {
+  /** Un mensaje terminado mientras Lemo sigue trabajando («Reviso…»): se lee ya, en cola. */
+  onMessagePart(text: string): void {
+    if (!this.active || this.expectStopped || this.silenced) return;
+    this.queueText(text);
+  }
+
+  /** Fin de la respuesta. `rest` es lo que no llegó antes como mensaje propio (lo que falta por leer). */
+  onMessageDone(text: string, rest: string = text): void {
     if (!this.active) return;
+    const silenced = this.silenced;
+    this.silenced = false;
     if (this.expectStopped) {
       this.expectStopped = false;
       this.awaitingReply = false;
@@ -147,7 +161,37 @@ export class CallController {
       this.hangUp();
       return;
     }
-    if (!this.speakText(text)) this.goListen();
+    // Lo que falta suena detrás de los mensajes anteriores; al acabar todo, se vuelve a escuchar.
+    if (!silenced && this.queueText(rest)) return;
+    if (speechIdle()) {
+      this.speaking = false;
+      this.render();
+      this.goListen();
+    }
+  }
+
+  /** Encola un mensaje para leerlo tras los anteriores. false si no hay nada que leer. */
+  private queueText(text: string): boolean {
+    if (!("speechSynthesis" in window) || stripMarkdown(text).trim() === "") return false;
+    const s = this.deps.settings();
+    if (!s) return false;
+    const id = this.speechId;
+    this.speaking = true;
+    this.render();
+    speakQueued(
+      text,
+      { voiceName: s.voiceName, rate: s.voiceRate, pitch: s.voicePitch },
+      {
+        onEnd: () => {
+          // Solo al vaciarse la cola: entre mensajes el micrófono sigue cerrado.
+          if (id !== this.speechId || !speechIdle()) return;
+          this.speaking = false;
+          this.render();
+          this.goListen();
+        },
+      },
+    );
+    return true;
   }
 
   /** Error del asistente: se avisa de palabra y se vuelve a escuchar. */
@@ -227,6 +271,7 @@ export class CallController {
     }
     this.emptyStreak = 0;
     this.awaitingReply = true;
+    this.silenced = false;
     this.render();
     this.deps.ui.sendVoiceMessage(text);
   }

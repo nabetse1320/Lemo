@@ -64,9 +64,17 @@ Si el modelo actual no admite un archivo, la bandeja lo avisa antes de enviar (�
 
 **Dónde quedan:** los archivos del escritorio se quedan en su sitio (los pegados se guardan en `Descargas\Lemo`). Los del móvil se suben al portátil, a `~/Lemo/Recibidos`. Pídele a Lemo «guárdalo en el portátil» o «muévelo a Documentos» y lo copia o lo mueve con su herramienta de archivos.
 
+## Cámara
+
+El clip 📎 abre un menú con **Adjuntar archivos** y **Sacar una foto**. «Sacar una foto» abre la cámara del PC sobre el chat: encuadra, pulsa el botón redondo y la foto queda en la bandeja para mandarla con tu mensaje (con varias cámaras, el botón ↻ cambia de una a otra; Lemo recuerda la última y deja las virtuales, como OBS o DroidCam, para el final).
+
+Lemo también puede mirar por la cámara cuando se lo pides («mira esto», «¿qué tengo en la mano?»): abre la vista previa con «Lemo está mirando…», toma una foto, la ve y deja una miniatura «Lo que vio Lemo» en su respuesta. Solo la usa si se lo pides, necesita un modelo con visión y funciona en el escritorio (no en el cerebro del portátil). Si Windows la bloquea: Configuración › Privacidad y seguridad › Cámara.
+
 ## Voz
 
 En **Ajustes → Voz** activas la lectura en voz alta de las respuestas, eliges la voz (cualquiera de las instaladas en Windows, en español o en otros idiomas) y ajustas la velocidad y el tono, con un botón para probarla antes de guardar. El enlace "Añadir voces en Windows" abre la configuración de voz del sistema para instalar más; aparecen en Lemo al volver a abrir Ajustes.
+
+Cuando Lemo escribe algo antes de ponerse a trabajar («Reviso la carpeta…») y luego sigue («Encontré 3 archivos»), cada mensaje sale en su propia burbuja y se lee en cuanto termina, sin esperar al final de la tarea; el siguiente suena cuando acaba el anterior. En una llamada pasa igual, y «Interrumpir» calla también los mensajes que faltaban de esa respuesta.
 
 Mientras lee, Lemo mueve la boca al ritmo de cada palabra: las voces de Windows avisan cuándo empieza cada una y la boca toma la forma de sus vocales y consonantes (abierta en la "a", redonda en la "o", cerrada en la "m"...). Si una voz no da esos avisos, la boca se mueve de forma genérica.
 
@@ -142,5 +150,5 @@ resources/
 ## Limitaciones actuales
 
 - Solo Windows (el auxiliar de entrada usa Win32) y solo la pantalla principal.
-- Conversación por texto; la voz es solo de salida (lectura en voz alta opcional).
-- Las conversaciones largas con muchas capturas se reinician solas para no crecer sin límite.
+- Los conectores MCP y la cámara funcionan en el escritorio, no en el cerebro del portátil ni en el móvil.
+- Cuando una conversación se acerca al límite de contexto del modelo, lo anterior se resume con el propio modelo: los detalles antiguos pueden perderse.

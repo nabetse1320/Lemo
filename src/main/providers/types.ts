@@ -8,6 +8,7 @@ import type { NotifyFn } from "../tasks/tool";
 import type { IScreenRouter } from "../screen/types";
 import type { IMcp } from "../mcp/toolset";
 import type { IExpressions } from "../expressions";
+import type { ICamera } from "../camera";
 import type { EngineAttachment } from "./attachments";
 
 /** Credenciales resueltas para una petición. */
@@ -95,6 +96,12 @@ export interface EngineDeps {
    * aprobación ni captura. Opcional: sin él (cerebro del host), no se ofrece.
    */
   expressions?: IExpressions;
+  /**
+   * Cámara del PC (herramienta camera, ver camera.ts). Los motores la ofrecen solo con visión y
+   * ejecutan sus llamadas con camera.run, sin la aprobación de computer use ni contar como fallo; la
+   * foto vuelve al modelo como imagen. Opcional: sin él (cerebro del host), no se ofrece.
+   */
+  camera?: ICamera;
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */

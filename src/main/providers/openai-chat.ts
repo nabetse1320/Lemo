@@ -1,6 +1,8 @@
 // Motor para APIs compatibles con Chat Completions (OpenRouter, DeepSeek, Gemini, xAI, Ollama, otras).
 import { chatContent, prepareAttachments, type EngineAttachment } from "./attachments";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
+import { doneEvent, emitPart } from "./visible";
+import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
 import OpenAI from "openai";
 import type { CharacterState, ProviderId, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
@@ -137,6 +139,8 @@ export class ChatAssistant implements IAssistant {
 
   // Estado por petición (send).
   private visibleTurns: string[] = [];
+  /** Trozos de visibleTurns ya enviados como message_part. */
+  private partsSent = 0;
   private talking = false;
 
   constructor(
@@ -169,6 +173,7 @@ export class ChatAssistant implements IAssistant {
     const abort = new AbortController();
     this.abort = abort;
     this.visibleTurns = [];
+    this.partsSent = 0;
     this.talking = false;
 
     const label = getProvider(this.provider).label;
@@ -239,14 +244,7 @@ export class ChatAssistant implements IAssistant {
         // Mantiene el historial válido: cada tool_call debe tener su mensaje tool.
         closeDanglingToolCalls(history, stopped ? STOPPED_BY_USER : NOT_EXECUTED);
       }
-      const joined = this.visibleTurns
-        .filter((t) => t.length > 0)
-        .join("\n\n")
-        .trim();
-      this.deps.emit({
-        type: "message_done",
-        text: stopped ? `${joined} (detenido)`.trim() : joined,
-      });
+      this.deps.emit(doneEvent(this.visibleTurns, this.partsSent, stopped));
       this.setState("idle");
       ctx?.finish();
       if (this.abort === abort) this.abort = null;
@@ -379,6 +377,9 @@ export class ChatAssistant implements IAssistant {
       }
       if (turn.toolCalls.length === 0) return;
 
+      // Lo escrito antes de usar las herramientas sale ya como mensaje propio.
+      this.partsSent = emitPart(this.visibleTurns, this.partsSent, this.deps.emit);
+
       const run = await runComputerCalls(turn.toolCalls, ctx);
       // Se envían todos los resultados juntos, también si se detuvo a mitad del lote.
       for (const result of run.results) {
@@ -508,6 +509,13 @@ export class ChatAssistant implements IAssistant {
       chatTools.push({
         type: "function",
         function: { name: BROWSER_TOOL_NAME, description: BROWSER_TOOL_DESCRIPTION, parameters: BROWSER_TOOL_PARAMETERS },
+      });
+    }
+    // Cámara del PC: solo con visión (el modelo tiene que ver la foto).
+    if (vision && this.deps.camera) {
+      chatTools.push({
+        type: "function",
+        function: { name: CAMERA_TOOL_NAME, description: CAMERA_TOOL_DESCRIPTION, parameters: CAMERA_TOOL_PARAMETERS },
       });
     }
     // Expresiones de la cara: texto, así que con o sin visión.

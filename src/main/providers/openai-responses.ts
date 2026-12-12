@@ -1,6 +1,8 @@
 // Motor de la OpenAI Responses API (clave de OpenAI o plan de ChatGPT, que solo admite POST /v1/responses).
 import { prepareAttachments, responsesContent, type EngineAttachment } from "./attachments";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
+import { doneEvent, emitPart } from "./visible";
+import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
 import OpenAI from "openai";
 import type { CharacterState, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
@@ -116,6 +118,8 @@ export class ResponsesAssistant implements IAssistant {
 
   // Estado por petición (send).
   private visibleTurns: string[] = [];
+  /** Trozos de visibleTurns ya enviados como message_part. */
+  private partsSent = 0;
   private talking = false;
 
   constructor(
@@ -146,6 +150,7 @@ export class ResponsesAssistant implements IAssistant {
     const abort = new AbortController();
     this.abort = abort;
     this.visibleTurns = [];
+    this.partsSent = 0;
     this.talking = false;
 
     const label = getProvider(this.provider).label;
@@ -211,14 +216,7 @@ export class ResponsesAssistant implements IAssistant {
         // Cada function_call necesita su function_call_output.
         closeDanglingCalls(history, stopped ? STOPPED_BY_USER : NOT_EXECUTED);
       }
-      const joined = this.visibleTurns
-        .filter((t) => t.length > 0)
-        .join("\n\n")
-        .trim();
-      this.deps.emit({
-        type: "message_done",
-        text: stopped ? `${joined} (detenido)`.trim() : joined,
-      });
+      this.deps.emit(doneEvent(this.visibleTurns, this.partsSent, stopped));
       this.setState("idle");
       ctx?.finish();
       if (this.abort === abort) this.abort = null;
@@ -349,6 +347,9 @@ export class ResponsesAssistant implements IAssistant {
       }
       if (turn.calls.length === 0) return;
 
+      // Lo escrito antes de usar las herramientas sale ya como mensaje propio.
+      this.partsSent = emitPart(this.visibleTurns, this.partsSent, this.deps.emit);
+
       const run = await runComputerCalls(
         turn.calls.map((call) => ({ id: call.call_id, name: call.name, argumentsJson: call.arguments })),
         ctx,
@@ -469,6 +470,16 @@ export class ResponsesAssistant implements IAssistant {
         name: BROWSER_TOOL_NAME,
         description: BROWSER_TOOL_DESCRIPTION,
         parameters: BROWSER_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    // Cámara del PC: solo con visión (el modelo tiene que ver la foto).
+    if (vision && this.deps.camera) {
+      tools.push({
+        type: "function",
+        name: CAMERA_TOOL_NAME,
+        description: CAMERA_TOOL_DESCRIPTION,
+        parameters: CAMERA_TOOL_PARAMETERS,
         strict: false,
       });
     }

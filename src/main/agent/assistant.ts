@@ -35,8 +35,10 @@ import {
 import { normalizeTurns } from "../sessions/turns";
 import type { McpToolset } from "../mcp/toolset";
 import { SYSTEM_PROMPT } from "./prompt";
+import { doneEvent, emitPart } from "../providers/visible";
 import { claudeContent, prepareAttachments, type EngineAttachment } from "../providers/attachments";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
+import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
 import { computeContextUsage, type ToolSpec } from "../context/usage";
 import { contextWindow, rememberWindow } from "../context/window";
 import { HistoryCompactor, SUMMARY_MAX_TOKENS, estimateTokens } from "../context/compact";
@@ -114,6 +116,8 @@ export class Assistant implements IAssistant {
   private lastProgress = "";
   private requestText = "";
   private visibleTurns: string[] = [];
+  /** Trozos de visibleTurns ya enviados como message_part. */
+  private partsSent = 0;
   private talking = false;
   /** Herramientas MCP aprobadas en esta petición. */
   private mcpApproved = new Set<string>();
@@ -147,6 +151,7 @@ export class Assistant implements IAssistant {
     this.lastProgress = "";
     this.requestText = text;
     this.visibleTurns = [];
+    this.partsSent = 0;
     this.talking = false;
     this.mcpApproved = new Set();
 
@@ -206,11 +211,7 @@ export class Assistant implements IAssistant {
         // Mantiene el historial válido: cada tool_use debe tener su tool_result.
         this.closeDanglingToolUses(history, stopped ? STOPPED_BY_USER : NOT_EXECUTED);
       }
-      const joined = this.visibleTurns.filter((t) => t.length > 0).join("\n\n").trim();
-      this.deps.emit({
-        type: "message_done",
-        text: stopped ? `${joined} (detenido)`.trim() : joined,
-      });
+      this.deps.emit(doneEvent(this.visibleTurns, this.partsSent, stopped));
       this.setState("idle");
       if (this.workingStarted) {
         try {
@@ -392,6 +393,8 @@ export class Assistant implements IAssistant {
       }
       if (toolUses.length === 0) return;
 
+      // Lo escrito antes de usar las herramientas sale ya como mensaje propio.
+      this.partsSent = emitPart(this.visibleTurns, this.partsSent, this.deps.emit);
       const results = await this.runToolUses(toolUses, settings, signal);
       // Se envían todos los resultados juntos, también si se detuvo a mitad del lote.
       history.push({ role: "user", content: results });
@@ -466,6 +469,10 @@ export class Assistant implements IAssistant {
     // Expresiones de la cara: texto, así que con o sin visión.
     if (this.deps.expressions) {
       tools.push({ name: EXPRESSIONS_TOOL_NAME, description: EXPRESSIONS_TOOL_DESCRIPTION, input_schema: EXPRESSIONS_TOOL_PARAMETERS });
+    }
+    // Cámara del PC: Claude siempre tiene visión.
+    if (this.deps.camera) {
+      tools.push({ name: CAMERA_TOOL_NAME, description: CAMERA_TOOL_DESCRIPTION, input_schema: CAMERA_TOOL_PARAMETERS });
     }
     // Tareas programadas y aviso al móvil: texto, así que con o sin visión.
     if (this.tasksActive) {
@@ -586,8 +593,9 @@ export class Assistant implements IAssistant {
       const tasksCall = isTasksToolName(block.name) && !block.toolset_name;
       const mcpCall = !block.toolset_name && (this.mcp?.has(block.name) ?? false);
       const faceCall = block.name === EXPRESSIONS_TOOL_NAME && !block.toolset_name;
+      const cameraCall = block.name === CAMERA_TOOL_NAME && !block.toolset_name;
       const custom =
-        handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+        handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || cameraCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let content: ToolOutput;
       let isError = false;
 
@@ -627,6 +635,24 @@ export class Assistant implements IAssistant {
         const result = await this.mcp.run(block.name, input, signal, this.mcpApproved);
         content = result.text;
         isError = result.isError;
+      } else if (cameraCall) {
+        // Cámara: sin aprobación de computer use y sin contar como fallo; la foto va en el resultado.
+        const camera = this.deps.camera;
+        if (!camera) {
+          content = UNKNOWN_TOOL;
+          isError = true;
+        } else {
+          this.deps.emit({ type: "action", label: "Mirando por la cámara" });
+          this.setState("working");
+          const result = await camera.run(input, signal);
+          isError = result.isError;
+          content = result.image
+            ? [
+                { type: "text", text: result.text },
+                { type: "image", source: { type: "base64", media_type: result.image.mediaType, data: result.image.data } },
+              ]
+            : result.text;
+        }
       } else if (faceCall) {
         // Expresiones de la cara: sin aprobación, sin captura y sin contar como fallo.
         const result = this.deps.expressions?.run(input) ?? { label: "", text: UNKNOWN_TOOL, isError: true };
