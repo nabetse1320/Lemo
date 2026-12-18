@@ -21,6 +21,7 @@ import {
   type BrainMcpPut,
   type BrainMcpStatus,
   type BrainSettingsPatch,
+  type BrainModel,
   type BrainStatus,
   type PairCodeResponse,
   HOST_MAX_BODY_BYTES,
@@ -41,6 +42,10 @@ import {
   type PairResponse,
   type PingResponse,
   type PutResponse,
+  type PcApprovalRequest,
+  type PcApprovalResponse,
+  type PcResultRequest,
+  type PcStatusRequest,
   type ScreenActionRequest,
   type ScreenActionResponse,
   type ScreenInfo,
@@ -82,6 +87,12 @@ const BRAIN_STATUS_PATH = "/v1/brain/status";
 const AGENT_EVENTS_PATH = "/v1/agent/events";
 const AGENT_APPROVAL_PATH = "/v1/agent/approval";
 const AGENT_SESSIONS_PATH = "/v1/agent/sessions";
+const PC_STATUS_PATH = "/v1/agent/pc/status";
+const PC_RESULT_PATH = "/v1/agent/pc/result";
+const PC_APPROVAL_PATH = "/v1/agent/pc/approval";
+/** Un permiso del PC espera a que el usuario responda en el portátil o el móvil (el host lo caduca antes). */
+const PC_APPROVAL_TIMEOUT_MS = 31 * 60_000;
+const PC_RESULT_TIMEOUT_MS = 60_000;
 /** Sin datos durante más tiempo que esto se da la conexión por muerta (el host envía un ping cada 20 s). */
 const AGENT_STREAM_IDLE_MS = AGENT_SSE_PING_MS * 2 + 5_000;
 const BRAIN_SETTINGS_PATH = "/v1/brain/settings";
@@ -808,9 +819,28 @@ export class HostClient {
   }
 
   /** Olvida las credenciales del cerebro (con ChatGPT, el host revoca su sesión). Devuelve el estado. */
-  async deleteBrainCredentials(): Promise<BrainStatus> {
+  async deleteBrainCredentials(provider?: string): Promise<BrainStatus> {
     try {
+      if (provider) return await this.call<BrainStatus>("POST", "/v1/brain/disconnect", { provider }, BRAIN_TIMEOUT_MS);
       return await this.call<BrainStatus>("DELETE", BRAIN_CREDENTIALS_PATH, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Catálogo de modelos de un proveedor conectado en el portátil (lo consulta el portátil con su clave). */
+  async brainModels(provider: string): Promise<{ models: BrainModel[] }> {
+    try {
+      return await this.call<{ models: BrainModel[] }>("POST", "/v1/brain/models", { provider }, 30_000);
+    } catch (err) {
+      throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Elige proveedor, modelo y razonamiento del portátil; null vuelve a seguir los ajustes del PC. */
+  async selectBrain(choice: { provider: string; model: string; effort: string } | null): Promise<BrainStatus> {
+    try {
+      return await this.call<BrainStatus>("PUT", "/v1/brain/selection", choice ?? { reset: true }, BRAIN_TIMEOUT_MS);
     } catch (err) {
       throw brainFailure(err, this.address);
     }
@@ -849,6 +879,36 @@ export class HostClient {
       return await this.call<AgentSessionsResponse>("GET", AGENT_SESSIONS_PATH, undefined, BRAIN_TIMEOUT_MS);
     } catch (err) {
       throw brainFailure(err, this.address);
+    }
+  }
+
+  /** Dice al cerebro si este PC acepta encargos (herramienta ask_pc). Hosts antiguos: 404. */
+  async pcStatus(req: PcStatusRequest): Promise<void> {
+    try {
+      await this.call<unknown>("POST", PC_STATUS_PATH, req, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw toHostError(err, this.address);
+    }
+  }
+
+  /** Respuesta de un encargo del portátil. HostApiError 404 si ya no espera (detenido o caducado). */
+  async pcResult(req: PcResultRequest): Promise<void> {
+    try {
+      await this.call<unknown>("POST", PC_RESULT_PATH, req, PC_RESULT_TIMEOUT_MS);
+    } catch (err) {
+      throw toHostError(err, this.address);
+    }
+  }
+
+  /**
+   * Permiso o pregunta durante un encargo del portátil: sale en el portátil y el móvil, y espera la respuesta.
+   * Cancelar con `signal` lo retira de allí.
+   */
+  async pcApproval(req: PcApprovalRequest, signal: AbortSignal): Promise<PcApprovalResponse> {
+    try {
+      return await this.call<PcApprovalResponse>("POST", PC_APPROVAL_PATH, req, PC_APPROVAL_TIMEOUT_MS, signal);
+    } catch (err) {
+      throw toHostError(err, this.address);
     }
   }
 
@@ -1044,6 +1104,15 @@ export class HostClient {
   }
 
   /** Operación sobre archivos (list, read, write, edit, mkdir, move, delete, stat). */
+  async checkedFs(req: FsRequest, signal:AbortSignal, previous?:string) {
+    try {
+      return await this.call<import("../../shared/host-protocol").CheckedFsResponse>(
+        "POST","/v1/tools/fs",req,FS_TIMEOUT_MS,signal,previous ?? "new");
+    } catch (err) {
+      throw toolFailure(err,"/v1/tools/fs",this.address,signal);
+    }
+  }
+
   async fs(req: FsRequest, signal?: AbortSignal): Promise<FsResponse> {
     try {
       return await this.call<FsResponse>("POST", "/v1/tools/fs", req, FS_TIMEOUT_MS, signal);
@@ -1173,8 +1242,10 @@ export class HostClient {
     body?: unknown,
     timeoutMs = TIMEOUT_MS,
     signal?: AbortSignal,
+    fsVersion?: string,
   ): Promise<T> {
     const headers: Record<string, string> = { accept: "application/json" };
+    if (fsVersion) headers["x-lemo-fs-version"] = fsVersion;
     // /v1/pair se llama antes de tener token: entonces no se envía cabecera de autorización.
     if (this.pairing.token !== "") headers.authorization = `Bearer ${this.pairing.token}`;
     let payload: string | undefined;

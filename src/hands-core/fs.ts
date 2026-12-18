@@ -1,9 +1,9 @@
 // Operaciones de archivos de las herramientas (Lemo Host y, más adelante, el escritorio en Windows).
 // Toda operación valida la petición, resuelve la ruta y traduce los errores de Node a ToolError.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, type Hash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
-import type { FsEntry, FsRequest, FsResponse } from "../shared/host-protocol";
+import type { CheckedFsResponse, FsEntry, FsRequest, FsResponse } from "../shared/host-protocol";
 import {
   FS_BINARY_MAX_BYTES,
   FS_LIST_MAX_ENTRIES,
@@ -159,6 +159,7 @@ async function scanLines(
   start: number,
   end: number,
   budget: number,
+  digest?: Hash,
 ): Promise<{ text: string; total: number; truncated: boolean }> {
   const parts: string[] = [];
   let bytes = 0;
@@ -177,6 +178,7 @@ async function scanLines(
 
   let carry: Buffer = Buffer.alloc(0);
   for await (const chunk of createReadStream(abs) as AsyncIterable<Buffer>) {
+    digest?.update(chunk);
     const buf = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
     let pos = 0;
     let idx: number;
@@ -195,6 +197,10 @@ async function writeAtomic(abs: string, data: Buffer): Promise<void> {
   const tmp = `${abs}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     await writeFile(tmp, data);
+    // Verifica antes de reemplazar el original. El tamaño está limitado por FS_BINARY_MAX_BYTES.
+    if (!(await readFile(tmp)).equals(data)) {
+      throw new ToolError("io_error", "La escritura no coincide con el contenido esperado. No se reemplazó el archivo.");
+    }
     await rename(tmp, abs);
   } catch (err) {
     await unlink(tmp).catch(() => undefined);
@@ -209,6 +215,21 @@ function isProtected(abs: string, ctx: FsContext): boolean {
 
 /** Ejecuta una petición de archivos. Lanza ToolError para cualquier fallo esperado. */
 export async function runFs(req: FsRequest, ctx: FsContext): Promise<FsResponse> {
+  return executeFs(req,ctx);
+}
+
+/** Only pure observations have validators. A match never skips path checks or
+ * reading the actual bytes. Directory metadata alone misses changes to children. */
+export async function checkedFs(req:FsRequest, ctx:FsContext, previous?:string):Promise<CheckedFsResponse> {
+  const result = await executeFs(req,ctx,{previous});
+  if (result.op !== "list" && result.op !== "stat") return result;
+  const version = createHash("sha256").update(JSON.stringify(result)).digest("hex");
+  return previous === version ? {op:"unchanged",path:result.path,version} : {...result,version};
+}
+
+function executeFs(req:FsRequest,ctx:FsContext):Promise<FsResponse>;
+function executeFs(req:FsRequest,ctx:FsContext,check:{previous?:string}):Promise<CheckedFsResponse>;
+async function executeFs(req:FsRequest,ctx:FsContext,check?:{previous?:string}):Promise<CheckedFsResponse> {
   const r = parseFsRequest(req);
   const lib = pathLib(ctx.flavor);
   const pctx = { workspace: ctx.workspace, home: ctx.home };
@@ -259,8 +280,14 @@ export async function runFs(req: FsRequest, ctx: FsContext): Promise<FsResponse>
         const start = r.start_line ?? 1;
         const end = r.end_line ?? Number.MAX_SAFE_INTEGER;
 
+        // Hash the original bytes, including those outside a selected range.
+        // Include the request and the resolved path in the validator.
+        const digest = check && st.isFile() ? () => createHash("sha256").update(JSON.stringify([abs,r,st.size])) : undefined;
         if (st.size <= FS_READ_MAX_BYTES) {
-          const text = await readFile(abs, "utf8");
+          const bytes = await readFile(abs);
+          const version = digest?.().update(bytes).digest("hex");
+          if (version && version === check?.previous) return {op:"unchanged",path:abs,version};
+          const text = bytes.toString("utf8");
           const lines = splitLines(text);
           const content = hasRange ? lines.slice(start - 1, end).join("\n") : text;
           return {
@@ -268,6 +295,7 @@ export async function runFs(req: FsRequest, ctx: FsContext): Promise<FsResponse>
             path: abs,
             encoding,
             content,
+            ...(version ? {version} : {}),
             size: st.size,
             totalLines: lines.length,
             truncated: false,
@@ -275,12 +303,20 @@ export async function runFs(req: FsRequest, ctx: FsContext): Promise<FsResponse>
         }
 
         // Archivo grande: se recorre por bytes; el texto devuelto se recorta a FS_READ_MAX_BYTES.
-        const scan = await scanLines(abs, start, end, FS_READ_MAX_BYTES);
+        if (digest && check?.previous) {
+          const hash = digest();
+          for await (const chunk of createReadStream(abs)) hash.update(chunk);
+          const version = hash.digest("hex");
+          if (version === check.previous) return {op:"unchanged",path:abs,version};
+        }
+        const hash = digest?.();
+        const scan = await scanLines(abs, start, end, FS_READ_MAX_BYTES,hash);
         return {
           op: "read",
           path: abs,
           encoding,
           content: scan.text,
+          ...(hash ? {version:hash.digest("hex")} : {}),
           size: st.size,
           totalLines: scan.total,
           truncated: scan.truncated,
@@ -308,7 +344,7 @@ export async function runFs(req: FsRequest, ctx: FsContext): Promise<FsResponse>
         }
         await mkdir(lib.dirname(abs), { recursive: true });
         await writeAtomic(abs, data);
-        return { op: "write", path: abs, size: data.length, created: !existing };
+        return { op: "write", path: abs, size: data.length, created: !existing, verified: true };
       }
 
       case "edit": {
@@ -337,7 +373,7 @@ export async function runFs(req: FsRequest, ctx: FsContext): Promise<FsResponse>
           throw new ToolError("too_large", `El resultado supera los ${FS_BINARY_MAX_BYTES} bytes.`);
         }
         await writeAtomic(abs, outBuf);
-        return { op: "edit", path: abs, size: outBuf.length };
+        return { op: "edit", path: abs, size: outBuf.length, verified: true };
       }
 
       case "mkdir": {

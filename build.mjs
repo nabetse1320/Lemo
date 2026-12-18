@@ -1,10 +1,27 @@
 // Empaqueta main, preload y renderer con esbuild y copia los estáticos a dist/.
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { build } from "esbuild";
 import { cpSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 
 const watch = process.argv.includes("--watch");
 mkdirSync("dist", { recursive: true });
+
+// Native BLE bridge for Windows. Build with the .NET Framework and WinRT included in Windows.
+if (process.platform === "win32") {
+  const root = process.env.SystemRoot ?? "C:\\Windows";
+  const framework = join(root, "Microsoft.NET", "Framework64", "v4.0.30319");
+  execFileSync(join(framework, "csc.exe"), [
+    "/nologo", "/target:exe", "/out:dist\\esp-ble.exe",
+    ...["System.Runtime", "System.Runtime.WindowsRuntime", "System.Runtime.InteropServices.WindowsRuntime"]
+      .map(name => "/r:" + join(framework, name + ".dll")),
+    ...["Windows.Foundation", "Windows.Devices", "Windows.Storage"]
+      .map(name => "/r:" + join(root, "System32", "WinMetadata", name + ".winmd")),
+    "scripts\\esp-ble.cs",
+  ], { stdio: "inherit", windowsHide: true });
+}
 
 const common = { bundle: true, sourcemap: true, logLevel: "info", target: "es2022" };
 
@@ -85,6 +102,14 @@ await Promise.all([
   }),
 ]);
 
+// Opaque sandbox frames cannot import file: scripts. Only the fixed renderer's hash is allowed.
+const mini = await build({bundle:true,write:false,minify:true,entryPoints:["src/renderer/mini.ts"],platform:"browser"});
+const runtime=mini.outputFiles[0].text.replace(/<\/script/gi,"<\\/script");
+const hash=createHash("sha256").update(runtime).digest("base64");
+const miniPage=readFileSync("src/renderer/mini.html","utf8")
+  .replace("script-src 'self'", "script-src 'sha256-"+hash+"'")
+  .replace('<script src="./mini.js"></script>',()=>"<script>"+runtime+"</script>");
+writeFileSync("dist/mini.html",miniPage);
 cpSync("src/renderer/index.html", "dist/index.html");
 cpSync("src/renderer/styles.css", "dist/styles.css");
 cpSync("src/renderer/screen-view.html", "dist/screen-view.html");

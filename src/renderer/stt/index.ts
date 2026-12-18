@@ -5,7 +5,7 @@ import { WindowsRecognizer } from "./windows";
 import type { Recognizer } from "./types";
 
 export * from "./types";
-export { hasWebGpu, prepareWhisper, whisperModelStatus } from "./whisper";
+export { hasWebGpu, prepareWhisper, retainWhisper, whisperModelStatus } from "./whisper";
 
 /** Crea el reconocedor del motor elegido. Cada uno sirve para una sola escucha a la vez. */
 export function createRecognizer(engine: SttEngine, options: { whisperModel: WhisperModel }): Recognizer {

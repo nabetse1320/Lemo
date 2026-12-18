@@ -21,7 +21,16 @@ export interface ComputerHooks {
   afterAction?: () => Promise<void> | void;
 }
 
+export async function afterInput(computer: IComputer, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (computer.afterInput) return computer.afterInput(signal);
+  await new Promise(resolve => setTimeout(resolve, 600));
+  signal.throwIfAborted();
+  return computer.screenshot();
+}
+
 export interface IComputer {
+  afterInput?(signal: AbortSignal): ReturnType<IComputer["screenshot"]>;
   /** Captura la pantalla principal escalada (lado largo <= 1366 px), JPEG base64. */
   screenshot(): Promise<{ data: string; mediaType: "image/jpeg" | "image/png"; width: number; height: number }>;
   /**

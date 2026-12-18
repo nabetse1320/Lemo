@@ -222,12 +222,16 @@ export type FsResponse =
       totalLines?: number;
       truncated: boolean;
     }
-  | { op: "write"; path: string; size: number; created: boolean }
-  | { op: "edit"; path: string; size: number }
+  | { op: "write"; path: string; size: number; created: boolean; verified?: boolean }
+  | { op: "edit"; path: string; size: number; verified?: boolean }
   | { op: "mkdir"; path: string; created: boolean }
   | { op: "move"; path: string; to: string }
   | { op: "delete"; path: string; trashedTo: string }
   | { op: "stat"; path: string; exists: boolean; type?: FsEntry["type"]; size?: number; mtime?: number };
+
+// Optional x-lemo-fs-version header. Older hosts ignore it and send a full result.
+export type CheckedFsResponse = (FsResponse & { version?:string }) |
+  {op:"unchanged";path:string;version:string};
 
 export interface ExecRequest {
   command: string;
@@ -344,6 +348,10 @@ export type BrainErrorCode = "brain_not_configured" | "busy" | "not_found" | "ba
  * fusiona sobre DEFAULT_SETTINGS. Ignora lo demás (voz, atajos, ventana…).
  */
 export interface BrainSettingsPatch {
+  quotaBackups?: string[];
+  stepAccess?: string;
+  providerRouting?: string;
+  autoModel?: boolean;
   provider?: string; // ProviderId
   /** Solo model/baseUrl/vision de cada proveedor. */
   providers?: Record<string, { model?: string; baseUrl?: string; vision?: boolean }>;
@@ -354,6 +362,10 @@ export interface BrainSettingsPatch {
   handsTools?: boolean;
   handsApprovalHost?: string; // HandsApprovalHost
   requireApproval?: boolean;
+  /** Tope de la ventana de contexto en tokens (0 = el máximo del modelo). */
+  contextLimit?: number;
+  /** Controlar el teléfono por ADB desde el portátil (cable USB o depuración inalámbrica). */
+  phoneAdb?: boolean;
 }
 
 export type BrainCredentials =
@@ -371,9 +383,29 @@ export type BrainCredentials =
       };
     }
   /** Clave de API de un proveedor (anthropic, openai, openrouter…). */
-  | { provider: string; apiKey: string };
+  | { provider: string; apiKey: string; baseUrl?: string };
 
+export interface BrainModel {
+  id: string;
+  label: string;
+  efforts: string[];
+}
+export interface BrainProvider extends BrainModel {
+  effort?: string;
+  model: string;
+}
 export interface BrainStatus {
+  /** Proveedores con credenciales guardadas, sin incluir secretos. */
+  connectedProviders?: string[];
+  /** Selección del portátil. No expone las URL ni las credenciales. */
+  ai?: {
+    providers: BrainProvider[];
+    effort: string;
+    override: boolean;
+    /** Tope de contexto (0 = el máximo del modelo) y ventana máxima del modelo activo. Ausentes en hosts antiguos. */
+    contextLimit?: number;
+    contextMax?: number;
+  };
   /** true si hay credenciales para el proveedor de los ajustes. */
   configured: boolean;
   provider: string;
@@ -390,7 +422,7 @@ export interface BrainStatus {
    */
   attachments?: string[];
   /** Permisos pendientes (para mostrarlos al abrir la app). kind handoff: el usuario tiene que hacer algo en el host. */
-  approvals: Array<{ id: string; sessionId: string; summary: string; at: number; kind?: "handoff" }>;
+  approvals: Array<{ id: string; sessionId: string; summary: string; at: number; kind?: "handoff"; choices?: string[] }>;
 }
 
 export interface PairCodeResponse {
@@ -505,6 +537,7 @@ export interface AgentSendResponse {
 }
 
 export interface AgentApprovalRequest {
+  choice?: number;
   id: string;
   allow: boolean;
 }
@@ -527,7 +560,152 @@ export type AgentHostEvent =
    */
   | { type: "notification"; id: string; title: string; text: string; taskId?: string }
   /** Cambió la lista de tareas programadas (creada, editada, borrada o ejecutada): recargarla. sessionId "". */
-  | { type: "tasks_changed" };
+  | { type: "tasks_changed" }
+  /**
+   * Herramienta phone: el cerebro pide al móvil una acción en su pantalla (ver PhoneResultRequest).
+   * El móvil la ignora si su modo de control está apagado o si ya pasó `deadline` (reloj del host).
+   */
+  | { type: "phone_request"; id: string; request: PhoneAction; deadline: number }
+  /** La acción se canceló (detenida o caducada): el móvil deja de ejecutarla si aún está en ella. */
+  | { type: "phone_cancel"; id: string }
+  /**
+   * Encargo para el Lemo del PC (herramienta ask_pc del cerebro). El PC lo ignora si el usuario no
+   * activó «Aceptar encargos del portátil» o si ya pasó `deadline`. Responde con POST /v1/agent/pc/result.
+   */
+  | { type: "pc_request"; id: string; task: string; screenshot: boolean; deadline: number }
+  /** El encargo se canceló (Detener en el portátil o el móvil, o caducó): el PC deja de trabajar en él. */
+  | { type: "pc_cancel"; id: string };
+
+// ======================================================================================
+// PC (herramienta ask_pc del cerebro: el Lemo de Windows hace encargos del portátil)
+//
+//   POST /v1/agent/pc/status    PcStatusRequest  → { ok: true }
+//       El PC dice si acepta encargos. Lo repite cada PC_STATUS_INTERVAL_MS mientras está conectado;
+//       pasado PC_STATUS_TTL_MS sin noticias, el cerebro lo da por desconectado.
+//   POST /v1/agent/pc/result    PcResultRequest  → { ok: true } (404 si ese encargo ya no espera)
+//   POST /v1/agent/pc/approval  PcApprovalRequest → PcApprovalResponse
+//       Un permiso o una pregunta del Lemo del PC durante un encargo: sale en la conversación del portátil
+//       (y en el móvil), y la respuesta vuelve al PC. Espera hasta que el usuario responda o caduque.
+// ======================================================================================
+
+export const PC_STATUS_INTERVAL_MS = 30_000;
+export const PC_STATUS_TTL_MS = 75_000;
+/** Lo que espera el cerebro a que el PC termine un encargo. */
+export const PC_TASK_TIMEOUT_MS = 30 * 60_000;
+/** Cuerpo máximo de un resultado (con la captura final en base64). */
+export const PC_RESULT_MAX_BYTES = 8 * 1024 * 1024;
+export const PC_TASK_MAX_CHARS = 8_000;
+
+export interface PcStatusRequest {
+  /** El usuario activó «Aceptar encargos del portátil» en el PC. */
+  enabled: boolean;
+  /** Nombre del equipo, p. ej. «DESKTOP-1234». */
+  name?: string;
+  /** Lemo del PC está trabajando en otra cosa. */
+  busy?: boolean;
+}
+
+export interface PcResultRequest {
+  id: string;
+  ok: boolean;
+  /** Respuesta final del Lemo del PC, o el error si ok es false. */
+  text: string;
+  /** Captura final de la pantalla, en base64 (sin prefijo data:). */
+  image?: string;
+  mediaType?: "image/png" | "image/jpeg";
+  width?: number;
+  height?: number;
+}
+
+export interface PcApprovalRequest {
+  /** Id del encargo (pc_request). */
+  id: string;
+  summary: string;
+  choices?: string[];
+  kind?: "handoff";
+}
+
+export interface PcApprovalResponse {
+  allow: boolean;
+  choice?: number;
+}
+
+// ======================================================================================
+// Teléfono (herramienta phone del cerebro)
+//
+//   POST /v1/agent/phone/status  PhoneStatusRequest → { ok: true }
+//       El móvil dice qué ha encendido el usuario. Lo repite cada PHONE_STATUS_INTERVAL_MS mientras
+//       el modo flotante está activo; pasado PHONE_STATUS_TTL_MS sin noticias, el cerebro lo da por apagado.
+//   POST /v1/agent/phone/result  PhoneResultRequest → { ok: true } (404 si esa acción ya no espera)
+// ======================================================================================
+
+export const PHONE_STATUS_INTERVAL_MS = 30_000;
+export const PHONE_STATUS_TTL_MS = 75_000;
+/** Lo que espera el cerebro a que el móvil responda una acción. */
+export const PHONE_RESULT_TIMEOUT_MS = 30_000;
+/** Cuerpo máximo de un resultado (la captura en JPEG va en base64). */
+export const PHONE_RESULT_MAX_BYTES = 6 * 1024 * 1024;
+
+/** Acción validada que viaja al móvil (phone_request). Coordenadas en píxeles de sus capturas. */
+export interface PhoneAction {
+  action: "screenshot" | "ui_tree" | "tap" | "long_press" | "swipe" | "type" | "key" | "open_app" | "wait";
+  x?: number;
+  y?: number;
+  x2?: number;
+  y2?: number;
+  duration_ms?: number;
+  text?: string;
+  submit?: boolean;
+  key?: "back" | "home" | "recents" | "notifications";
+  app?: string;
+  seconds?: number;
+}
+
+export interface PhoneStatusRequest {
+  /** Capturas de pantalla (MediaProjection) concedidas y activas. */
+  see: boolean;
+  /** Servicio de accesibilidad de Lemo activado y control encendido. */
+  control: boolean;
+  /** Tamaño de las capturas que manda el móvil (sistema de coordenadas). */
+  width: number;
+  height: number;
+  /** Nombre del modelo del teléfono, p. ej. «Pixel 8». */
+  device?: string;
+}
+
+//   GET  /v1/agent/phone/adb                   → PhoneAdbStatus
+//   POST /v1/agent/phone/adb  PhoneAdbRequest  → PhoneAdbStatus
+//       Control por ADB desde el portátil: encenderlo o apagarlo, vincular por depuración inalámbrica
+//       (adb pair) y conectar (adb connect). Lo enciende el usuario desde el móvil.
+export interface PhoneAdbRequest {
+  enabled?: boolean;
+  /** Depuración inalámbrica → «Vincular dispositivo con código». */
+  pair?: { host: string; port: number; code: string };
+  /** Depuración inalámbrica → «Dirección IP y puerto». */
+  connect?: { host: string; port: number };
+}
+
+export interface PhoneAdbStatus {
+  enabled: boolean;
+  /** adb está instalado en el portátil. */
+  installed: boolean;
+  devices: Array<{ serial: string; state: string; model?: string }>;
+  /** Lo que falta, en español. */
+  message?: string;
+  /** Resultado de pair/connect, en español. */
+  result?: string;
+}
+
+export interface PhoneResultRequest {
+  id: string;
+  ok: boolean;
+  /** Texto para el modelo (ui_tree, resultado de la acción) o el error si ok es false. */
+  text: string;
+  /** Captura tras la acción, JPEG en base64 (sin prefijo data:). */
+  image?: string;
+  width?: number;
+  height?: number;
+}
 
 /**
  * Cada mensaje SSE: `id: <seq>\ndata: <AgentEnvelope JSON>\n\n`. `seq` crece de 1 en 1 desde que

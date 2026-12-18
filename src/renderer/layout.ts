@@ -1,10 +1,10 @@
 /**
- * Geometría de Lemo en el renderer. La ventana tiene un tamaño fijo (WINDOW_SIZE) y main la mueve
+ * Geometría de Lemo en el renderer. La ventana mide windowSizeFor(panelWidth, panelHeight) y main la mueve
  * junto con el personaje. Aquí se guarda la última colocación recibida de main (WindowLayout) y se
  * calcula dónde va el panel de chat, en píxeles locales a la ventana.
  */
 
-import { LAYOUT, WINDOW_SIZE } from "../shared/types";
+import { LAYOUT, windowSizeFor } from "../shared/types";
 import type { WindowLayout } from "../shared/types";
 
 export interface Point {
@@ -35,6 +35,8 @@ export function setLayout(layout: WindowLayout): void {
     charY: layout.charY,
     below: layout.below,
     alignLeft: layout.alignLeft,
+    panelWidth: layout.panelWidth,
+    panelHeight: layout.panelHeight,
   };
 }
 
@@ -92,10 +94,9 @@ export interface PanelPlacement {
  */
 export function computePanelPlacement(layout: WindowLayout, contentHeight: number): PanelPlacement {
   const C = LAYOUT.character;
-  const PW = LAYOUT.panelWidth;
+  const PW = layout.panelWidth;
   const gap = LAYOUT.gap;
-  const W = WINDOW_SIZE.width;
-  const H = WINDOW_SIZE.height;
+  const { width: W, height: H } = windowSizeFor(layout.panelWidth, layout.panelHeight);
 
   const rawLeft = layout.alignLeft ? layout.charX : layout.charX + C - PW;
   const left = clampRange(rawLeft, EDGE_MARGIN, W - PW - EDGE_MARGIN);
@@ -103,7 +104,7 @@ export function computePanelPlacement(layout: WindowLayout, contentHeight: numbe
   const space = layout.below
     ? H - (layout.charY + C + gap) - EDGE_MARGIN
     : layout.charY - gap - EDGE_MARGIN;
-  const maxHeight = Math.max(PANEL_MIN_HEIGHT, Math.min(LAYOUT.panelMaxHeight, space));
+  const maxHeight = Math.max(PANEL_MIN_HEIGHT, Math.min(layout.panelHeight, space));
   const height = Math.min(contentHeight, maxHeight);
   const top = layout.below ? layout.charY + C + gap : layout.charY - gap - height;
 

@@ -83,6 +83,10 @@ fun SessionsScreen(vm: AppViewModel) {
     val approvals by vm.approvals.collectAsStateWithLifecycle()
     val alerts by vm.backgroundAlerts.collectAsStateWithLifecycle()
 
+    var brainOpen by remember { mutableStateOf(false) }
+    if (brainOpen) BrainDialog(vm, ui.brain) { brainOpen = false }
+    var floatingOpen by remember { mutableStateOf(false) }
+    if (floatingOpen) FloatingDialog(vm) { floatingOpen = false }
     var menuOpen by remember { mutableStateOf(false) }
     var confirmForget by remember { mutableStateOf(false) }
     var toDelete by remember { mutableStateOf<SessionSummary?>(null) }
@@ -156,6 +160,14 @@ fun SessionsScreen(vm: AppViewModel) {
                             )
                         }
                         DropdownMenuItem(
+                            text = { Text("IA del portátil") },
+                            onClick = { menuOpen = false; brainOpen = true },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Lemo flotante") },
+                            onClick = { menuOpen = false; floatingOpen = true },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Avisos con la app cerrada") },
                             trailingIcon = { Switch(checked = alerts == true, onCheckedChange = null) },
                             onClick = {
@@ -204,7 +216,7 @@ fun SessionsScreen(vm: AppViewModel) {
                             Banner(
                                 title = "Falta conectar la IA",
                                 text = brain.reason?.takeIf { it.isNotBlank() }
-                                    ?: "Lemo en $hostName no tiene una IA conectada. En tu PC: Ajustes → Memoria → Cerebro en el portátil.",
+                                    ?: "Lemo en $hostName no tiene una IA conectada. En tu PC: Ajustes → IA → Cerebro en el portátil.",
                                 icon = { Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp)) },
                                 container = MaterialTheme.colorScheme.secondaryContainer,
                                 content = MaterialTheme.colorScheme.onSecondaryContainer,

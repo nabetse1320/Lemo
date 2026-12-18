@@ -1,37 +1,32 @@
-// Almacén cifrado de las conversaciones guardadas (main process). Un archivo cifrado por conversación.
+// Almacén SQLite de conversaciones. Los textos y metadatos privados se cifran antes de guardarlos.
 // Nunca loguea el texto de las conversaciones.
 import { app, safeStorage } from "electron";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   PROVIDERS,
+  SESSION_PREVIEW_MESSAGES,
+  sanitizeTokenUsage,
   type Session,
   type SessionSummary,
   type SessionTurn,
 } from "../../shared/types";
 import { TOMBSTONE_TTL_MS, wins, type IndexEntry } from "../../shared/host-protocol";
+import type { Checkpoint } from "../context/history";
 
 /** Máximo de conversaciones guardadas; al superarlo se borran las más antiguas. */
 export const MAX_SESSIONS = 200;
-/** Máximo de mensajes por conversación; se descartan los más antiguos. */
-export const MAX_SESSION_MESSAGES = 1000;
 
 const FILE_VERSION = 1;
 const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
-const INVALID_ID_MESSAGE = "Id de conversación no válido.";
 const NO_CIPHER_MESSAGE = "No hay cifrado disponible en este equipo, así que no guardo la conversación.";
 /** Lápidas de borrados (solo ids y fechas, sin contenido). No empieza por id válido, así que load() lo ignora. */
 const TOMBSTONES_FILE = "_tombstones.json";
 
 type Raw = Record<string, unknown>;
-
-interface StoredFile {
-  v: typeof FILE_VERSION;
-  /** Contenido de la conversación (JSON) cifrado con safeStorage, en base64. */
-  enc: string;
-}
 
 function isRecord(value: unknown): value is Raw {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -58,6 +53,17 @@ function sanitizeTurn(value: unknown): SessionTurn | null {
   return { role, text, at };
 }
 
+function readCheckpoint(value: unknown, count: number): Checkpoint | undefined {
+  if (!isRecord(value) || value.v !== 1) return;
+  const { summary, through, retained } = value;
+  if (typeof summary !== "string" || !summary.trim() || summary.length > 6500) return;
+  if (typeof through !== "number" || !Number.isSafeInteger(through) || through < 0 || through > count) return;
+  if (!Array.isArray(retained) || !retained.length || retained.length > 7) return;
+  const turns = retained.map(sanitizeTurn);
+  if (turns[0]?.role !== "user" || turns.some(t => !t || t.text.length > 16_384)) return;
+  return { v: 1, summary, through, retained: turns as SessionTurn[] };
+}
+
 /** Copia solo los datos válidos de una conversación. Devuelve null si no sirve. */
 function sanitizeSession(value: unknown): Session | null {
   if (!isRecord(value)) return null;
@@ -77,340 +83,461 @@ function sanitizeSession(value: unknown): Session | null {
     const turn = sanitizeTurn(raw);
     if (turn) turns.push(turn);
   }
-  const kept = turns.slice(-MAX_SESSION_MESSAGES);
+  const usage = sanitizeTokenUsage(value.tokenUsage);
   return {
     id,
     title,
     createdAt,
     updatedAt,
-    messageCount: kept.length,
+    messageCount: turns.length,
     provider: found.id,
     model,
-    messages: kept,
+    ...(usage ? { tokenUsage: usage } : {}),
+    messages: turns,
   };
 }
 
-function summaryOf(s: Session): SessionSummary {
-  return {
-    id: s.id,
-    title: s.title,
-    createdAt: s.createdAt,
-    updatedAt: s.updatedAt,
-    messageCount: s.messageCount,
-    provider: s.provider,
-    model: s.model,
-  };
+
+interface SessionRow {
+  id: string;
+  updated_at: number;
+  message_count: number;
+  details: Uint8Array;
+  checkpoint: Uint8Array | null;
 }
 
+/** Posiciones que respaldan una vista abierta. Si el host sustituye el prefijo,
+ * las lecturas de esa vista deben seguir viendo la misma versión hasta reabrirla. */
+export interface SessionView {
+  id: string;
+  offset: number;
+  initialCount: number;
+  replacedPrefix?: SessionTurn[];
+  deleted?: boolean;
+}
+
+function sameTurn(a: SessionTurn | undefined, b: SessionTurn | undefined): boolean {
+  return !!a && !!b && a.at === b.at && a.role === b.role && a.text === b.text;
+}
+
+/** Conserva ambos lados si el chat se siguió en dos equipos durante una sincronización. */
+function mergeTurns(saved: readonly SessionTurn[], incoming: readonly SessionTurn[]): SessionTurn[] {
+  const counts = new Map<string, number>();
+  const key = (t: SessionTurn) => JSON.stringify([t.at, t.role, t.text]);
+  for (const t of saved) {
+    const id = key(t);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  const merged = [...saved];
+  for (const t of incoming) {
+    const id = key(t);
+    const count = counts.get(id) ?? 0;
+    if (count) counts.set(id, count - 1);
+    else merged.push(t);
+  }
+  return merged.sort((a, b) => a.at - b.at);
+}
+
+import { RecoveryStore } from "../agent/recovery";
 export class SessionStore {
-  private sessions = new Map<string, Session>();
-  /** Borrados recientes: id -> deletedAt. Se usan para que el borrado llegue al host. */
-  private tombstones = new Map<string, number>();
-  /** Avisos de cambios locales (no de los que llegan por sincronización). */
+  recovery() {
+    if (!this.key) throw new Error(NO_CIPHER_MESSAGE);
+    return new RecoveryStore(path.join(this.dir(),"pending"),this.key);
+  }
+  private db?: DatabaseSync;
+  private active?: WeakRef<SessionView>;
+  private key?: Buffer;
   private listeners: Array<() => void> = [];
-  /** Cola de escrituras y borrados: se ejecutan uno a uno, en orden. */
   private queue: Promise<void> = Promise.resolve();
 
   private dir(): string {
     return path.join(app.getPath("userData"), "sessions");
   }
 
-  private fileFor(id: string): string {
-    return path.join(this.dir(), `${id}.json`);
+  private database(): DatabaseSync {
+    if (!this.db || !this.key) throw new Error(NO_CIPHER_MESSAGE);
+    return this.db;
   }
 
-  /**
-   * Carga todas las conversaciones. Ausente = vacío. Las ilegibles o no válidas se ignoran
-   * (y no se borran), así que nunca se pierden datos por un fallo de lectura.
-   */
   async load(): Promise<void> {
-    this.sessions.clear();
-    let changed = this.loadTombstones();
-
-    let names: string[];
+    if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error(NO_CIPHER_MESSAGE);
+    fs.mkdirSync(this.dir(), { recursive: true });
+    const db = new DatabaseSync(path.join(this.dir(), "history.sqlite"));
     try {
-      names = fs.readdirSync(this.dir());
-    } catch (err) {
-      if (!isNotFound(err)) throw err;
-      names = [];
-    }
-
-    const reEncrypt: Session[] = [];
-    for (const name of names) {
-      if (name === TOMBSTONES_FILE || !name.endsWith(".json")) continue;
-      const id = name.slice(0, -".json".length);
-      if (!ID_PATTERN.test(id)) continue;
-      const read = await this.readFile(id);
-      if (!read) continue;
-      this.sessions.set(id, read.session);
-      if (read.reEncrypt) reEncrypt.push(read.session);
-    }
-
-    // Si una conversación y su lápida coexisten, gana la más reciente (misma regla que el host).
-    for (const [id, deletedAt] of [...this.tombstones]) {
-      const live = this.sessions.get(id);
-      if (!live) continue;
-      changed = true;
-      if (live.updatedAt > deletedAt) {
-        this.tombstones.delete(id);
+      db.exec(`
+        PRAGMA foreign_keys = ON;
+        PRAGMA journal_mode = WAL;
+        PRAGMA secure_delete = ON;
+        CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS sessions (
+          id TEXT PRIMARY KEY, updated_at REAL NOT NULL, message_count INTEGER NOT NULL,
+          details BLOB NOT NULL, checkpoint BLOB
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL, body BLOB NOT NULL,
+          PRIMARY KEY (session_id, position)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS tombstones (id TEXT PRIMARY KEY, deleted_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS imported (id TEXT PRIMARY KEY);
+      `);
+      const wrapped = db.prepare("SELECT value FROM settings WHERE name = 'key'").get()?.value as Uint8Array | undefined;
+      if (wrapped) {
+        const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(Buffer.from(wrapped));
+        const key = Buffer.from(result, "base64");
+        if (key.length !== 32) throw new Error(NO_CIPHER_MESSAGE);
+        this.key = key;
+        if (shouldReEncrypt) {
+          const encrypted = await safeStorage.encryptStringAsync(result);
+          db.prepare("UPDATE settings SET value = ? WHERE name = 'key'").run(encrypted);
+        }
       } else {
-        fs.rmSync(this.fileFor(id), { force: true });
-        this.sessions.delete(id);
+        // No se sustituye una clave ausente si aún hay material cifrado.
+        if (db.prepare("SELECT 1 FROM sessions LIMIT 1").get()) throw new Error(NO_CIPHER_MESSAGE);
+        const key = crypto.randomBytes(32);
+        const encrypted = await safeStorage.encryptStringAsync(key.toString("base64"));
+        db.prepare("INSERT INTO settings (name, value) VALUES ('key', ?)").run(encrypted);
+        this.key = key;
       }
+      this.db = db;
+    } catch (error) {
+      db.close();
+      this.key = undefined;
+      throw error;
     }
-    if (changed) this.saveTombstonesQuietly();
-
-    // Cifrada con una clave antigua: se vuelve a guardar (mejor esfuerzo).
-    for (const session of reEncrypt) {
-      await this.enqueue(() => this.writeFile(session)).catch(() => undefined);
-    }
+    await this.migrate();
   }
 
-  /** Resúmenes de las conversaciones, de la más reciente a la más antigua. Sin mensajes. */
+  /** En SQLite solo quedan identificadores, fechas de sincronización, recuentos y datos cifrados. */
+  private seal(value: unknown, identity: string): Buffer {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", this.key!, iv);
+    cipher.setAAD(Buffer.from(identity));
+    const body = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), body]);
+  }
+
+  private unseal<T>(value: Uint8Array, identity: string): T {
+    const buffer = Buffer.from(value);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", this.key!, buffer.subarray(0, 12));
+    decipher.setAAD(Buffer.from(identity));
+    decipher.setAuthTag(buffer.subarray(12, 28));
+    return JSON.parse(Buffer.concat([decipher.update(buffer.subarray(28)), decipher.final()]).toString("utf8")) as T;
+  }
+
+  private row(id: string): SessionRow | undefined {
+    return this.db?.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as unknown as SessionRow | undefined;
+  }
+
+  private summary(row: SessionRow): SessionSummary {
+    const details = this.unseal<Omit<SessionSummary, "id" | "updatedAt" | "messageCount">>(
+      row.details,
+      row.id + ":details",
+    );
+    return {
+      ...details,
+      // Las conversaciones antiguas no tienen gasto de tokens; si llega basura, se descarta.
+      tokenUsage: sanitizeTokenUsage(details.tokenUsage),
+      id: row.id,
+      updatedAt: row.updated_at,
+      messageCount: row.message_count,
+    };
+  }
+
   list(): SessionSummary[] {
-    return [...this.sessions.values()].map(summaryOf).sort((a, b) => b.updatedAt - a.updatedAt);
+    const rows = this.db?.prepare("SELECT id, updated_at, message_count, details FROM sessions ORDER BY updated_at DESC").all() ?? [];
+    return (rows as unknown as SessionRow[]).map(row => this.summary(row));
   }
 
-  /** Copia completa de una conversación, o undefined si no existe. */
-  get(id: string): Session | undefined {
-    if (!ID_PATTERN.test(id)) return undefined;
-    const s = this.sessions.get(id);
-    return s ? structuredClone(s) : undefined;
+  /** Solo hay un grabador de escritorio. Cerrar la vista libera también cualquier copia temporal. */
+  track(session: Session): SessionView {
+    const view = { id: session.id, offset: session.messageCount - session.messages.length, initialCount: session.messageCount };
+    this.active = new WeakRef(view);
+    return view;
   }
 
-  /** Guarda (o reemplaza) una conversación y aplica el límite de MAX_SESSIONS. */
-  save(session: Session): Promise<void> {
-    const clean = sanitizeSession(session);
-    if (!clean) return Promise.reject(new Error("La conversación no es válida."));
-    return this.enqueue(async () => {
-      await this.writeFile(clean);
-      this.sessions.set(clean.id, clean);
-      if (this.tombstones.delete(clean.id)) this.saveTombstones();
-      await this.prune();
-      this.notify();
-    });
-  }
-
-  /** Borra una conversación guardada por Lemo. Las que no se pudieron leer no se tocan. */
-  remove(id: string): Promise<void> {
-    if (!ID_PATTERN.test(id)) return Promise.reject(new Error(INVALID_ID_MESSAGE));
-    return this.enqueue(async () => {
-      if (!this.sessions.has(id)) return;
-      fs.rmSync(this.fileFor(id), { force: true });
-      this.sessions.delete(id);
-      this.tombstones.set(id, Date.now());
-      this.saveTombstones();
-      this.notify();
-    });
-  }
-
-  /** Borra todas las conversaciones que se cargaron o se crearon. */
-  clear(): Promise<void> {
-    return this.enqueue(async () => {
-      if (this.sessions.size === 0) return;
-      const now = Date.now();
-      for (const id of [...this.sessions.keys()]) {
-        fs.rmSync(this.fileFor(id), { force: true });
-        this.sessions.delete(id);
-        this.tombstones.set(id, now);
-      }
-      this.saveTombstones();
-      this.notify();
-    });
-  }
-
-  // ---------- Sincronización con Lemo Host ----------
-
-  /**
-   * Índice para sincronizar: las conversaciones (id y updatedAt) y los borrados recientes
-   * (id y deletedAt). Las lápidas más antiguas que TOMBSTONE_TTL_MS no se incluyen.
-   */
-  index(): IndexEntry[] {
-    const cutoff = Date.now() - TOMBSTONE_TTL_MS;
-    const out: IndexEntry[] = [];
-    for (const s of this.sessions.values()) out.push({ id: s.id, updatedAt: s.updatedAt });
-    for (const [id, deletedAt] of this.tombstones) {
-      if (deletedAt >= cutoff) out.push({ id, deletedAt });
+  *readPrefix(view: SessionView, start: number, end: number, reverse = false): Generator<SessionTurn> {
+    if (start >= end || view.deleted) return;
+    if (!view.replacedPrefix) {
+      yield* this.readMessages(view.id, start, end, reverse);
+      return;
     }
-    return out;
+    for (let i = start; i < end; i++) yield view.replacedPrefix[reverse ? end - 1 - (i - start) : i];
   }
 
-  /**
-   * Aplica una conversación que llegó del host. Solo se escribe si gana sobre lo local (una lápida
-   * más reciente la impide). No avisa de cambios locales.
-   */
+  /** Intervalo de posiciones absolutas [start, end). Se descifra una fila por iteración. */
+  private *readMessages(id: string, start: number, end: number, reverse = false): Generator<SessionTurn> {
+    if (end <= start) return;
+    const rows = this.database().prepare(`
+      SELECT position, body FROM messages
+      WHERE session_id = ? AND position >= ? AND position < ?
+      ORDER BY position ${reverse ? "DESC" : "ASC"}`);
+    let count = 0;
+    for (const item of rows.iterate(id, start, end)) {
+      count++;
+      yield this.unseal<SessionTurn>(item.body as Uint8Array, id + ":" + item.position);
+    }
+    if (count !== end - start) throw new Error("Faltan mensajes de esta conversación. Vuelve a abrirla.");
+  }
+
+  /** La sincronización pide la sesión completa. La vista previa solo necesita el final. */
+  get(id: string, limit?: number): Session | undefined {
+    const row = this.row(id);
+    if (!row) return;
+    const start = limit === undefined ? 0 : Math.max(0, row.message_count - limit);
+    const messages = Array.from(this.readMessages(id, start, row.message_count));
+    return { ...this.summary(row), messages };
+  }
+
+  preview(id: string): Session | undefined {
+    return this.get(id, SESSION_PREVIEW_MESSAGES);
+  }
+
+  checkpoint(id: string): Checkpoint | undefined {
+    const row = this.row(id);
+    if (!row?.checkpoint) return;
+    try {
+      return readCheckpoint(this.unseal(row.checkpoint, id + ":checkpoint"), row.message_count);
+    } catch {
+      // El resumen es desechable. Cada mensaje original se autentica por separado.
+      console.warn("No pude recuperar el resumen. Usaré el historial de la conversación.");
+      return;
+    }
+  }
+
+  flush(): Promise<void> {
+    return this.queue;
+  }
+
+  /** Captura el final de la sesión. El grabador solo añade al array y nunca cambia mensajes previos. */
+  save(session: Session, checkpoint?: Checkpoint, view?: SessionView): Promise<void> {
+    const offset = view?.offset ?? 0;
+    const { messages, ...summary } = session;
+    const end = offset + messages.length;
+    const savedCheckpoint = readCheckpoint(checkpoint, end);
+    return this.enqueue(() => {
+      if (view?.deleted) return;
+      const row = this.row(summary.id);
+      const entry = row ? undefined : this.entryOf(summary.id);
+      if (entry && !wins({ id: summary.id, updatedAt: summary.updatedAt }, entry)) return;
+      const start = row?.message_count ?? 0;
+      // Una sesión borrada mientras estaba abierta no se puede reconstruir solo con su final.
+      if (!row && offset > 0) return;
+      let incoming = { ...summary, messages, messageCount: end };
+      let from = start;
+      let base = offset;
+      let saved = savedCheckpoint;
+
+      const last = start ? this.database().prepare(
+        "SELECT body FROM messages WHERE session_id = ? AND position = ?",
+      ).get(summary.id, start - 1)?.body as Uint8Array | undefined : undefined;
+      if (view?.replacedPrefix || start > end || (start <= offset && offset > 0) ||
+          (last && !sameTurn(this.unseal(last, summary.id + ":" + (start - 1)), messages[start - offset - 1]))) {
+        const original = this.get(summary.id)!;
+        // Tras una sustitución solo se fusiona lo escrito aquí desde la apertura,
+        // sin reinsertar la vista previa antigua ni restaurar su resumen obsoleto.
+        const first = view ? view.initialCount - offset : 0;
+        const merged = mergeTurns(original.messages, messages.slice(first, end - offset));
+        incoming = { ...summary, messages: merged, messageCount: merged.length };
+        from = 0;
+        base = 0;
+        saved = undefined;
+      }
+      if (row && (incoming.updatedAt < row.updated_at ||
+          (incoming.updatedAt === row.updated_at && incoming.messageCount !== row.message_count))) {
+        incoming.updatedAt = row.updated_at + 1;
+      }
+      this.transaction(() => {
+        this.write(incoming, from, saved, base);
+        this.prune();
+      });
+      this.notify();
+    });
+  }
+
+  private write(session: Session, start: number, checkpoint?: Checkpoint, offset = 0): void {
+    const db = this.database();
+    const { id, updatedAt, messageCount, title, createdAt, provider, model, tokenUsage, messages } = session;
+    const details = this.seal({ title, createdAt, provider, model, tokenUsage }, id + ":details");
+    const compacted = checkpoint ? this.seal(checkpoint, id + ":checkpoint") : null;
+    db.prepare(`
+      INSERT INTO sessions VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, message_count = excluded.message_count,
+        details = excluded.details, checkpoint = excluded.checkpoint
+    `).run(id, updatedAt, messageCount, details, compacted);
+    if (start === 0) db.prepare("DELETE FROM messages WHERE session_id = ?").run(id);
+    const insert = db.prepare("INSERT INTO messages (session_id, position, body) VALUES (?, ?, ?)");
+    for (let i = start; i < messageCount; i++) {
+      insert.run(id, i, this.seal(messages[i - offset], id + ":" + i));
+    }
+    db.prepare("DELETE FROM tombstones WHERE id = ?").run(id);
+  }
+
+  remove(id: string): Promise<void> {
+    if (!ID_PATTERN.test(id)) return Promise.reject(new Error("Id de conversación no válido."));
+    return this.enqueue(() => {
+      if (!this.row(id)) return;
+      this.transaction(() => this.delete(id, Date.now()));
+      this.notify();
+    });
+  }
+
+  clear(): Promise<void> {
+    return this.enqueue(() => {
+      const rows = this.db?.prepare("SELECT id FROM sessions").all() ?? [];
+      if (!rows.length) return;
+      const now = Date.now();
+      this.transaction(() => {
+        for (const { id } of rows) this.delete(String(id), now);
+      });
+      this.notify();
+    });
+  }
+
+  private delete(id: string, at: number): void {
+    this.recovery().clear(id);
+    const db = this.database();
+    db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+    db.prepare(`
+      INSERT INTO tombstones VALUES (?, ?)
+      ON CONFLICT(id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
+    `).run(id, at);
+    const active = this.active?.deref();
+    if (active?.id === id) active.deleted = true;
+  }
+
+  index(): IndexEntry[] {
+    if (!this.db) return [];
+    const live = this.db.prepare("SELECT id, updated_at AS updatedAt FROM sessions").all();
+    const tombstones = this.db.prepare("SELECT id, deleted_at AS deletedAt FROM tombstones WHERE deleted_at >= ?")
+      .all(Date.now() - TOMBSTONE_TTL_MS);
+    return [...live, ...tombstones] as IndexEntry[];
+  }
+
+  private entryOf(id: string): IndexEntry | undefined {
+    const row = this.row(id);
+    if (row) return { id, updatedAt: row.updated_at };
+    const at = this.db?.prepare("SELECT deleted_at FROM tombstones WHERE id = ?").get(id)?.deleted_at;
+    if (typeof at === "number") return { id, deletedAt: at };
+  }
+
   applyRemote(value: Session): Promise<void> {
-    return this.enqueue(async () => {
+    return this.enqueue(() => {
       const clean = sanitizeSession(value);
-      if (!clean) {
-        console.warn("Una conversación recibida del host no es válida; la ignoro.");
-        return;
+      if (!clean || !wins({ id: clean.id, updatedAt: clean.updatedAt }, this.entryOf(clean.id))) return;
+      const local = this.get(clean.id);
+      const checkpoint = this.checkpoint(clean.id);
+      let prefix = local?.messages.every((t, i) => sameTurn(t, clean.messages[i])) ?? false;
+      // Un host antiguo puede enviar una versión reciente que solo contiene los últimos 1000.
+      // Una copia recortada no debe sustituir el historial completo del PC.
+      if (local && local.messageCount >= 1000 && clean.messageCount === 1000 && !prefix) {
+        clean.messages = mergeTurns(local.messages, clean.messages);
+        clean.messageCount = clean.messages.length;
+        prefix = local.messages.every((t, i) => sameTurn(t, clean.messages[i]));
       }
-      if (!wins({ id: clean.id, updatedAt: clean.updatedAt }, this.entryOf(clean.id))) return;
-      await this.writeFile(clean);
-      this.sessions.set(clean.id, clean);
-      if (this.tombstones.delete(clean.id)) this.saveTombstones();
-      await this.prune();
+      this.transaction(() => {
+        this.write(clean, prefix ? local!.messageCount : 0, prefix ? checkpoint : undefined);
+        this.prune();
+      });
+      const active = this.active?.deref();
+      if (local && !prefix && active?.id === clean.id && !active.deleted) {
+        active.replacedPrefix ??= local.messages.slice(0, active.offset);
+      }
     });
   }
 
-  /**
-   * Aplica un borrado que llegó del host: quita la conversación si lo local no es más reciente y
-   * guarda la lápida. No avisa de cambios locales.
-   */
   applyRemoteDelete(id: string, deletedAt: number): Promise<void> {
-    return this.enqueue(async () => {
+    return this.enqueue(() => {
       if (!ID_PATTERN.test(id) || !Number.isFinite(deletedAt)) return;
-      const live = this.sessions.get(id);
-      if (live && live.updatedAt > deletedAt) return; // se editó después del borrado: vuelve
-
-      let changed = false;
-      if (live) {
-        fs.rmSync(this.fileFor(id), { force: true });
-        this.sessions.delete(id);
-        changed = true;
-      }
-      const current = this.tombstones.get(id);
-      const fresh = deletedAt >= Date.now() - TOMBSTONE_TTL_MS;
-      if (fresh && (current === undefined || deletedAt > current)) {
-        this.tombstones.set(id, deletedAt);
-        changed = true;
-      }
-      if (changed) this.saveTombstones();
+      if (!wins({ id, deletedAt }, this.entryOf(id))) return;
+      this.transaction(() => this.delete(id, deletedAt));
     });
   }
 
-  /** Avisa después de cada cambio local (guardar, borrar, vaciar). No se llama con los cambios del host. */
   onChange(cb: () => void): void {
     this.listeners.push(cb);
   }
 
   private notify(): void {
     for (const cb of this.listeners) {
-      try {
-        cb();
-      } catch {
-        // Un oyente que falla no debe romper el almacén.
-      }
+      try { cb(); } catch { /* Un oyente no debe romper el almacén. */ }
     }
   }
 
-  /** Entrada actual de un id (conversación viva o lápida), o undefined. */
-  private entryOf(id: string): IndexEntry | undefined {
-    const live = this.sessions.get(id);
-    if (live) return { id, updatedAt: live.updatedAt };
-    const deletedAt = this.tombstones.get(id);
-    return deletedAt === undefined ? undefined : { id, deletedAt };
-  }
-
-  /** Carga las lápidas (sin las caducadas). Devuelve true si el archivo debe reescribirse. */
-  private loadTombstones(): boolean {
-    this.tombstones.clear();
-    let raw: unknown;
-    try {
-      raw = JSON.parse(fs.readFileSync(path.join(this.dir(), TOMBSTONES_FILE), "utf8").replace(/^﻿/, ""));
-    } catch (err) {
-      if (!isNotFound(err)) console.error("No pude leer las lápidas de conversaciones; las ignoro.");
-      return false;
-    }
-    if (!Array.isArray(raw)) return false;
-    const cutoff = Date.now() - TOMBSTONE_TTL_MS;
-    for (const item of raw) {
-      if (!isRecord(item)) continue;
-      const { id, deletedAt } = item;
-      if (typeof id !== "string" || !ID_PATTERN.test(id)) continue;
-      if (typeof deletedAt !== "number" || !Number.isFinite(deletedAt) || deletedAt < cutoff) continue;
-      this.tombstones.set(id, deletedAt);
-    }
-    return this.tombstones.size !== raw.length;
-  }
-
-  private saveTombstones(): void {
-    const list = [...this.tombstones].map(([id, deletedAt]) => ({ id, deletedAt }));
-    fs.mkdirSync(this.dir(), { recursive: true });
-    const file = path.join(this.dir(), TOMBSTONES_FILE);
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(list), { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, file);
-  }
-
-  private saveTombstonesQuietly(): void {
-    try {
-      this.saveTombstones();
-    } catch {
-      console.error("No pude guardar las lápidas de conversaciones.");
-    }
-  }
-
-  /**
-   * Borra las más antiguas (por updatedAt) que superen MAX_SESSIONS. Se llama dentro de la cola.
-   * Cada una deja lápida, así no vuelve a bajar del host y el límite se propaga igual en todos los equipos.
-   */
-  private async prune(): Promise<void> {
-    const excess = this.sessions.size - MAX_SESSIONS;
-    if (excess <= 0) return;
-    const oldest = [...this.sessions.values()]
-      .sort((a, b) => a.updatedAt - b.updatedAt)
-      .slice(0, excess);
+  private prune(): void {
+    const db = this.database();
     const now = Date.now();
-    for (const s of oldest) {
-      fs.rmSync(this.fileFor(s.id), { force: true });
-      this.sessions.delete(s.id);
-      this.tombstones.set(s.id, now);
-    }
-    this.saveTombstones();
+    const excess = db.prepare("SELECT id FROM sessions ORDER BY updated_at DESC, id LIMIT -1 OFFSET ?").all(MAX_SESSIONS);
+    for (const { id } of excess) this.delete(String(id), now);
+    db.prepare("DELETE FROM tombstones WHERE deleted_at < ?").run(now - TOMBSTONE_TTL_MS);
   }
 
-  /** Ejecuta fn después de las operaciones anteriores. Un fallo no bloquea las siguientes. */
-  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+  private transaction(fn: () => void): void {
+    const db = this.database();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      fn();
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private enqueue(fn: () => void): Promise<void> {
     const result = this.queue.then(fn, fn);
-    this.queue = result.then(
-      () => undefined,
-      () => undefined,
-    );
+    this.queue = result.catch(() => undefined);
     return result;
   }
 
-  /** Lee y descifra un archivo. Devuelve null (sin borrar nada) si no se puede usar. */
-  private async readFile(id: string): Promise<{ session: Session; reEncrypt: boolean } | null> {
-    let raw: unknown;
+  private async migrate(): Promise<void> {
+    const db = this.database();
+    const dir = this.dir();
+    const tombstones = path.join(dir, TOMBSTONES_FILE);
     try {
-      raw = JSON.parse(fs.readFileSync(this.fileFor(id), "utf8").replace(/^﻿/, ""));
-    } catch {
-      console.error("No pude leer una conversación guardada; la ignoro.");
-      return null;
-    }
-    if (!isRecord(raw) || raw.v !== FILE_VERSION || typeof raw.enc !== "string") {
-      console.error("Una conversación guardada tiene un formato desconocido; la ignoro.");
-      return null;
-    }
-    try {
-      if (!(await safeStorage.isAsyncEncryptionAvailable())) {
-        console.error("No hay cifrado disponible para leer las conversaciones; las ignoro.");
-        return null;
+      const old: unknown = JSON.parse(fs.readFileSync(tombstones, "utf8").replace(/^\uFEFF/, ""));
+      if (Array.isArray(old)) {
+        for (const item of old) {
+          if (!isRecord(item) || typeof item.id !== "string" || typeof item.deletedAt !== "number") continue;
+          await this.applyRemoteDelete(item.id, item.deletedAt);
+        }
+        fs.unlinkSync(tombstones);
       }
-      const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(Buffer.from(raw.enc, "base64"));
-      const session = sanitizeSession(JSON.parse(result));
-      if (!session || session.id !== id) {
-        console.error("Una conversación guardada no es válida; la ignoro.");
-        return null;
-      }
-      return { session, reEncrypt: shouldReEncrypt };
-    } catch {
-      console.error("No pude descifrar una conversación guardada; la ignoro.");
-      return null;
+    } catch (error) {
+      if (!isNotFound(error)) console.error("No pude migrar los borrados de conversaciones.");
     }
-  }
 
-  /** Escribe el archivo cifrado de forma atómica (tmp + rename), con permisos solo del usuario. */
-  private async writeFile(session: Session): Promise<void> {
-    if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error(NO_CIPHER_MESSAGE);
-    const enc = await safeStorage.encryptStringAsync(JSON.stringify(session));
-    const body: StoredFile = { v: FILE_VERSION, enc: enc.toString("base64") };
-    fs.mkdirSync(this.dir(), { recursive: true });
-    const file = this.fileFor(session.id);
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(body), { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, file);
+    const imported = db.prepare("SELECT 1 FROM imported WHERE id = ?");
+    const mark = db.prepare("INSERT INTO imported VALUES (?)");
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!ID_PATTERN.test(id)) continue;
+      const file = path.join(dir, name);
+      try {
+        if (!imported.get(id)) {
+          const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+          if (!isRecord(raw) || raw.v !== FILE_VERSION || typeof raw.enc !== "string") continue;
+          const { result } = await safeStorage.decryptStringAsync(Buffer.from(raw.enc, "base64"));
+          const data = JSON.parse(result);
+          const session = sanitizeSession(data);
+          if (!session || session.id !== id || session.messageCount !== data.messages.length) continue;
+          const checkpoint = readCheckpoint(data.checkpoint, session.messageCount);
+          this.transaction(() => {
+            const entry = this.entryOf(id);
+            // Una conversación ya guardada en SQLite tiene prioridad sobre su copia antigua.
+            if (!this.row(id) && wins({ id, updatedAt: session.updatedAt }, entry)) {
+              this.write(session, 0, checkpoint);
+            }
+            mark.run(id);
+          });
+        }
+        // La copia anterior se retira solo después de confirmar la transacción.
+        fs.unlinkSync(file);
+      } catch {
+        console.error("No pude migrar una conversación. Se conserva el archivo original.");
+      }
+    }
+    this.transaction(() => this.prune());
   }
 }

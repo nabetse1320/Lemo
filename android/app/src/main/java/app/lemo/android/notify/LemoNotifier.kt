@@ -61,7 +61,7 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
                     showNotice(live.sessionId, event)
                 }
             is AgentEvent.ApprovalRequest ->
-                if (!repo.isForeground) showApproval(live.sessionId, event.id, event.summary, event.kind == "handoff")
+                if (!repo.isForeground) showApproval(live.sessionId, event.id, event.summary, event.kind == "handoff", event.choices.isNotEmpty())
             // Resuelto en cualquier sitio (también en la app): el aviso ya no hace falta.
             is AgentEvent.ApprovalResolved -> cancelApproval(app, event.id)
             else -> Unit
@@ -83,11 +83,11 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
         post(TAG_NOTICE + event.id, NOTICE_ID, notification)
     }
 
-    private fun showApproval(sessionId: String, id: String, summary: String, handoff: Boolean = false) {
+    private fun showApproval(sessionId: String, id: String, summary: String, handoff: Boolean = false, question: Boolean = false) {
         if (!canPost() || !markSeen(TAG_APPROVAL + id)) return
         val text = summary.ifBlank { "Toca para responder en Lemo." }
         // Petición de ayuda (iniciar sesión, captcha…): otro título y «Ya terminé» / «Cancelar».
-        val title = if (handoff) TITLE_HANDOFF else TITLE_APPROVAL
+        val title = if (question) "Lemo tiene una pregunta" else if (handoff) TITLE_HANDOFF else TITLE_APPROVAL
         // En la pantalla de bloqueo solo se ve el título genérico, no el texto del permiso.
         val genericVersion = NotificationCompat.Builder(app, LemoChannels.ALERTS)
             .setSmallIcon(R.drawable.ic_notification)
@@ -106,8 +106,13 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
             // Petición de ayuda: al tocarla se abre la pantalla del portátil para hacerlo desde el móvil.
             .setContentIntent(if (handoff) openRemoteIntent(sessionId) else openAppIntent(sessionId))
             .apply { if (handoff) addAction(0, "Abrir pantalla", openRemoteIntent(sessionId)) }
-            .addAction(0, if (handoff) "Ya terminé" else "Permitir", answerIntent(id, allow = true))
-            .addAction(0, if (handoff) "Cancelar" else "No", answerIntent(id, allow = false))
+            .apply {
+                if (question) addAction(0, "Elegir", openAppIntent(sessionId))
+                else {
+                    addAction(0, if (handoff) "Ya terminé" else "Permitir", answerIntent(id, allow = true))
+                    addAction(0, if (handoff) "Cancelar" else "No", answerIntent(id, allow = false))
+                }
+            }
             .build()
         post(TAG_APPROVAL + id, APPROVAL_NOTIFICATION_ID, notification)
     }

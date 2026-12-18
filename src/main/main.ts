@@ -8,6 +8,8 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  safeStorage,
+  powerMonitor,
   screen,
   session,
   shell,
@@ -15,7 +17,11 @@ import {
   type OpenDialogOptions,
   type WebContents,
 } from "electron";
+import { SkillLibrary } from "./skills";
 import crypto from "node:crypto";
+import { connectBluetooth } from "./esp-ble";
+import { FaceConnection, loadFaceConfig } from "./esp-config";
+import { animation, connectFace, faceAction, type FaceGesture } from "./esp-face";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,6 +30,8 @@ import {
   LAYOUT,
   PROVIDERS,
   WINDOW_SIZE,
+  windowSizeFor,
+  CHAT_SIZE_LIMITS,
   getProvider,
   type ApprovalOptions,
   type AssistantEvent,
@@ -47,6 +55,7 @@ import {
 } from "../shared/types";
 import { Computer } from "./computer/computer";
 import { ScreenRouter } from "./screen";
+import { eligible } from "./agent/recovery";
 import { AssistantRouter } from "./providers/router";
 import type { EngineAttachment } from "./providers/attachments";
 import { receiveAttachments } from "./attachments";
@@ -55,12 +64,13 @@ import { Hands } from "./hands/hands";
 import { downloadToPc } from "./hands";
 import { HostBrowserTool } from "./browser/browser";
 import { HostTasks, type TasksBackend } from "./tasks/tasks";
-import type { Credentials, IAssistant } from "./providers/types";
+import type { Credentials } from "./providers/types";
 import { SecretStore } from "./auth/secrets";
 import type { ISecretStore, SecretsData } from "./auth/types";
 import { getChatGPTAccessToken, loginChatGPT, logoutChatGPT, setUrlOpener } from "./auth/oauth-chatgpt";
 import type {
   BrainSettingsPatch,
+  BrainModel,
   BrainStatus,
   PairCodeResponse,
   ScheduledTask,
@@ -72,16 +82,19 @@ import type {
 
 setUrlOpener((url) => shell.openExternal(url));
 import { loginOpenRouter, logoutOpenRouter } from "./auth/oauth-openrouter";
+import { modelCatalog } from "./providers/auto-model";
 import { listModels } from "./auth/models";
 import { SettingsStore } from "./settings";
 import { MemoryStore } from "./memory/store";
 import { SessionStore } from "./sessions/store";
 import { SessionRecorder } from "./sessions/recorder";
 import { HostManager } from "./host/manager";
-import { HostClient, HostNetworkError } from "./host/client";
+import { HostApiError, HostClient, HostNetworkError } from "./host/client";
 import { HOST_APPROVAL_PREFIX, HostAlerts } from "./host/host-alerts";
+import { PcTasks, type PcTaskOutcome } from "./host/pc-tasks";
 import { VncLauncher, findVncViewer } from "./vnc";
 import { Updater } from "./updates";
+import { windowsUI } from "./computer/windows-ui";
 import { ScreenViewer } from "./screen-viewer";
 import { WindowsSpeech } from "./stt/windows";
 import { transcribeWithOpenAI } from "./stt/openai";
@@ -128,11 +141,16 @@ app.setAppUserModelId("co.lemo.app");
 let store: SettingsStore;
 let secrets: SecretStore;
 let memory: MemoryStore;
+let skills: SkillLibrary;
 let sessions: SessionStore;
 let recorder: SessionRecorder;
 let hostManager: HostManager;
 /** Avisos de Windows y permisos de las conversaciones del portátil (una conexión SSE con el host). */
 let hostAlerts: HostAlerts;
+/** Encargos del portátil para este PC (herramienta ask_pc del cerebro). */
+let pcTasks: PcTasks | undefined;
+/** Mientras se hace un encargo del portátil: su respuesta final o el último error. */
+let hostTaskCapture: { text: string; error: string } | null = null;
 /** «Tomar el control del portátil»: TigerVNC contra el escritorio del host emparejado. */
 let vnc: VncLauncher;
 let updater: Updater;
@@ -143,7 +161,7 @@ const UPDATE_CHECK_MS = 30 * 60_000;
 let computer: Computer;
 /** Pantalla que controla Lemo: este PC o el host emparejado (los motores la usan como IComputer). */
 let screenRouter: ScreenRouter;
-let assistant: IAssistant;
+let assistant: AssistantRouter;
 /** Servicios conectados (MCP). */
 let mcp: McpManager;
 /** Copia de servicios conectados al Lemo Host (tareas programadas). */
@@ -161,6 +179,8 @@ let win: BrowserWindow | null = null;
 let charPos: { x: number; y: number } | null = null;
 /** Último diseño enviado al renderer. */
 let lastLayout: WindowLayout | null = null;
+/** Tamaño del chat mientras el usuario lo arrastra (aún sin guardar en Ajustes). */
+let liveChatSize: { width: number; height: number } | null = null;
 let tray: Tray | null = null;
 let idleTimer: ReturnType<typeof setInterval> | null = null;
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -195,7 +215,7 @@ let brainSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastHostState: HostStatus["state"] | null = null;
 
 /** Aprobaciones pendientes: id -> resuelve la promesa (true = aprobado). */
-const pendingApprovals = new Map<string, (approved: boolean) => void>();
+const pendingApprovals = new Map<string, (approved: boolean, choice?: number) => void>();
 
 // LEMO_USER_DATA=<carpeta>: datos (ajustes, secretos) en otra carpeta; permite probar junto a otra instancia.
 if (process.env.LEMO_USER_DATA) app.setPath("userData", process.env.LEMO_USER_DATA);
@@ -229,6 +249,7 @@ async function start(): Promise<void> {
   });
 
   memory = new MemoryStore();
+  skills = new SkillLibrary(path.join(app.getPath("userData"), "skills"));
   try {
     await memory.load();
   } catch {
@@ -254,14 +275,20 @@ async function start(): Promise<void> {
     onStatus: (status) => {
       sendToRenderer(IPC.hostStatus, status);
       onHostStatusForBrain(status);
-      hostAlerts.refresh();
+      refreshHostLinks();
       refreshTrayMenu();
     },
   });
 
   hostAlerts = new HostAlerts({
     getClient: () => hostManager.getClient(),
-    enabled: () => store.get().hostAlerts,
+    enabled: () => store.get().hostAlerts || store.get().acceptHostTasks,
+    alerts: () => store.get().hostAlerts,
+    onPcEvent: (event) => {
+      if (event.type === "pc_request") pcTasks?.onRequest(event);
+      else pcTasks?.onCancel(event);
+    },
+    onConnected: () => pcTasks?.refresh(),
     // Va directo a la ventana: no es una respuesta del asistente, no cuenta como actividad ni pasa por el historial.
     emit: (e) => sendToRenderer(IPC.assistantEvent, e),
     lemoInFront,
@@ -291,6 +318,15 @@ async function start(): Promise<void> {
   vnc = new VncLauncher({
     getClient: () => hostManager.getClient(),
     getConfiguredPath: () => store.get().vncViewerPath,
+  });
+
+  pcTasks = new PcTasks({
+    getClient: () => hostManager.getClient(),
+    enabled: () => store.get().acceptHostTasks,
+    busy: () => assistant.busy || pendingApprovals.size > 0,
+    run: (task) => runHostTask(task),
+    stop: () => stopAll(),
+    screenshot: () => computer.screenshot(),
   });
 
   computer = new Computer({
@@ -396,8 +432,18 @@ async function start(): Promise<void> {
   });
 
   assistant = new AssistantRouter({
+    configuredProvider: id => {
+      const auth = secrets.authState(id);
+      return id === "chatgpt" ? auth.connected && !!auth.planUsage : auth.hasKey;
+    },
+    modelCatalog: modelCatalog(s => listModels(s.provider, secrets, s)),
+    skills,
+    history: () => recorder.history(),
+    getSummary: () => recorder.lastCheckpoint()?.summary,
+    saveCheckpoint: (summary, previous) => recorder.saveCheckpoint(summary, previous),
     getSettings: () => store.get(),
     computer: screenRouter,
+    windowsUI: process.platform === "win32" ? windowsUI : undefined,
     emit,
     requestApproval,
     getCredentials,
@@ -412,16 +458,40 @@ async function start(): Promise<void> {
     onWorkingChange: (working: boolean) => {
       if (!working) endComputerAction();
     },
-  }, { getTranscript: () => recorder.turns() });
+  }, {
+    getTranscript: () => recorder.modelTurns(),
+    sessionId: () => recorder.currentId,
+    recovery: () => {
+      try { return recorder.recoverySlot(); } catch { return undefined; }
+    },
+  });
 
   configurePermissions();
   registerIpc();
   createWindow();
   createTray();
+  setupFace();
   registerHotkeys(store.get());
   hostManager.start();
-  hostAlerts.refresh();
+  refreshHostLinks();
+  pcTasks.start();
   mcp.startBackground();
+  try {
+    const pending=sessions.recovery();
+    for (const row of pending.list()) {
+      const session=sessions.preview(row.id);
+      if (!session || !eligible(row,store.get(),session.messages)) {
+        pending.clear(row.id);
+        emit({type:"notice",text:"Una tarea pendiente cambió de contexto o caducó. No la ejecuté."});
+        continue;
+      }
+      if (assistant.busy || recorder.currentId) break;
+      recorder.open(row.id);
+      assistant.resume();
+      void assistant.send(row.request,[],row);
+      break;
+    }
+  } catch { emit({type:"notice",text:"No se pudo recuperar el trabajo pendiente de forma segura."}); }
   void repointStartAtLogin();
   setTimeout(() => void updater.check(), 8_000);
   setInterval(() => void updater.check(), UPDATE_CHECK_MS);
@@ -501,10 +571,15 @@ function brainSettingsPatch(s: Settings): BrainSettingsPatch {
     effort: s.effort,
     memory: s.memory,
     saveHistory: s.saveHistory,
+    quotaBackups: s.hostQuotaBackups,
+    stepAccess: s.hostStepAccess,
+    providerRouting: s.hostProviderRouting,
+    autoModel: s.hostAutoModel,
     webSearch: s.webSearch,
     handsTools: s.handsTools,
     handsApprovalHost: s.handsApprovalHost,
     requireApproval: s.requireApproval,
+    contextLimit: s.contextLimit,
   };
 }
 
@@ -601,6 +676,10 @@ function sendWindowEvent(e: WindowEvent): void {
 
 function emit(e: AssistantEvent): void {
   bumpActivity();
+  if (hostTaskCapture) {
+    if (e.type === "message_done") hostTaskCapture.text = e.text;
+    else if (e.type === "error") hostTaskCapture.error = e.message;
+  }
   recorder.onAssistantEvent(e);
   sendToRenderer(IPC.assistantEvent, e);
   forwardToViewer(e);
@@ -669,14 +748,15 @@ function computeLayout(
 } {
   const C = LAYOUT.character;
   const M = LAYOUT.margin;
-  const W = WINDOW_SIZE.width;
-  const H = WINDOW_SIZE.height;
 
   const display = screen.getDisplayNearestPoint({
     x: Math.round(desired.x + C / 2),
     y: Math.round(desired.y + C / 2),
   });
   const area = display.workArea;
+  // Tamaño del chat de Ajustes, recortado para que la ventana quepa en esta pantalla.
+  const panel = panelSizeFor(area);
+  const { width: W, height: H } = windowSizeFor(panel.width, panel.height);
 
   // El cuadro del personaje entero debe caber dentro del área de trabajo.
   const cx = Math.round(clampRange(desired.x, area.x, area.x + area.width - C));
@@ -687,15 +767,16 @@ function computeLayout(
     // Puede salirse un poco del área; al soltar se recoloca.
     const kx = cx - keep.charX;
     const ky = cy - keep.charY;
+    const kept = windowSizeFor(keep.panelWidth, keep.panelHeight);
     return {
-      bounds: { x: kx, y: ky, width: W, height: H },
+      bounds: { x: kx, y: ky, width: kept.width, height: kept.height },
       layout: { ...keep, windowX: kx, windowY: ky },
       char: { x: cx, y: cy },
     };
   }
 
   // El chat va debajo si no cabe encima y debajo hay más sitio.
-  const need = LAYOUT.panelMaxHeight + LAYOUT.gap + M;
+  const need = panel.height + LAYOUT.gap + M;
   const roomAbove = cy - area.y;
   const roomBelow = area.y + area.height - (cy + C);
   const below = roomAbove < need && roomBelow > roomAbove;
@@ -709,7 +790,7 @@ function computeLayout(
 
   return {
     bounds: { x, y, width: W, height: H },
-    layout: { windowX: x, windowY: y, charX: cx - x, charY: cy - y, below, alignLeft },
+    layout: { windowX: x, windowY: y, charX: cx - x, charY: cy - y, below, alignLeft, panelWidth: panel.width, panelHeight: panel.height },
     char: { x: cx, y: cy },
   };
 }
@@ -722,7 +803,26 @@ let pendingRelayout: { next: ComputedLayout; timer: NodeJS.Timeout } | null = nu
 const RELAYOUT_TIMEOUT_MS = 200;
 
 function sameLocal(a: WindowLayout, b: WindowLayout): boolean {
-  return a.charX === b.charX && a.charY === b.charY && a.below === b.below && a.alignLeft === b.alignLeft;
+  return (
+    a.charX === b.charX &&
+    a.charY === b.charY &&
+    a.below === b.below &&
+    a.alignLeft === b.alignLeft &&
+    a.panelWidth === b.panelWidth &&
+    a.panelHeight === b.panelHeight
+  );
+}
+
+/** Ancho y alto máximo del chat (Ajustes), sin que la ventana pase del área de trabajo de la pantalla. */
+function panelSizeFor(area: Electron.Rectangle): { width: number; height: number } {
+  const s = liveChatSize ? { chatWidth: liveChatSize.width, chatHeight: liveChatSize.height } : store.get();
+  const M = LAYOUT.margin;
+  const fitW = area.width - 2 * M;
+  const fitH = area.height - LAYOUT.gap - LAYOUT.character - 2 * M;
+  return {
+    width: Math.max(CHAT_SIZE_LIMITS.width.min, Math.min(s.chatWidth, fitW)),
+    height: Math.max(CHAT_SIZE_LIMITS.height.min, Math.min(s.chatHeight, fitH)),
+  };
 }
 
 /**
@@ -730,12 +830,22 @@ function sameLocal(a: WindowLayout, b: WindowLayout): boolean {
  * live = arrastre en curso: la ventana se mueve en bloque. Si la posición interna del personaje
  * cambia, primero se oculta el contenido para que no se vea saltar.
  */
-function applyLayout(desired: { x: number; y: number }, live = false): void {
+function applyLayout(desired: { x: number; y: number }, live = false, immediate = false): void {
   const w = win;
   if (!w || w.isDestroyed()) return;
   const base = pendingRelayout?.next.layout ?? lastLayout;
   const next = computeLayout(desired, live && base ? base : undefined);
   charPos = next.char;
+
+  // Redimensionado del chat en curso: se aplica ya, sin ocultar el contenido en cada paso.
+  if (immediate) {
+    if (pendingRelayout) {
+      clearTimeout(pendingRelayout.timer);
+      pendingRelayout = null;
+    }
+    commitLayout(next);
+    return;
+  }
 
   if (pendingRelayout) {
     pendingRelayout.next = next;
@@ -814,6 +924,8 @@ function createWindow(): void {
 
   // Debe registrarse antes que cualquier otro did-finish-load: marca el renderer como listo.
   w.webContents.on("did-start-loading", () => {
+    device?.stop();
+    faceId = 0;
     rendererReady = false;
     setOverlayRegions([]);
   });
@@ -881,6 +993,8 @@ function createWindow(): void {
     e.preventDefault();
     finishHide();
   });
+  w.on("minimize", () => device?.stop());
+  w.on("hide", () => device?.stop());
   w.on("closed", () => {
     win = null;
   });
@@ -998,6 +1112,54 @@ function setStartAtLogin(on: boolean): boolean {
   return startsAtLogin();
 }
 
+let device: FaceConnection | undefined;
+let faceId = 0;
+
+function setupFace(): void {
+  const file = path.join(app.getPath("userData"), "esp-face.bin");
+  let locked = false;
+  let suspended = false;
+  const allowed = () => !locked && !suspended && rendererReady && win && !win.isDestroyed();
+  const active = () => allowed() && visible && !hiding && win!.isVisible() && !win!.isMinimized();
+  const gesture = (kind: FaceGesture) => {
+    if (!allowed()) return;
+    const shown = !!active();
+    switch (faceAction(kind, shown)) {
+      case "ignore": return;
+      case "hide": return hideLemo();
+      case "toggle_chat": sendWindowEvent({ type: "toggle_chat" }); break;
+      case "wake": if (!shown) showLemo(); break;
+    }
+    bumpActivity();
+  };
+  const state = () => active() ? faceId : 255;
+  const voice = (pressed: boolean, renew: boolean) => {
+    if (pressed && !active()) return;
+    if (pressed) bumpActivity();
+    sendWindowEvent({ type: "push_to_talk", pressed, renew, expires: Date.now()+650 });
+  };
+  let saved: unknown;
+  try {
+    if (fs.existsSync(file)) saved = JSON.parse(safeStorage.decryptString(fs.readFileSync(file)));
+  } catch { console.warn("No se pudo leer la vinculación de ESP-Face."); }
+  device = new FaceConnection(loadFaceConfig(saved), config => {
+    if (!safeStorage.isEncryptionAvailable()) throw new Error("Cifrado local no disponible.");
+    fs.writeFileSync(file+".tmp", safeStorage.encryptString(JSON.stringify(config)));
+    fs.renameSync(file+".tmp", file);
+  }, ({ mode, ip, key }) => mode === "ble"
+    ? connectBluetooth(key, state, gesture, voice)
+    : connectFace(ip, key, state, gesture, voice));
+  powerMonitor.on("lock-screen", () => { locked = true; device?.stop(); });
+  powerMonitor.on("unlock-screen", () => { locked = false; });
+  powerMonitor.on("suspend", () => { suspended = true; device?.stop(); });
+  powerMonitor.on("resume", () => { suspended = false; });
+  app.once("before-quit", () => device?.close());
+  onIpc(IPC.faceState, (state, tone) => {
+    if (typeof state === "string" && (tone === null || typeof tone === "string")) faceId = animation(state, tone);
+  });
+  handleIpc(IPC.faceDevice, command => device!.handle(command));
+}
+
 function showLemo(focusInput = false): void {
   if (!win || win.isDestroyed()) return;
   if (hideTimer) {
@@ -1005,6 +1167,7 @@ function showLemo(focusInput = false): void {
     hideTimer = null;
   }
   // El juego puede minimizarse si la ventana flotante le quita el foco al mostrarse.
+  if (win.isMinimized()) win.restore();
   if (!win.isVisible()) win.showInactive();
   visible = true;
   hiding = false;
@@ -1015,6 +1178,7 @@ function showLemo(focusInput = false): void {
 
 function hideLemo(): void {
   if (!visible || hiding) return;
+  device?.stop();
   hiding = true;
   sendWindowEvent({ type: "disappear" });
   hideTimer = setTimeout(finishHide, HIDE_FALLBACK_MS);
@@ -1052,28 +1216,112 @@ function lemoInFront(): boolean {
   return visible && !hiding && !!win && !win.isDestroyed() && win.isFocused();
 }
 
+/** Conexión con el host al día: avisos, permisos y encargos del portátil. */
+function refreshHostLinks(): void {
+  hostAlerts.refresh();
+  pcTasks?.refresh();
+}
+
+/**
+ * Hace en este PC un encargo del portátil (herramienta ask_pc): conversación nueva, el encargo como
+ * mensaje del usuario y la respuesta final de vuelta. Nunca lanza.
+ */
+async function runHostTask(task: string): Promise<PcTaskOutcome> {
+  if (assistant.busy) return { ok: false, text: "El Lemo del PC está ocupado con otra tarea. Inténtalo dentro de un rato." };
+  showLemo();
+  assistant.reset("Encargo del portátil.");
+  recorder.onUserMessage(`Encargo del portátil: ${task}`);
+  emit({ type: "external_message", text: task, tag: "Encargo del portátil" });
+  const outgoing =
+    "Encargo del Lemo del portátil. El usuario te lo pidió allí (quizá desde el móvil) y puede no estar delante de este PC; " +
+    "los permisos que pidas le llegan al móvil.\n\n" +
+    task +
+    "\n\nCuando termines, responde con un resumen breve de lo que hiciste y del resultado: esa respuesta es lo que recibe el portátil.";
+  const capture = { text: "", error: "" };
+  hostTaskCapture = capture;
+  try {
+    await assistant.send(outgoing, []);
+  } catch (err) {
+    capture.error = errorMessage(err);
+  } finally {
+    if (hostTaskCapture === capture) hostTaskCapture = null;
+  }
+  const text = capture.text.trim();
+  if (text) return { ok: true, text };
+  return { ok: false, text: capture.error || "El Lemo del PC terminó sin respuesta." };
+}
+
+/**
+ * Permiso durante un encargo del portátil: se pide allí (sale en el móvil y, con los avisos encendidos,
+ * también aquí como tarjeta del portátil). Si el host no responde, undefined: se pide aquí.
+ */
+async function requestHostTaskApproval(taskId: string, summary: string, opts?: ApprovalOptions): Promise<boolean | undefined> {
+  const client = hostManager.getClient();
+  if (!client) return undefined;
+  const ac = new AbortController();
+  const abortOnStop = (): void => ac.abort();
+  hostApprovalAborts.add(abortOnStop);
+  try {
+    const res = await client.pcApproval(
+      { id: taskId, summary, ...(opts?.choices ? { choices: opts.choices } : {}), ...(opts?.kind ? { kind: opts.kind } : {}) },
+      ac.signal,
+    );
+    if (!opts?.choices) return res.allow;
+    if (!res.allow || res.choice === undefined || !opts.choices[res.choice]) return false;
+    opts.select?.(res.choice);
+    return true;
+  } catch (err) {
+    if (ac.signal.aborted) return false;
+    // 404: el encargo ya terminó en el portátil. Otro fallo: se pregunta aquí.
+    if (err instanceof HostApiError && err.status === 404) return false;
+    return undefined;
+  } finally {
+    hostApprovalAborts.delete(abortOnStop);
+  }
+}
+
+/** Permisos de encargos que esperan al portátil: se cancelan al detener. */
+const hostApprovalAborts = new Set<() => void>();
+
 function requestApproval(summary: string, opts?: ApprovalOptions): Promise<boolean> {
+  const taskId = pcTasks?.activeTaskId();
+  if (taskId) {
+    return requestHostTaskApproval(taskId, summary, opts).then((answer) => answer ?? requestLocalApproval(summary, opts));
+  }
+  return requestLocalApproval(summary, opts);
+}
+
+function requestLocalApproval(summary: string, opts?: ApprovalOptions): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     // Hay que poder pulsar «Permitir»: aunque Lemo acabe de usar el mouse, vuelve a aceptar clics.
     endComputerAction();
     if (!visible) showLemo();
     const id = crypto.randomUUID();
-    const finish = (approved: boolean): void => {
+    const finish = (approved: boolean, choice?: number): void => {
+      if (!pendingApprovals.delete(id)) return;
       clearTimeout(timer);
-      if (pendingApprovals.delete(id)) resolve(approved);
+      if (!opts?.choices) {
+        resolve(approved && choice === undefined);
+        return;
+      }
+      emit({ type: "approval_cancelled", id });
+      if (!approved || choice === undefined || !opts.choices[choice]) return resolve(false);
+      opts.select?.(choice);
+      resolve(true);
     };
     // Un handoff espera a que el usuario haga algo en el host: más tiempo que un permiso normal.
     const timer = setTimeout(
       () => finish(false),
-      opts?.kind === "handoff" ? HANDOFF_APPROVAL_TIMEOUT_MS : APPROVAL_TIMEOUT_MS,
+      opts?.choices || opts?.kind === "handoff" ? HANDOFF_APPROVAL_TIMEOUT_MS : APPROVAL_TIMEOUT_MS,
     );
     pendingApprovals.set(id, finish);
-    emit({ type: "approval_request", id, summary, ...(opts?.kind ? { kind: opts.kind } : {}) });
+    emit({ type: "approval_request", id, summary, choices: opts?.choices, ...(opts?.kind ? { kind: opts.kind } : {}) });
   });
 }
 
 function stopAll(): void {
   assistant.stop();
+  for (const abort of [...hostApprovalAborts]) abort();
   for (const finish of [...pendingApprovals.values()]) finish(false);
 }
 
@@ -1194,7 +1442,12 @@ function isOverlayRegion(value: unknown): value is OverlayRegion {
   const { x, y, width, height } = value as OverlayRegion;
   return [x, y, width, height].every(Number.isSafeInteger) &&
     x >= 0 && y >= 0 && width > 0 && height > 0 &&
-    x + width <= WINDOW_SIZE.width && y + height <= WINDOW_SIZE.height;
+    x + width <= currentWindowSize().width && y + height <= currentWindowSize().height;
+}
+
+/** Tamaño de la ventana con la última colocación (el del chat por defecto si aún no hay). */
+function currentWindowSize(): { width: number; height: number } {
+  return lastLayout ? windowSizeFor(lastLayout.panelWidth, lastLayout.panelHeight) : WINDOW_SIZE;
 }
 
 function setOverlayRegions(regions: OverlayRegion[]): void {
@@ -1285,9 +1538,15 @@ function registerIpc(): void {
           return;
         }
       }
-      // El historial guarda el texto del usuario y sus adjuntos (recorder); el modelo recibe la indicación de llamada.
-      recorder.onUserMessage(turnTextWithAttachments(text, files));
       const base = text.trim() === "" ? ATTACHMENTS_ONLY_TEXT : text;
+      const record = turnTextWithAttachments(text, files);
+      // Lemo está trabajando: el mensaje va en cola y le llega en su siguiente paso (el recorder lo
+      // guarda entonces, con interjection_read, para que quede en orden).
+      if (opts.voiceCall !== true && assistant.interject({ id: typeof opts.id === "string" ? opts.id : "", text: base, record, attachments: files })) {
+        return;
+      }
+      // El historial guarda el texto del usuario y sus adjuntos (recorder); el modelo recibe la indicación de llamada.
+      recorder.onUserMessage(record);
       const outgoing = opts.voiceCall === true ? `${base}\n\n${VOICE_CALL_HINT}` : base;
       await assistant.send(outgoing, files);
     })().catch((err: unknown) => emitError(errorMessage(err)));
@@ -1319,15 +1578,16 @@ function registerIpc(): void {
   onIpc(IPC.stop, () => stopAll());
   onIpc(IPC.newConversation, () => newConversation());
 
-  onIpc(IPC.respondApproval, (id, approved) => {
+  onIpc(IPC.respondApproval, (id, approved, index) => {
+    const choice = typeof index === "number" && Number.isInteger(index) ? index : undefined;
     if (typeof id !== "string") return;
     bumpActivity();
     // Los permisos del portátil (prefijo "host:") se responden en el host; el resto, aquí.
     if (id.startsWith(HOST_APPROVAL_PREFIX)) {
-      void hostAlerts.respond(id, approved === true);
+      void hostAlerts.respond(id, approved === true, choice);
       return;
     }
-    pendingApprovals.get(id)?.(approved === true);
+    pendingApprovals.get(id)?.(approved === true, choice);
   });
 
   handleIpc(IPC.getSettings, () => toPublic());
@@ -1343,8 +1603,12 @@ function registerIpc(): void {
       registerHotkeys(after);
     }
     if (before.showInCaptures !== after.showInCaptures) applyCaptureVisibility(after);
+    // Tamaño del chat: la ventana cambia de tamaño y se recoloca junto al personaje.
+    if (before.chatWidth !== after.chatWidth || before.chatHeight !== after.chatHeight) {
+      applyLayout(charPos ?? defaultCharPos());
+    }
     hostManager.refresh();
-    hostAlerts.refresh();
+    refreshHostLinks();
     scheduleBrainSync();
     return toPublic();
   });
@@ -1419,6 +1683,24 @@ function registerIpc(): void {
     listModels(parseProviderId(provider), secrets, store.get(), parseModelListDraft(draft)),
   );
 
+  handleIpc(IPC.setSkillLearning, enabled => {
+    if (typeof enabled !== "boolean") throw new Error("Preferencia inválida.");
+    return skills.setLearning(enabled);
+  });
+  handleIpc(IPC.previewSkill, name => {
+    if (typeof name !== "string") throw new Error("Skill inválida.");
+    return skills.preview(name);
+  });
+  handleIpc(IPC.listSkills, () => skills.list());
+  handleIpc(IPC.createSkill, source => {
+    if (typeof source !== "string") throw new Error("Skill inválida.");
+    return skills.create(source);
+  });
+  handleIpc(IPC.openSkills, async () => {
+    await skills.ensure();
+    const error = await shell.openPath(skills.root);
+    if (error) throw new Error(error);
+  });
   handleIpc(IPC.listMemories, () => memory.list());
   handleIpc(IPC.getExpressions, () => expressions.list());
 
@@ -1432,29 +1714,33 @@ function registerIpc(): void {
 
   handleIpc(IPC.listSessions, () => sessionList());
 
-  handleIpc(IPC.openSession, (id) => {
+  handleIpc(IPC.openSession, async (id) => {
     const sid = parseSessionId(id);
     stopAll();
+    await sessions.flush();
     const s = recorder.open(sid);
-    assistant.loadHistory(s.messages);
+    assistant.resume();
     bumpActivity();
     return s;
   });
 
   handleIpc(IPC.deleteSession, async (id) => {
     const sid = parseSessionId(id);
-    const wasCurrent = recorder.currentId === sid;
-    await sessions.remove(sid);
-    if (wasCurrent) {
+    if (recorder.currentId === sid) {
+      stopAll();
       recorder.forget(sid);
       assistant.reset("Nueva conversación.");
     }
+    assistant.forgetParked(sid);
+    await sessions.remove(sid);
     return sessionList();
   });
 
   handleIpc(IPC.clearSessions, async () => {
-    await sessions.clear();
+    stopAll();
     assistant.reset("Nueva conversación.");
+    assistant.forgetParked();
+    await sessions.clear();
   });
 
   // ---------- Lemo Host ----------
@@ -1464,14 +1750,14 @@ function registerIpc(): void {
     if (address.length > 300 || code.length > 64) throw new Error("Datos de emparejamiento no válidos.");
     bumpActivity();
     return hostManager.pair(address, code).then((status) => {
-      hostAlerts.refresh();
+      refreshHostLinks();
       return status;
     });
   });
 
   handleIpc(IPC.unpairHost, () =>
     hostManager.unpair().then((status) => {
-      hostAlerts.refresh();
+      refreshHostLinks();
       return status;
     }),
   );
@@ -1519,8 +1805,9 @@ function registerIpc(): void {
       if (!d.hostId && tempData.hostId) d.hostId = tempData.hostId;
     });
 
-    await client.putBrainCredentials({ provider: "chatgpt", chatgpt: session });
-    return client.putBrainSettings({ ...brainSettingsPatch(store.get()), provider: "chatgpt" });
+    const status = await client.putBrainCredentials({ provider: "chatgpt", chatgpt: session });
+    const provider = status.connectedProviders && status.configured ? status.provider : "chatgpt";
+    return client.putBrainSettings({ ...brainSettingsPatch(store.get()), provider });
   });
 
   // Usa en el cerebro la clave de API que este PC ya tiene para ese proveedor. Solo por petición explícita.
@@ -1532,11 +1819,33 @@ function registerIpc(): void {
     }
     const client = requireBrainClient();
     bumpActivity();
-    await client.putBrainCredentials({ provider: id, apiKey });
-    return client.putBrainSettings({ ...brainSettingsPatch(store.get()), provider: id });
+    const settings = store.get();
+    const baseUrl = settings.providers[id].baseUrl;
+    if (id === "custom" && !baseUrl.trim()) throw new Error("Guarda primero la URL de la API.");
+    const status = await client.putBrainCredentials({ provider: id, apiKey,
+      ...(id === "custom" || id === "ollama" || id === "basalt" ? { baseUrl } : {}) });
+    const active = status.connectedProviders && status.configured ? status.provider : id;
+    return client.putBrainSettings({ ...brainSettingsPatch(settings), provider: active });
   });
 
-  handleIpc(IPC.hostBrainDisconnect, (): Promise<BrainStatus> => requireBrainClient().deleteBrainCredentials());
+  handleIpc(IPC.hostBrainDisconnect, (id): Promise<BrainStatus> =>
+    requireBrainClient().deleteBrainCredentials(id === undefined ? undefined : parseProviderId(id)));
+
+  handleIpc(IPC.hostBrainModels, async (provider): Promise<BrainModel[]> => {
+    bumpActivity();
+    return (await requireBrainClient().brainModels(parseProviderId(provider))).models;
+  });
+
+  handleIpc(IPC.hostBrainSelect, async (raw): Promise<BrainStatus> => {
+    bumpActivity();
+    const client = requireBrainClient();
+    if (raw === null) return client.selectBrain(null);
+    if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("Selección no válida.");
+    const { provider, model, effort } = raw as Record<string, unknown>;
+    if (typeof model !== "string" || !model.trim() || model.length > 200) throw new Error("Elige un modelo.");
+    if (typeof effort !== "string" || effort.length > 20) throw new Error("Razonamiento no válido.");
+    return client.selectBrain({ provider: parseProviderId(provider), model: model.trim(), effort });
+  });
 
   // Tareas programadas (pantalla de ajustes). Las guarda y ejecuta el Lemo Host emparejado.
   handleIpc(IPC.tasksList, (): Promise<TasksResponse> => requireBrainClient().listTasks());
@@ -1719,6 +2028,28 @@ function registerIpc(): void {
     applyLayout({ x, y }, live === true);
   });
 
+  onIpc(IPC.resizeChat, (width, height, done) => {
+    if (typeof width !== "number" || typeof height !== "number") return;
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return;
+    const size = {
+      width: Math.round(clampRange(width, CHAT_SIZE_LIMITS.width.min, CHAT_SIZE_LIMITS.width.max)),
+      height: Math.round(clampRange(height, CHAT_SIZE_LIMITS.height.min, CHAT_SIZE_LIMITS.height.max)),
+    };
+    bumpActivity();
+    liveChatSize = size;
+    applyLayout(charPos ?? defaultCharPos(), false, true);
+    if (done !== true) return;
+    // Se guarda lo que cabe en esta pantalla (lo que el usuario ve), no lo que pidió al pasarse.
+    const fitted = lastLayout ? { width: lastLayout.panelWidth, height: lastLayout.panelHeight } : size;
+    liveChatSize = null;
+    try {
+      store.update({ chatWidth: fitted.width, chatHeight: fitted.height });
+    } catch (err) {
+      emitError(errorMessage(err));
+    }
+    applyLayout(charPos ?? defaultCharPos(), false, true);
+  });
+
   onIpc(IPC.relayoutReady, () => finishRelayout());
 
   onIpc(IPC.hideDone, () => {
@@ -1750,16 +2081,17 @@ function quitApp(): void {
   if (idleTimer) clearInterval(idleTimer);
   if (brainSyncTimer) clearTimeout(brainSyncTimer);
   hostAlerts.dispose();
+  pcTasks?.dispose();
   hostManager.stop();
   // Cierra el servidor local del escritorio remoto; TigerVNC (si está abierto) sigue abierto.
   vnc.dispose();
   screenViewer.dispose();
   globalShortcut.unregisterAll();
-  assistant.stop();
+  assistant.stop(true);
   // El router libera también el Computer local (computer) que le pasamos.
   screenRouter.dispose();
   windowsSpeech.dispose();
   // Cierra las conexiones MCP y los programas de los servidores locales.
   void mcp.closeAll();
-  app.quit();
+  void sessions.flush().then(() => app.quit());
 }

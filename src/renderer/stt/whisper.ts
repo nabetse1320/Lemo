@@ -42,6 +42,24 @@ interface PendingRequest {
   onProgress?(progress: WhisperProgress): void;
 }
 const pending = new Map<number, PendingRequest>();
+const IDLE_MS = 3 * 60_000;
+let idleTimer: number | undefined;
+let users = 0;
+
+/** Mantiene el modelo durante una escucha o toda una llamada, incluso entre turnos. */
+export function retainWhisper(): () => void {
+  window.clearTimeout(idleTimer);
+  users++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    users--;
+    if (users === 0 && worker) {
+      idleTimer = window.setTimeout(releaseWhisperWorkerIfIdle, IDLE_MS);
+    }
+  };
+}
 
 /** Reconocedor de Whisper: captura con mic.ts y transcribe en el Worker de transformers.js. */
 export class WhisperRecognizer implements Recognizer {
@@ -49,6 +67,7 @@ export class WhisperRecognizer implements Recognizer {
   private busy = false;
   private session: MicSession | null = null;
   private aborted = false;
+  private stopping = false;
   private disposed = false;
 
   constructor(private readonly model: WhisperModel) {}
@@ -58,10 +77,12 @@ export class WhisperRecognizer implements Recognizer {
     if (this.busy) throw new SttError("busy", "Ya estoy escuchando.");
     this.busy = true;
     this.aborted = false;
+    this.stopping = false;
+    const release = retainWhisper();
     try {
       const session = await startMic(options);
       this.session = session;
-      if (this.aborted) session.abort();
+      if (this.aborted || this.stopping) session.abort();
       const utterance = await session.done;
       this.session = null;
       if (this.aborted || utterance.speechMs < MIN_SPEECH_MS) return "";
@@ -73,10 +94,12 @@ export class WhisperRecognizer implements Recognizer {
     } finally {
       this.session = null;
       this.busy = false;
+      release();
     }
   }
 
   stop(): void {
+    this.stopping = true;
     this.session?.stop();
   }
 
@@ -145,11 +168,17 @@ async function transcribe(model: WhisperModel, audio: Float32Array): Promise<str
 /** Envía una petición al Worker y espera su respuesta final (los progress se reenvían aparte). */
 function call(message: WhisperWorkerIn, onProgress?: (progress: WhisperProgress) => void): Promise<WhisperWorkerOut> {
   const w = getWorker();
+  const release = retainWhisper();
   return new Promise<WhisperWorkerOut>((resolve, reject) => {
     pending.set(message.id, { resolve, reject, onProgress });
     const transfer: Transferable[] = message.type === "transcribe" ? [message.audio.buffer] : [];
-    w.postMessage(message, transfer);
-  });
+    try {
+      w.postMessage(message, transfer);
+    } catch (error) {
+      pending.delete(message.id);
+      reject(error);
+    }
+  }).finally(release);
 }
 
 function getWorker(): Worker {
@@ -157,9 +186,10 @@ function getWorker(): Worker {
   const created = new Worker("stt-worker.js", { type: "module" });
   created.onmessage = (event: MessageEvent<WhisperWorkerOut>) => dispatch(event.data);
   created.onerror = (event: ErrorEvent) => {
+    if (worker !== created) return;
     const error = new SttError("other", `El motor de Whisper falló: ${event.message || "error desconocido"}`);
     created.terminate();
-    if (worker === created) worker = null;
+    worker = null;
     for (const [id, request] of pending) {
       pending.delete(id);
       request.reject(error);
@@ -186,7 +216,8 @@ function dispatch(message: WhisperWorkerOut): void {
 
 /** Cierra el Worker (y los modelos cargados en él) si ya no hay peticiones en curso. */
 function releaseWhisperWorkerIfIdle(): void {
-  if (!worker || pending.size > 0) return;
+  if (!worker || users > 0 || pending.size > 0) return;
+  window.clearTimeout(idleTimer);
   worker.terminate();
   worker = null;
 }

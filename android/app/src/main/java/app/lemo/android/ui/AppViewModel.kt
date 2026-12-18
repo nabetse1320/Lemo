@@ -288,6 +288,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Estado del cerebro: aviso de configuración, permisos pendientes y conversaciones ocupadas. */
+    suspend fun brainModels(provider: String) = repo.brainModels(provider)
+
+    suspend fun selectBrain(provider: String?, model: String, effort: String) {
+        val status = repo.selectBrain(provider, model, effort)
+        _sessions.update { it.copy(brain = status) }
+        _chat.update { it.copy(subtitle = subtitleFor(status.provider, status.model)) }
+        toast("IA del portátil actualizada · " + status.model)
+    }
+
+    suspend fun setBrainContextLimit(tokens: Long) {
+        val status = repo.setBrainContextLimit(tokens)
+        _sessions.update { it.copy(brain = status) }
+    }
+
     fun refreshBrain() {
         viewModelScope.launch {
             try {
@@ -332,6 +346,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _screen.value = Screen.Chat
         if (sessionId != null) loadJob = viewModelScope.launch { loadSession(sessionId) }
         refreshBrain()
+    }
+
+    /** Lemo flotante abre el chat: si la app no tiene ninguna conversación abierta, empieza una nueva. */
+    fun ensureFloatingChat() {
+        if (_screen.value != Screen.Chat && config.value != null) openChat(null)
     }
 
     /** Vuelve a la lista. La conversación deja de recibir eventos en pantalla hasta volver a abrirla. */
@@ -506,12 +525,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun respondApproval(id: String, allow: Boolean) {
+    fun respondApproval(id: String, allow: Boolean, choice: Int? = null) {
         val previous = _approvals.value[id]
         _approvals.update { it - id }
         viewModelScope.launch {
             try {
-                repo.respondApproval(id, allow)
+                repo.respondApproval(id, allow, choice)
             } catch (e: LemoException) {
                 // 404: ya no estaba pendiente (se resolvió en otro sitio); no hay nada que volver a mostrar.
                 if (e.status != 404) {
@@ -947,7 +966,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             AgentEvent.Resumed -> refreshAll()
             is AgentEvent.SessionUpdated -> onSessionUpdated(event.session)
             is AgentEvent.ApprovalRequest -> _approvals.update {
-                it + (event.id to PendingApproval(event.id, live.sessionId, event.summary, System.currentTimeMillis(), event.kind))
+                it + (event.id to PendingApproval(event.id, live.sessionId, event.summary, System.currentTimeMillis(), event.kind, event.choices))
             }
             is AgentEvent.ApprovalResolved -> _approvals.update { it - event.id }
             // Los avisos no van al chat (los muestra el sistema).
@@ -1035,7 +1054,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         _chat.update { it.copy(busy = false, status = null) }
         sendingNew = false
-        if (_speakReplies.value) speaker.speak(text)
+        if (_speakReplies.value) speaker.speak(spokenReply(text))
     }
 
     private fun addFile(file: SharedFile) {

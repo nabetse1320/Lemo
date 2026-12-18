@@ -114,7 +114,8 @@ export async function startMic(options: ListenOptions): Promise<MicSession> {
   source.connect(processor);
   // El nodo debe llegar al destino para que el navegador procese; no escribe nada en la salida.
   processor.connect(ctx.destination);
-  await ctx.resume().catch(() => undefined);
+  // Devuelve la sesión enseguida para poder soltar durante la reanudación del audio.
+  void ctx.resume().catch(() => end(EMPTY));
   options.onState?.("listening");
 
   return {

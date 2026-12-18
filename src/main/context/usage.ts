@@ -67,6 +67,8 @@ export interface UsageInput {
   /** Tokens que dijo la API: entrada de la petición (con caché) y salida de su respuesta. */
   actual?: { input: number; output: number };
   limit: number;
+  /** Ventana máxima del modelo si el tope de Ajustes la recorta. */
+  modelLimit?: number;
   limitKnown: boolean;
 }
 
@@ -113,6 +115,7 @@ export function computeContextUsage(input: UsageInput): ContextUsage {
     model: input.model,
     used,
     limit: Math.max(1, Math.round(input.limit)),
+    ...(input.modelLimit && input.modelLimit > input.limit ? { modelLimit: Math.round(input.modelLimit) } : {}),
     limitKnown: input.limitKnown,
     estimated,
     parts,

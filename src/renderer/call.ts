@@ -1,6 +1,6 @@
 import { stripMarkdown } from "./markdown";
 import { reportSttError, SttHolder, type VoiceUi } from "./dictation";
-import { SttError, type ListenOptions, type Recognizer } from "./stt";
+import { retainWhisper, SttError, type ListenOptions, type Recognizer } from "./stt";
 import { cancelSpeech, speak, speakQueued, speechIdle } from "./voice";
 import type { CharacterState, PublicSettings } from "../shared/types";
 
@@ -40,6 +40,7 @@ const INACTIVE = "Llamada terminada por inactividad.";
 
 export class CallController {
   private active = false;
+  private releaseWhisper?: () => void;
   /** Cargando el motor antes de la primera escucha. */
   private preparing = false;
   /** Lemo pide permiso para controlar el equipo: el micrófono se pausa hasta que el usuario responde. */
@@ -79,6 +80,7 @@ export class CallController {
     if (!s || this.active) return;
     const id = ++this.session;
     this.active = true;
+    if (s.sttEngine === "whisper") this.releaseWhisper = retainWhisper();
     this.preparing = true;
     this.paused = false;
     this.awaitingReply = false;
@@ -114,6 +116,8 @@ export class CallController {
     const wasAwaiting = this.awaitingReply;
     this.session++;
     this.active = false;
+    this.releaseWhisper?.();
+    this.releaseWhisper = undefined;
     this.preparing = false;
     this.paused = false;
     this.awaitingReply = false;

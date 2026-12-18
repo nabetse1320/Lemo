@@ -69,6 +69,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.lemo.android.files.SavedFile
 import app.lemo.android.protocol.PendingApproval
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 
 /**
  * Elemento del historial. El usuario va en burbuja a la derecha; Lemo escribe a todo el ancho
@@ -140,15 +143,7 @@ fun ChatItemView(
                 if (item.streaming && item.text.isEmpty()) {
                     TypingDots(Modifier.padding(top = 10.dp))
                 } else {
-                    val codeBackground = MaterialTheme.colorScheme.surfaceVariant
-                    SelectionContainer {
-                        Text(
-                            text = markdownToAnnotated(item.text, codeBackground),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
+                    ReplyContent(item.text,item.streaming)
                 }
                 item.files.forEach { file ->
                     Spacer(Modifier.height(10.dp))
@@ -283,7 +278,7 @@ fun FileCard(
 @Composable
 fun ApprovalCard(
     approval: PendingApproval,
-    onAnswer: (id: String, allow: Boolean) -> Unit,
+    onAnswer: (id: String, allow: Boolean, choice: Int?) -> Unit,
     onOpenScreen: (() -> Unit)? = null,
 ) {
     val lines = approval.summary.lines()
@@ -320,7 +315,7 @@ fun ApprovalCard(
                 }
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    if (handoff) "Lemo necesita tu ayuda" else "Lemo pide permiso",
+                    if (approval.choices.isNotEmpty()) "Lemo tiene una pregunta" else if (handoff) "Lemo necesita tu ayuda" else "Lemo pide permiso",
                     style = MaterialTheme.typography.labelLarge,
                     color = accent,
                 )
@@ -367,14 +362,25 @@ fun ApprovalCard(
                 )
             }
             Spacer(Modifier.height(14.dp))
-            Row(
+            if (approval.choices.isNotEmpty()) {
+                Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                    approval.choices.forEachIndexed { index, label ->
+                        Button(onClick = { onAnswer(approval.id, true, index) }, modifier = Modifier.fillMaxWidth()) {
+                            Text(label)
+                        }
+                    }
+                    OutlinedButton(onClick = { onAnswer(approval.id, false, null) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Cancelar")
+                    }
+                }
+            } else Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                OutlinedButton(onClick = { onAnswer(approval.id, false) }, modifier = Modifier.weight(1f).height(46.dp)) {
+                OutlinedButton(onClick = { onAnswer(approval.id, false, null) }, modifier = Modifier.weight(1f).height(46.dp)) {
                     Text(if (handoff) "Cancelar" else "No")
                 }
-                Button(onClick = { onAnswer(approval.id, true) }, modifier = Modifier.weight(1f).height(46.dp)) {
+                Button(onClick = { onAnswer(approval.id, true, null) }, modifier = Modifier.weight(1f).height(46.dp)) {
                     Text(if (handoff) "Ya terminé" else "Permitir")
                 }
             }

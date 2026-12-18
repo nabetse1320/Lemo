@@ -9,7 +9,11 @@ import type { IScreenRouter } from "../screen/types";
 import type { IMcp } from "../mcp/toolset";
 import type { IExpressions } from "../expressions";
 import type { ICamera } from "../camera";
+import type { IPhone } from "../phone";
+import type { IPc } from "../pc";
 import type { EngineAttachment } from "./attachments";
+import type { Interjection } from "./interject";
+import type { HistoryReader } from "../context/history";
 
 /** Credenciales resueltas para una petición. */
 export interface Credentials {
@@ -20,6 +24,18 @@ export interface Credentials {
 }
 
 export interface EngineDeps {
+  progress?: () => import("./quota").TurnProgress | undefined;
+  quotaFailure?: (error:unknown) => void;
+  configuredProvider?: (id: ProviderId) => boolean;
+  modelCatalog?: (s: Settings) => Promise<import("../../shared/types").ModelInfo[]>;
+  linuxUI?: EngineDeps["windowsUI"];
+  windowsUI?: (key: string | undefined, signal: AbortSignal) => Promise<import("../agent/work").DesktopResult>;
+  skillOptOut?: () => AbortSignal;
+  skills?: Pick<import("../skills").SkillLibrary, "resolve" | "learningEnabled" | "learn"> & Partial<Pick<import("../skills").SkillLibrary,"lessons"|"saveLessons">>;
+  /** Solo el texto visible de la conversación en curso. */
+  history?: HistoryReader;
+  getSummary?: () => string | undefined;
+  saveCheckpoint?: (summary: string, previous?: SessionTurn[]) => void;
   getSettings: () => Settings;
   /**
    * Control de la pantalla: el router reparte entre este PC y el host emparejado (IComputer +
@@ -102,6 +118,24 @@ export interface EngineDeps {
    * foto vuelve al modelo como imagen. Opcional: sin él (cerebro del host), no se ofrece.
    */
   camera?: ICamera;
+  /**
+   * Teléfono del usuario (herramienta phone, ver phone.ts). Solo lo define el cerebro del host. Los
+   * motores la ofrecen solo con visión y ejecutan sus llamadas con phone.run, que pide su propio
+   * permiso; no cuenta para la aprobación ni los fallos del computer use. La captura vuelve como imagen.
+   */
+  phone?: IPhone;
+  /**
+   * Lemo del PC de Windows (herramienta ask_pc, ver pc.ts). Solo lo define el cerebro del host, y solo
+   * mientras el PC está conectado y acepta encargos. pc.run pide su propio permiso.
+   */
+  pc?: IPc;
+  /**
+   * Mensajes que el usuario escribió mientras el motor trabajaba (ver interject.ts). Los motores los
+   * recogen tras cada lote de resultados de herramientas (si no se detuvo) y los añaden al historial
+   * junto a esos resultados, con interjectionPrompt y sus adjuntos. Quien los entrega avisa a la UI.
+   * Opcional: sin él (cerebro del host), no se recogen.
+   */
+  takeInterjections?: () => Interjection[];
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */

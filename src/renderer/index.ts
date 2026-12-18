@@ -241,8 +241,14 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       replySpeaking = false;
       break;
     }
+    case "interjection_read":
+      chat.markInterjectionsRead(e.ids);
+      break;
+    case "interjection_dropped":
+      chat.markInterjectionsDropped(e.ids);
+      break;
     case "approval_request":
-      chat.showApproval({ id: e.id, summary: e.summary, kind: e.kind, source: e.source, sessionTitle: e.sessionTitle });
+      chat.showApproval({ id: e.id, summary: e.summary, choices: e.choices, kind: e.kind, source: e.source, sessionTitle: e.sessionTitle });
       call.onApprovalRequested();
       break;
     case "approval_cancelled":
@@ -266,6 +272,10 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       break;
     case "notice":
       chat.showNotice(e.text);
+      break;
+    case "external_message":
+      if (!chat.isOpen()) chat.open(false);
+      chat.showExternalMessage(e.text, e.tag);
       break;
     case "context_usage":
       chat.setContextUsage(e.usage);
@@ -300,6 +310,20 @@ async function hideAnimated(): Promise<void> {
 
 window.lemo.onWindowEvent((e: WindowEvent) => {
   switch (e.type) {
+    case "toggle_chat":
+      chat.toggle();
+      break;
+    case "push_to_talk":
+      if (e.pressed && e.expires <= Date.now()) return;
+      if (e.renew) {
+        dictation.renewHold();
+      } else if (e.pressed) {
+        if (!call.isActive()) {
+          chat.open(false);
+          dictation.pushToTalkStart();
+        }
+      } else dictation.pushToTalkStop();
+      break;
     case "appear":
       void character.playAppear().then(() => {
         if (!chat.isOpen()) chat.open(false);

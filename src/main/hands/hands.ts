@@ -22,6 +22,7 @@ import {
   resolveToolPath,
   runExec,
   runFs,
+  checkedFs,
   type PathFlavor,
 } from "../../hands-core";
 import {
@@ -390,11 +391,14 @@ function formatList(res: Extract<FsResponse, { op: "list" }>, label: string): st
 
 /** Texto para el modelo de una operación de archivos (no lectura ni lista). */
 function formatFs(res: FsResponse, label: string): string {
+  const verification = (res.op === "write" || res.op === "edit") && res.verified
+    ? " Bytes comprobados. Si es código, verifica también el comportamiento con pruebas pertinentes."
+    : "";
   switch (res.op) {
     case "write":
-      return `${res.created ? "Creado" : "Sobrescrito"} ${res.path} (${fmtSize(res.size)}) en ${label}.`;
+      return `${res.created ? "Creado" : "Sobrescrito"} ${res.path} (${fmtSize(res.size)}) en ${label}.${verification}`;
     case "edit":
-      return `Editado ${res.path} (${fmtSize(res.size)}) en ${label}.`;
+      return `Editado ${res.path} (${fmtSize(res.size)}) en ${label}.${verification}`;
     case "mkdir":
       return res.created
         ? `Carpeta creada: ${res.path} en ${label}.`
@@ -431,6 +435,49 @@ function formatExec(res: ExecResponse): string {
 
 export class Hands implements IHands {
   private infoCache: { client: HostClient; info: ToolsInfo; at: number } | null = null;
+  // Cache only the bounded, formatted result. No global content store on the host.
+  private readonly reads = new Map<string,{text:string;version:string;at:number}>();
+  private clientForReads?: HostClient;
+  private generation = 0;
+
+  clearResults() {
+    this.generation++;
+    this.reads.clear();
+    this.clientForReads = undefined;
+  }
+
+  private async observeFile(where:Where, abs:string, req:FsRequest, signal:AbortSignal):Promise<HandsCallResult> {
+    if (where.machine === "host" && this.clientForReads !== where.client) {
+      this.clearResults();
+      this.clientForReads = where.client;
+    }
+    const key = JSON.stringify([where.machine,where.workspace,where.label,{...req,path:abs}]);
+    const generation = this.generation;
+    const now = Date.now();
+    for (const [id,entry] of this.reads) if (now-entry.at >= 300_000) this.reads.delete(id);
+    const old = this.reads.get(key);
+    const res = where.machine === "host"
+      ? await where.client.checkedFs(req,signal,old?.version)
+      : await checkedFs(req,{...this.ctxOf(where),flavor:where.flavor,trash: p=>this.trashPc(p)},old?.version);
+    this.checkAbort(signal);
+    if (res.op === "unchanged") {
+      if (!old || res.version !== old.version || generation !== this.generation) throw new Error("Lectura invalidada. Vuelve a consultar el origen.");
+      this.reads.delete(key);
+      this.reads.set(key,{...old,at:Date.now()});
+      return {text:old.text,version:old.version,reused:true,isError:false};
+    }
+    if (res.op !== req.op) throw new Error("Respuesta de archivos inesperada.");
+    const result = ok(res.op === "read" && req.op === "read" ? formatRead(res,req.start_line ?? 1,where.label)
+      : res.op === "list" ? formatList(res,where.label) : formatFs(res,where.label));
+    if (generation === this.generation && res.version && /^[0-9a-f]{64}$/.test(res.version)) {
+      this.reads.delete(key);
+      if (this.reads.size >= 32) this.reads.delete(this.reads.keys().next().value!);
+      this.reads.set(key,{text:result.text,version:res.version,at:Date.now()});
+      result.version = res.version;
+    }
+    return result;
+  }
+
   private pcReady: Promise<void> | null = null;
 
   constructor(private readonly deps: HandsDeps) {}
@@ -669,10 +716,10 @@ export class Hands implements IHands {
     }
     this.checkAbort(signal);
 
-    const res = await this.fs(where, buildFsRequest(a), signal);
+    const req = buildFsRequest(a);
+    if (req.op === "read" || req.op === "stat" || req.op === "list") return this.observeFile(where,abs,req,signal);
+    const res = await this.fs(where, req, signal);
     this.checkAbort(signal);
-    if (res.op === "read") return ok(formatRead(res, a.startLine ?? 1, where.label));
-    if (res.op === "list") return ok(formatList(res, where.label));
     return ok(formatFs(res, where.label));
   }
 

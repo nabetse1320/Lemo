@@ -1,12 +1,14 @@
+import { streamingText } from "../shared/widgets";
 import { renderMarkdown } from "./markdown";
 import { ATTACH_ICON, AttachmentTray, sentAttachmentsRow } from "./attachments";
 import { CAMERA_ICON, CameraView } from "./camera";
 import { SettingsPanel, type SettingsTab } from "./settings";
 import { SessionsPanel } from "./sessions";
 import { isProviderReady, shortProviderLabel } from "./providers";
-import { getProvider } from "../shared/types";
+import { getProvider, SESSION_PREVIEW_MESSAGES } from "../shared/types";
 import type { CameraRequest, CameraResult, ContextUsage, PublicSettings, ScreenTarget, Session, SharedFile, UpdateStatus } from "../shared/types";
 import { computePanelPlacement, getLayout } from "./layout";
+import { CHAT_SIZE_LIMITS } from "../shared/types";
 import { LiquidLens, shapeOf } from "./liquid";
 import { ContextMeter } from "./context-meter";
 import type { NoticeAction, VoiceUi } from "./dictation";
@@ -41,7 +43,7 @@ export interface ChatHooks {
   onApprovalAnswered(): void;
 }
 
-const MAX_MESSAGES = 60;
+const MAX_MESSAGES = SESSION_PREVIEW_MESSAGES;
 /** Principio del error de main cuando no hay TigerVNC (ver NO_VIEWER_MESSAGE en main/vnc.ts). */
 const NO_VIEWER_START = "No encuentro TigerVNC";
 const DEFAULT_PLACEHOLDER = "Pídele algo a Lemo…";
@@ -101,6 +103,7 @@ export interface ApprovalCard {
   id: string;
   summary: string;
   kind?: "handoff";
+  choices?: string[];
   source?: "host";
   sessionTitle?: string;
 }
@@ -167,6 +170,7 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly statusEl: HTMLElement;
   private readonly spinner: HTMLElement;
   private readonly statusText: HTMLElement;
+  private readonly choicesEl = make("div", "decision-options interactive");
   private readonly approvalEl: HTMLElement;
   private readonly approvalControlBtn: HTMLButtonElement;
   private readonly approvalSource: HTMLElement;
@@ -186,6 +190,7 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly tray: AttachmentTray;
   /** Menú del clip: adjuntar archivos o sacar una foto con la cámara. */
   private readonly attachMenu: HTMLElement;
+  private readonly content: HTMLElement;
   /** Vista previa de la cámara (foto del usuario o Lemo mirando). */
   private readonly camera: CameraView;
   /** Anillo de contexto ocupado y su desglose. */
@@ -212,6 +217,8 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly settings: SettingsPanel;
   private readonly sessions: SessionsPanel;
   private busy = false;
+  /** Tus mensajes escritos mientras Lemo trabaja que aún no le llegaron (id → burbuja). */
+  private readonly pending = new Map<string, HTMLElement>();
   private dictating = false;
   private callActive = false;
   /** Se está cerrando el chat (los avisos no deben reabrirlo). */
@@ -336,7 +343,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.approvalMore = make("span", "approval-more");
     this.approvalMore.hidden = true;
     approvalHead.append(this.approvalSource, this.approvalMore);
-    this.approvalEl.append(approvalHead, this.approvalText, this.approvalDetail, approvalActions);
+    this.approvalEl.append(approvalHead, this.approvalText, this.approvalDetail, this.choicesEl, approvalActions);
 
     const row = make("div", "input-row");
     this.input = make("textarea", "input interactive");
@@ -361,7 +368,10 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.stopBtn.setAttribute("aria-label", "Detener");
     this.stopBtn.innerHTML = STOP_ICON;
     this.stopBtn.hidden = true;
-    this.tray = new AttachmentTray(() => this.scheduleUpdate());
+    this.tray = new AttachmentTray(() => {
+      this.refreshSendButton();
+      this.scheduleUpdate();
+    });
     this.attachBtn = make("button", "mic-btn attach-btn interactive");
     this.attachBtn.type = "button";
     this.attachBtn.title = "Adjuntar archivos o sacar una foto";
@@ -413,7 +423,14 @@ export class ChatPanel implements VoiceUi, CallUi {
       this.mainView.classList.toggle("is-camera", this.camera.isOpen);
       this.scheduleUpdate();
     });
-    this.context = new ContextMeter(() => this.scheduleUpdate());
+    this.context = new ContextMeter(
+      () => this.scheduleUpdate(),
+      async (tokens) => {
+        const saved = await window.lemo.saveSettings({ contextLimit: tokens });
+        this.updateActive(saved);
+        this.hooks.onSettingsSaved(saved);
+      },
+    );
     row.append(this.input, this.context.button, this.attachBtn, this.micBtn, this.sendBtn, this.stopBtn);
     // Cristal líquido: la caja (con el micrófono) y el botón de enviar o detener son una sola gota
     // que dobla los mensajes que pasan por debajo.
@@ -455,18 +472,17 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.screenThumb.addEventListener("click", () => window.lemo.openScreenViewer());
     screenOpen.addEventListener("click", () => window.lemo.openScreenViewer());
 
-    this.mainView.append(
+    this.content = make("div", "chat-content");
+    this.content.append(
       this.callBar,
       this.screenPreview,
       this.list,
       this.camera.el,
       this.statusEl,
       this.approvalEl,
-      this.tray.el,
       this.context.panel,
-      this.attachMenu,
-      row,
     );
+    this.mainView.append(this.content, this.tray.el, this.attachMenu, row);
 
     // Arrastrar archivos al chat o pegarlos en la caja los adjunta. Fuera del chat, soltar un archivo
     // no hace nada (Electron abriría el archivo en la ventana).
@@ -512,7 +528,7 @@ export class ChatPanel implements VoiceUi, CallUi {
       },
     });
 
-    this.el.append(header, this.mainView, this.settings.el, this.sessions.el, this.tail);
+    this.el.append(header, this.mainView, this.settings.el, this.sessions.el, this.tail, ...this.resizeHandles());
     parent.appendChild(this.el);
 
     // Si el contenido cambia de tamaño (mensajes nuevos, ajustes), recoloca el panel.
@@ -571,7 +587,10 @@ export class ChatPanel implements VoiceUi, CallUi {
         this.send();
       }
     });
-    this.input.addEventListener("input", () => this.autoGrow());
+    this.input.addEventListener("input", () => {
+      this.autoGrow();
+      this.refreshSendButton();
+    });
     this.input.addEventListener("focus", () => this.hooks.onInputFocusChange(true));
     this.input.addEventListener("blur", () => this.hooks.onInputFocusChange(false));
     allowBtn.addEventListener("click", () => this.respond(true));
@@ -605,25 +624,97 @@ export class ChatPanel implements VoiceUi, CallUi {
     if (!layout) return;
     const el = this.el;
 
+    // Tamaño del chat de Ajustes (ver WindowLayout.panelWidth/panelHeight); antes de medir, porque
+    // el ancho cambia el alto del contenido.
+    el.style.setProperty("--panel-width", `${layout.panelWidth}px`);
+    el.style.setProperty("--panel-height", `${layout.panelHeight}px`);
+
     // Altura natural (sin el tope de max-height) para ajustar el tope al espacio disponible.
     const previousMaxHeight = el.style.maxHeight;
+    const contentScroll = this.content.scrollTop;
+    const messageScroll = this.list.scrollTop;
     el.style.maxHeight = "none";
-    const contentHeight = el.offsetHeight;
-    el.style.maxHeight = previousMaxHeight;
+    // Al arrastrar un tirador, el panel ocupa todo el alto máximo (.resizing).
+    const contentHeight = el.classList.contains("resizing") ? Number.POSITIVE_INFINITY : el.offsetHeight;
 
     const p = computePanelPlacement(layout, contentHeight);
-    const key = `${p.left}|${p.top}|${p.maxHeight}|${p.below}|${p.tailX}`;
-    if (key === this.lastPlacement) return;
-    this.lastPlacement = key;
-
-    el.style.left = `${p.left}px`;
-    el.style.top = `${p.top}px`;
-    el.style.maxHeight = `${p.maxHeight}px`;
-    el.style.setProperty("--tail-x", `${p.tailX}px`);
-    el.classList.toggle("below", p.below);
+    const key = `${p.left}|${p.top}|${p.maxHeight}|${p.below}|${p.tailX}|${layout.panelWidth}|${layout.panelHeight}`;
+    if (key === this.lastPlacement) {
+      el.style.maxHeight = previousMaxHeight;
+    } else {
+      this.lastPlacement = key;
+      el.style.left = `${p.left}px`;
+      el.style.top = `${p.top}px`;
+      el.style.maxHeight = `${p.maxHeight}px`;
+      el.style.setProperty("--chat-max-height", `${p.maxHeight}px`);
+      el.style.setProperty("--tail-x", `${p.tailX}px`);
+      el.classList.toggle("below", p.below);
+    }
+    el.classList.toggle("align-left", layout.alignLeft);
+    // La medición sin tope puede dejar el scroll a cero al ampliar temporalmente el panel.
+    this.content.scrollTop = contentScroll;
+    this.list.scrollTop = messageScroll;
   }
 
   /** Programa una colocación en el siguiente frame (una como mucho por frame). */
+  /**
+   * Tiradores para cambiar el tamaño arrastrando: la esquina libre (la más lejos del personaje) y
+   * sus dos bordes. Los bordes que tocan al personaje no se mueven. Mientras se arrastra, el panel
+   * ocupa todo su alto (.resizing) para que se vea el tamaño que se elige; main lo guarda al soltar.
+   */
+  private resizeHandles(): HTMLElement[] {
+    const handles = (["corner", "x", "y"] as const).map((axis) => {
+      const handle = make("div", `chat-resize chat-resize-${axis} interactive`);
+      handle.setAttribute("aria-hidden", "true");
+      handle.title = "Arrastra para cambiar el tamaño del chat";
+      handle.addEventListener("pointerdown", (e) => this.startResize(e, axis, handle));
+      return handle;
+    });
+    return handles;
+  }
+
+  private startResize(e: PointerEvent, axis: "corner" | "x" | "y", handle: HTMLElement): void {
+    const layout = getLayout();
+    if (!layout || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    handle.setPointerCapture(e.pointerId);
+    const start = { x: e.screenX, y: e.screenY, width: this.el.offsetWidth, height: this.el.offsetHeight };
+    // Crece hacia el lado libre: a la derecha si el chat se alinea a la izquierda del personaje, y
+    // hacia arriba si va encima de él.
+    const sx = layout.alignLeft ? 1 : -1;
+    const sy = layout.below ? 1 : -1;
+    const clamp = (v: number, l: { min: number; max: number }): number => Math.round(Math.min(l.max, Math.max(l.min, v)));
+    let size = { width: start.width, height: start.height };
+    let frame = 0;
+    this.el.classList.add("resizing");
+    const send = (done: boolean): void => window.lemo.resizeChat(size.width, size.height, done);
+    const onMove = (ev: PointerEvent): void => {
+      size = {
+        width: axis === "y" ? start.width : clamp(start.width + sx * (ev.screenX - start.x), CHAT_SIZE_LIMITS.width),
+        height: axis === "x" ? start.height : clamp(start.height + sy * (ev.screenY - start.y), CHAT_SIZE_LIMITS.height),
+      };
+      if (frame === 0) {
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          send(false);
+        });
+      }
+    };
+    const onEnd = (): void => {
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onEnd);
+      handle.removeEventListener("pointercancel", onEnd);
+      if (frame !== 0) cancelAnimationFrame(frame);
+      frame = 0;
+      send(true);
+      this.el.classList.remove("resizing");
+    };
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onEnd);
+    handle.addEventListener("pointercancel", onEnd);
+  }
+
   scheduleUpdate(): void {
     if (this.frame !== 0) return;
     this.frame = requestAnimationFrame(() => {
@@ -663,9 +754,51 @@ export class ChatPanel implements VoiceUi, CallUi {
   setBusy(busy: boolean): void {
     this.busy = busy;
     this.el.classList.toggle("busy", busy);
-    this.sendBtn.hidden = busy;
     this.stopBtn.hidden = !busy;
+    this.refreshSendButton();
     this.refreshStatus();
+  }
+
+  /** Mientras Lemo trabaja, «Enviar» solo aparece (junto a «Detener») cuando hay algo escrito o adjunto. */
+  private refreshSendButton(): void {
+    this.sendBtn.hidden = this.busy && this.input.value.trim() === "" && this.tray.count === 0;
+  }
+
+  /** Lemo ya leyó estos mensajes que escribiste mientras trabajaba: dejan de estar en cola. */
+  markInterjectionsRead(ids: readonly string[]): void {
+    for (const id of ids) {
+      const msg = this.pending.get(id);
+      if (!msg) continue;
+      this.pending.delete(id);
+      msg.classList.remove("pending");
+      msg.querySelector(".msg-pending-tag")?.remove();
+      // Queda donde Lemo lo leyó: tras lo que escribió hasta ahora (y antes de los que siguen en cola).
+      const firstPending = this.pending.values().next().value;
+      if (firstPending && firstPending.parentElement === this.list) this.list.insertBefore(msg, firstPending);
+      else this.list.appendChild(msg);
+    }
+    this.keepAtEnd();
+  }
+
+  /** Se detuvo antes de leerlos: se marcan como no enviados y el texto vuelve a la caja si está vacía. */
+  markInterjectionsDropped(ids: readonly string[]): void {
+    const texts: string[] = [];
+    for (const id of ids) {
+      const msg = this.pending.get(id);
+      if (!msg) continue;
+      this.pending.delete(id);
+      msg.classList.remove("pending");
+      msg.classList.add("dropped");
+      const tag = msg.querySelector(".msg-pending-tag");
+      if (tag) tag.textContent = "No se envió: Lemo se detuvo antes de leerlo";
+      const text = msg.querySelector(".msg-body")?.firstChild?.textContent?.trim() ?? "";
+      if (text) texts.push(text);
+    }
+    if (texts.length > 0 && this.input.value.trim() === "") {
+      this.input.value = texts.join("\n\n");
+      this.autoGrow();
+      this.refreshSendButton();
+    }
   }
 
   /** Texto de la línea de estado (null = limpiar). */
@@ -691,12 +824,13 @@ export class ChatPanel implements VoiceUi, CallUi {
       this.streamText = "";
     }
     this.streamText += text;
-    this.streamBody.textContent = this.streamText;
+    this.streamBody.textContent = streamingText(this.streamText);
     this.keepAtEnd();
   }
 
   /** Cierra la respuesta: muestra el texto final con formato. */
   finishMessage(text: string): void {
+    this.planNote = undefined;
     if (this.streamBody) {
       this.streamBody.classList.remove("streaming");
       this.streamBody.replaceChildren(renderMarkdown(text));
@@ -804,6 +938,8 @@ export class ChatPanel implements VoiceUi, CallUi {
 
   /** Muestra una nota de reinicio y limpia la conversación. */
   reset(reason: string): void {
+    this.planNote = undefined;
+    this.pending.clear();
     this.streamBody = null;
     this.streamText = "";
     this.dropLocalApprovals();
@@ -822,6 +958,7 @@ export class ChatPanel implements VoiceUi, CallUi {
   /** Muestra el proveedor y modelo activos bajo el nombre de Lemo. */
   updateActive(s: PublicSettings): void {
     this.tray.setSettings(s);
+    this.context.setLimitSetting(s.contextLimit);
     const info = getProvider(s.provider);
     const model = s.providers[s.provider].model.trim();
     const name = shortProviderLabel(info);
@@ -888,7 +1025,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.approvalMore.textContent = more === 1 ? "+1 pendiente" : `+${more} pendientes`;
   }
 
-  private paintApproval({ id, summary, kind, source, sessionTitle }: ApprovalCard): void {
+  private paintApproval({ id, summary, choices, kind, source, sessionTitle }: ApprovalCard): void {
     this.approvalId = id;
     const fromHost = source === "host";
     this.approvalSource.hidden = !fromHost;
@@ -897,7 +1034,18 @@ export class ChatPanel implements VoiceUi, CallUi {
     const handoff = kind === "handoff";
     this.approvalEl.classList.toggle("is-handoff", handoff);
     this.approvalControlBtn.hidden = !handoff;
-    this.approvalDenyBtn.textContent = handoff ? "Cancelar" : "No";
+    this.choicesEl.replaceChildren();
+    this.choicesEl.hidden = !choices;
+    this.approvalAllowBtn.hidden = !!choices;
+    for (const [index, label] of (choices ?? []).entries()) {
+      const option = make("button", "btn interactive", label);
+      option.type = "button";
+      option.addEventListener("click", () => {
+        if (this.approvalId === id) this.respond(true, index);
+      });
+      this.choicesEl.append(option);
+    }
+    this.approvalDenyBtn.textContent = handoff || choices ? "Cancelar" : "No";
     this.approvalAllowBtn.textContent = handoff ? "Ya terminé" : "Permitir";
     const [first = "", ...rest] = summary.split("\n");
     const detail = rest.join("\n").replace(/\s+$/, "");
@@ -921,10 +1069,10 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.approvalEl.hidden = true;
   }
 
-  private respond(approved: boolean): void {
+  private respond(approved: boolean, choice?: number): void {
     const id = this.approvalId;
     if (id === null) return;
-    window.lemo.respondApproval(id, approved);
+    window.lemo.respondApproval(id, approved, choice);
     this.approvalQueue = this.approvalQueue.filter((c) => c.id !== id);
     this.showNextApproval();
     if (this.approvalId === null) this.hooks.onApprovalAnswered();
@@ -999,6 +1147,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.hideSessions();
     // Detiene la lectura en voz alta y deja a Lemo en reposo mientras se carga la conversación.
     this.hooks.onStop();
+    this.pending.clear();
     this.streamBody = null;
     this.streamText = "";
     this.dropLocalApprovals();
@@ -1080,7 +1229,19 @@ export class ChatPanel implements VoiceUi, CallUi {
   }
 
   /** Añade una nota informativa al final de la conversación, sin borrarla. */
+  private planNote?: HTMLElement;
+
   showNotice(text: string): void {
+    if (/^Plan · [0-7]\/[2-7]\n/.test(text)) {
+      if (!this.planNote?.isConnected) {
+        this.planNote = make("div", "msg-note task-plan");
+        this.list.appendChild(this.planNote);
+        this.trimMessages();
+      }
+      this.planNote.textContent = text;
+      this.scrollToEnd();
+      return;
+    }
     this.notice(text);
   }
 
@@ -1192,6 +1353,16 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.callInterruptBtn.hidden = !on;
   }
 
+  /** Mensaje que llega de fuera (un encargo del portátil): burbuja del usuario con una etiqueta. */
+  showExternalMessage(text: string, tag: string): void {
+    const body = this.appendMessage("user");
+    body.append(document.createTextNode(text));
+    (body.parentElement as HTMLElement).append(make("div", "msg-pending-tag", tag));
+    this.setBusy(true);
+    this.setStatus(null);
+    this.scrollToEnd();
+  }
+
   sendVoiceMessage(text: string): void {
     this.appendMessage("user").textContent = text;
     this.setBusy(true);
@@ -1204,28 +1375,46 @@ export class ChatPanel implements VoiceUi, CallUi {
 
   private send(): void {
     const text = this.input.value.trim();
-    if ((!text && this.tray.count === 0) || this.busy) return;
+    if (!text && this.tray.count === 0) return;
+    // Con Lemo trabajando, el mensaje queda en cola y le llega en su siguiente paso.
+    const queued = this.busy;
+    const id = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     const body = this.appendMessage("user");
-    body.textContent = text;
+    // El texto va en su propio nodo: el chip de adjuntos y la marca de cola son hermanos.
+    body.append(document.createTextNode(text));
+    if (queued) {
+      const msg = body.parentElement as HTMLElement;
+      msg.classList.add("pending");
+      msg.append(make("div", "msg-pending-tag", "En cola · Lemo lo leerá en su siguiente paso"));
+      this.pending.set(id, msg);
+    }
     this.input.value = "";
     this.autoGrow();
-    this.setBusy(true);
-    this.setStatus(null);
+    if (!queued) {
+      this.setBusy(true);
+      this.setStatus(null);
+    } else {
+      this.refreshSendButton();
+    }
     if (this.tray.count === 0) {
-      window.lemo.sendMessage(text);
-      this.hooks.onSend();
+      window.lemo.sendMessage(text, { id });
+      // En cola no se corta lo que Lemo está diciendo ni haciendo.
+      if (!queued) this.hooks.onSend();
       return;
     }
     this.tray
       .take((f) => window.lemo.pathForFile(f))
       .then(({ attachments, chips }) => {
-        body.append(sentAttachmentsRow(chips));
+        const attachmentsRow = sentAttachmentsRow(chips);
+        body.append(attachmentsRow);
         this.scrollToEnd();
-        window.lemo.sendMessage(text, { attachments });
-        this.hooks.onSend();
+        requestAnimationFrame(() => this.revealSentAttachments(attachmentsRow));
+        window.lemo.sendMessage(text, { attachments, id });
+        if (!queued) this.hooks.onSend();
       })
       .catch((err: unknown) => {
-        this.setBusy(false);
+        this.pending.delete(id);
+        if (!queued) this.setBusy(false);
         this.appendMessage("error").textContent = `No pude leer los adjuntos: ${cleanErrorText(err)}`;
       });
   }
@@ -1314,7 +1503,10 @@ export class ChatPanel implements VoiceUi, CallUi {
     const msg = make("div", `msg msg-${kind}`);
     const body = make("div", "msg-body");
     msg.appendChild(body);
-    this.list.appendChild(msg);
+    // Tus mensajes en cola se quedan al final: lo que Lemo escribe sin haberlos leído va antes.
+    const firstPending = this.pending.values().next().value;
+    if (kind !== "user" && firstPending && firstPending.parentElement === this.list) this.list.insertBefore(msg, firstPending);
+    else this.list.appendChild(msg);
     this.trimMessages();
     // Tus mensajes y los errores siempre se muestran; las respuestas de Lemo no te mueven si
     // subiste a leer mensajes anteriores.
@@ -1344,6 +1536,19 @@ export class ChatPanel implements VoiceUi, CallUi {
     if (this.stickToBottom) this.list.scrollTop = this.list.scrollHeight;
   }
 
+  /** Si el visor o el contexto ocupan el espacio, acerca la burbuja recién enviada. */
+  private revealSentAttachments(row: HTMLElement): void {
+    if (!this.stickToBottom || !this.list.contains(row)) return;
+    this.keepAtEnd();
+    const preview = row.getBoundingClientRect();
+    const visible = this.content.getBoundingClientRect();
+    if (preview.height > visible.height || preview.top < visible.top) {
+      this.content.scrollTop += preview.top - visible.top;
+    } else if (preview.bottom > visible.bottom) {
+      this.content.scrollTop += preview.bottom - visible.bottom;
+    }
+  }
+
   private autoGrow(): void {
     const ta = this.input;
     const cs = getComputedStyle(ta);
@@ -1352,6 +1557,5 @@ export class ChatPanel implements VoiceUi, CallUi {
     const max = lineHeight * 5 + padding;
     ta.style.height = "auto";
     ta.style.height = `${Math.min(ta.scrollHeight, max)}px`;
-    ta.style.overflowY = ta.scrollHeight > max ? "auto" : "hidden";
   }
 }

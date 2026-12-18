@@ -53,6 +53,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -109,6 +110,8 @@ fun ChatScreen(vm: AppViewModel) {
     BackHandler(onBack = vm::backToSessions)
 
     val sessionsUi by vm.sessions.collectAsStateWithLifecycle()
+    var brainOpen by remember { mutableStateOf(false) }
+    if (brainOpen) BrainDialog(vm, sessionsUi.brain) { brainOpen = false }
     // Adjuntar: cualquier archivo (fotos, videos, documentos…).
     val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         vm.addAttachments(uris)
@@ -183,12 +186,14 @@ fun ChatScreen(vm: AppViewModel) {
             title = chat.title,
             subtitle = when {
                 chat.busy -> "Pensando…"
+                sessionsUi.brain?.model?.isNotBlank() == true -> sessionsUi.brain!!.let { it.provider + " · " + it.model }
                 chat.subtitle.isNotBlank() -> chat.subtitle
                 else -> "En $hostName"
             },
             busy = chat.busy,
             speak = speak,
             onBack = vm::backToSessions,
+            onBrain = { brainOpen = true },
             onToggleSpeak = { vm.setSpeakReplies(!speak) },
         )
 
@@ -285,6 +290,7 @@ private fun ChatHeader(
     busy: Boolean,
     speak: Boolean,
     onBack: () -> Unit,
+    onBrain: () -> Unit,
     onToggleSpeak: () -> Unit,
 ) {
     // Barra de cristal con las esquinas de abajo redondeadas: los mensajes pasan por debajo.
@@ -319,6 +325,9 @@ private fun ChatHeader(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                IconButton(onClick = onBrain) {
+                    Icon(Icons.Filled.Settings, contentDescription = "IA del portátil")
                 }
                 IconButton(onClick = onToggleSpeak) {
                     Icon(

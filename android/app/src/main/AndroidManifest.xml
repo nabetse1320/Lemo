@@ -7,6 +7,10 @@
     <!-- Avisos con la app cerrada: conexión con el portátil en un servicio en primer plano. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Lemo flotante (overlay/FloatingService.kt): burbuja y chat sobre otras apps, y capturas de
+         pantalla cuando el usuario las concede (aviso del sistema de MediaProjection). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Pedido desde los ajustes de avisos (ui/SessionsScreen.kt) para que Android no corte la conexión. -->
@@ -28,6 +32,11 @@
         </intent>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <!-- Herramienta phone: abrir una app por su nombre (open_app). -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
 
@@ -79,6 +88,30 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Conexión con el portátil del usuario para recibir avisos de sus tareas" />
+        </service>
+
+        <!-- Lemo flotante: burbuja y chat sobre otras apps; con permiso, capturas de pantalla. -->
+        <service
+            android:name=".overlay.FloatingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|mediaProjection">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Asistente flotante sobre otras apps que el usuario abre y cierra" />
+        </service>
+
+        <!-- Controlar el teléfono (phone/LemoAccessibilityService.kt): lo activa el usuario en Ajustes de accesibilidad. -->
+        <service
+            android:name=".phone.LemoAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service" />
         </service>
 
         <!-- Tras reiniciar el móvil vuelven los avisos si estaban activados. -->

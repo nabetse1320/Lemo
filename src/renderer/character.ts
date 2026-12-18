@@ -436,9 +436,11 @@ export class Character {
     const def = expressionsByName.get(tone);
     if (!def) {
       this.currentTone = null;
+      window.lemo.faceState(this.state, this.currentTone);
       return;
     }
     this.currentTone = tone;
+    window.lemo.faceState(this.state, this.currentTone);
     this.toneShownAt = performance.now();
     const face = this.el.querySelector('.lemo-face')!;
     if (def.eyes && def.hideEyes !== 'none') {
@@ -467,6 +469,7 @@ export class Character {
     window.clearTimeout(this.expressionTimer);
     this.expressionQueue = [];
     this.currentTone = null;
+    window.lemo.faceState(this.state, this.currentTone);
     this.removeExpressionFace();
   }
 
@@ -488,6 +491,7 @@ export class Character {
     for (const s of STATES) this.el.classList.remove(`state-${s}`);
     this.el.classList.add(`state-${next}`);
     this.state = next;
+    window.lemo.faceState(this.state, this.currentTone);
     if (next !== "talking") this.stopLipSync();
     if (next === "error") this.shake();
   }

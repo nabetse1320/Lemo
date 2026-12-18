@@ -1,6 +1,6 @@
 {
   "name": "lemo",
-  "version": "0.1.35",
+  "version": "0.1.75",
   "description": "Lemo: asistente de IA flotante con computer use",
   "main": "dist/main.js",
   "private": true,
@@ -16,6 +16,7 @@
     "@anthropic-ai/sdk": "^1.19.0",
     "@huggingface/transformers": "^4.3.2",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "js-yaml": "^4.3.3",
     "openai": "^7.71.0",
     "qrcode-generator": "^1.4.4",
     "selfsigned": "^5.5.0"

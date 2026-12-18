@@ -5,6 +5,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentEventParsingTest {
+    @Test
+    fun savedProvidersSupportOldAndNewHosts() {
+        val old = LemoJson.decodeFromString(BrainStatus.serializer(), """{"provider":"chatgpt"}""")
+        assertTrue(old.connectedProviders == null)
+        val current = LemoJson.decodeFromString(BrainStatus.serializer(), """
+            {"connectedProviders":["chatgpt","openai"],"ai":{"override":true,"effort":"low","providers":[
+                {"id":"openai","label":"OpenAI","model":"test","efforts":["high"],"effort":"high"},
+                {"id":"chatgpt","label":"ChatGPT","model":"test","efforts":[]}
+            ]}}
+        """)
+        assertEquals(listOf("chatgpt","openai"), current.connectedProviders)
+        assertEquals(listOf("high","auto"), current.ai?.providers?.map { it.effort })
+    }
+
 
     private fun eventOf(json: String): AgentEvent {
         val envelope = parseEnvelope(
@@ -41,6 +55,14 @@ class AgentEventParsingTest {
     @Test
     fun messageDone() {
         assertEquals(AgentEvent.MessageDone("Listo"), eventOf("""{"type":"message_done","text":"Listo"}"""))
+    }
+
+    @Test
+    fun decisionOptions() {
+        assertEquals(
+            AgentEvent.ApprovalRequest("q1", "¿Formato?", choices = listOf("PDF", "HTML")),
+            eventOf("""{"type":"approval_request","id":"q1","summary":"¿Formato?","choices":["PDF","HTML"]}"""),
+        )
     }
 
     @Test

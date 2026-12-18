@@ -402,8 +402,8 @@ select {
   position: absolute;
   left: 0;
   top: 0;
-  width: 360px;
-  max-height: 410px;
+  width: var(--panel-width, 360px);
+  max-height: var(--panel-height, 410px);
   display: flex;
   flex-direction: column;
   border-radius: 18px;
@@ -431,7 +431,7 @@ select {
 /* Ajustes y conversaciones ocupan siempre el alto máximo: el panel no cambia de tamaño al
    cambiar de pestaña (updatePlacement lo recorta al espacio disponible con max-height). */
 .chat-panel.expanded {
-  height: 410px;
+  height: var(--chat-max-height, 410px);
 }
 
 /* Panel debajo del personaje: entra desde arriba y escala desde su borde superior. */
@@ -528,6 +528,15 @@ select {
   min-height: 0;
 }
 
+.chat-content {
+  /* El contenido cede sitio antes que la caja de escritura y se desplaza si no cabe. */
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .messages {
   flex: 1;
   /* Cede sitio antes que los permisos, el estado o la caja de texto (que no se encogen). */
@@ -570,6 +579,28 @@ select {
   white-space: pre-wrap;
 }
 
+/* Escrito mientras Lemo trabaja: en cola hasta que lo lee (o no enviado si se detuvo). */
+.msg-user.pending,
+.msg-user.dropped {
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.msg-user.pending .msg-body {
+  opacity: 0.7;
+  border: 1px dashed rgba(127, 127, 127, 0.45);
+}
+
+.msg-user.dropped .msg-body {
+  opacity: 0.55;
+}
+
+.msg-pending-tag {
+  margin-top: 3px;
+  font-size: 11px;
+  opacity: 0.65;
+}
+
 .msg-lemo .msg-body {
   background: var(--lemo-bubble);
   border-bottom-left-radius: 5px;
@@ -580,6 +611,17 @@ select {
   border: 1px solid rgba(214, 48, 39, 0.3);
   color: var(--danger);
   border-bottom-left-radius: 5px;
+}
+
+.msg-note.task-plan {
+  align-self: stretch;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: left;
+  line-height: 1.55;
+  font-style: normal;
+  padding: 8px 12px;
+  border-left: 2px solid currentColor;
 }
 
 .msg-note {
@@ -768,6 +810,30 @@ select {
   cursor: text;
 }
 
+.approval:has(.decision-options:not([hidden])) {
+  max-height: 55vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.decision-options {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 30vh;
+  overflow-y: auto;
+}
+.decision-options .btn {
+  height: auto;
+  padding: 8px 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  justify-content: flex-start;
+  background: rgba(120, 140, 220, .14);
+}
+.decision-options .btn:is(:hover, :focus-visible) {
+  background: rgba(120, 140, 220, .32);
+}
 .approval-actions {
   display: flex;
   justify-content: flex-end;
@@ -862,7 +928,7 @@ select {
   margin: 0;
   padding: 8px 11px;
   resize: none;
-  overflow-y: hidden;
+  overflow-y: auto;
   font: inherit;
   line-height: 1.4;
   color: var(--ink);
@@ -995,10 +1061,10 @@ select {
 /* Pestañas: control segmentado compacto (4 pestañas en ~328px). */
 .settings-tabs {
   display: grid;
-  grid-template-columns: repeat(7, auto);
+  grid-template-columns: repeat(8, max-content);
   justify-content: space-between;
   gap: 0;
-  /* Siete pestañas: si en algún tamaño no caben, se desplazan en vez de pisarse. */
+  /* Ocho pestañas: si en algún tamaño no caben, se desplazan en vez de pisarse. */
   overflow-x: auto;
   scrollbar-width: none;
   margin: 0 16px 10px;
@@ -1066,6 +1132,34 @@ select {
   gap: 12px;
 }
 
+.settings-form:has(#lemo-panel-skills:not([hidden])) .settings-footer { display: none; }
+.skill-list, .skill-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.skill-editor textarea {
+  resize: vertical;
+  min-height: 90px;
+}
+.skill-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.skill-card {
+  padding: 10px 12px;
+  background: var(--input-bg);
+  border-radius: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.skill-preview { white-space: pre-wrap; user-select: text; }
+.skill-card p { margin: 4px 0 0; }
+#lemo-panel-skills .save-status { white-space: pre-wrap; overflow-wrap: anywhere; }
+#lemo-panel-skills .save-status:empty { display: none; }
+
 .settings-panel:focus-visible {
   outline: 2px solid rgba(122, 69, 240, 0.75);
   outline-offset: 2px;
@@ -1083,6 +1177,7 @@ select {
   color: var(--muted);
 }
 
+.skill-editor textarea,
 .settings-form input[type="text"],
 .settings-form input[type="password"],
 .settings-form input[type="number"],
@@ -1174,6 +1269,39 @@ select {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.hands-choices.esp-method {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--card-border);
+  border-radius: 14px;
+  background: var(--input-bg);
+}
+
+.esp-method .check {
+  justify-content: center;
+  padding: 8px 2px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+
+.esp-method .check:has(:checked) {
+  background: var(--accent-deep);
+  color: white;
+}
+
+.esp-method .check:has(:focus-visible) {
+  outline: 2px solid currentColor;
+}
+
+.esp-method .check input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
 }
 
 .check {
@@ -1423,6 +1551,20 @@ select {
   font-size: 13px;
 }
 
+.brain-connections .brain-provider {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  background: var(--input-bg);
+  border-radius: 12px;
+  padding: 10px;
+  font-size: 13px;
+}
+.brain-provider strong { flex: 1 1 65%; }
+.brain-provider .danger { margin-left: auto; }
+.brain-connections > .btn { white-space: normal; height: auto; }
 .auth-actions {
   display: flex;
   align-items: center;
@@ -1850,6 +1992,70 @@ select {
 
 .session-row .session-delete {
   margin-right: 4px;
+}
+
+/* Fila de conversación con su detalle desplegable de gasto de tokens. */
+.session-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Chip con el total de tokens de una conversación. */
+.session-tokens {
+  flex: none;
+  margin-right: 2px;
+  padding: 3px 9px;
+  border: 1px solid var(--card-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.session-tokens:hover {
+  color: var(--ink);
+  border-color: var(--accent);
+}
+
+.session-tokens:focus-visible {
+  outline: 2px solid rgba(122, 69, 240, 0.75);
+  outline-offset: 1px;
+}
+
+/* Detalle desplegado bajo la fila: una línea por proveedor y el total. */
+.session-usage {
+  margin: 0 8px 4px 11px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--card-border);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.session-usage-line {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.session-usage-provider {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.session-usage-total {
+  border-top: 1px solid var(--card-border);
+  padding-top: 4px;
+  font-weight: 600;
+  color: var(--ink);
 }
 
 .sessions-footer {
@@ -2406,9 +2612,9 @@ select {
 }
 
 /* Lo que va alrededor de la conversación no se encoge: si falta sitio, solo se acorta la lista. */
-.chat-main > .call-bar,
-.chat-main > .status-line,
-.chat-main > .approval,
+.chat-content > .call-bar,
+.chat-content > .status-line,
+.chat-content > .approval,
 .chat-main > .input-row {
   flex: none;
 }
@@ -3176,9 +3382,16 @@ select {
   background: var(--accent);
 }
 
-.chat-main:has(> .input-row.liquid):has(> .status-line[hidden]):has(> .approval[hidden]) > .messages {
+.chat-main:not(.is-camera):has(> .input-row.liquid):not(:has(> .attach-tray:not([hidden]))) > .chat-content:not(:has(> :is(.status-line, .approval, .context-panel):not([hidden]))) {
   margin-bottom: -52px;
-  padding-bottom: 60px;
+
+  & > .messages {
+    padding-bottom: 60px;
+  }
+
+  & > .messages:has(> .msg:last-child .msg-attachments) {
+    min-height: 164px;
+  }
 }
 
 /* ---------- Pestaña Conectores (MCP) ---------- */
@@ -3294,12 +3507,19 @@ select {
 /* ---------- Adjuntos ---------- */
 
 .attach-tray {
+  flex: none;
   display: flex;
-  flex-wrap: wrap;
   gap: 6px;
-  padding: 8px 10px 0;
-  max-height: 150px;
-  overflow-y: auto;
+  min-width: 0;
+  margin: 0 10px;
+  padding: 4px 0 1px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+/* Deja sitio para la bandeja y la entrada cuando el panel se abre en un espacio bajo. */
+.chat-main:has(> .attach-tray:not([hidden])) > .input-row > .input {
+  max-height: max(36px, calc(var(--chat-max-height, 410px) - 148px));
 }
 
 .attach-chip {
@@ -3318,7 +3538,7 @@ select {
 
 .attach-chip.is-pending {
   padding-right: 26px;
-  flex: 1 1 200px;
+  flex: 0 0 202px;
 }
 
 .attach-chip.is-unsupported {
@@ -3367,7 +3587,9 @@ select {
 .attach-warning {
   font-size: 11px;
   color: var(--warn);
-  white-space: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .attach-warning:empty {
@@ -3396,16 +3618,18 @@ select {
 }
 
 .attach-flash {
-  flex-basis: 100%;
+  flex: 0 0 100%;
+  align-self: center;
   font-size: 12px;
   color: var(--warn);
 }
 
 .msg-attachments {
   display: flex;
-  flex-wrap: wrap;
   gap: 6px;
   white-space: normal;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 
 .msg-body > .msg-attachments:not(:first-child) {
@@ -3413,6 +3637,7 @@ select {
 }
 
 .msg-attachments .attach-chip {
+  flex: 0 0 auto;
   background: color-mix(in srgb, var(--card) 55%, transparent);
 }
 
@@ -3470,11 +3695,21 @@ select {
   stroke: var(--danger);
 }
 
-.chat-main > .context-panel {
-  flex: none;
+.messages:has(> .msg:last-child .msg-attachments) {
+  min-height: 112px;
 }
 
+/* Con el contexto abierto, los mensajes ceden sitio primero (hasta su alto mínimo) y luego el panel. */
+.chat-content:has(> .context-panel:not([hidden])) > .messages {
+  flex-shrink: 1000;
+}
+
+/* Cede sitio antes que la caja de escribir: si no cabe entero, se acorta y su desglose se desplaza
+   por dentro (los mensajes conservan su alto mínimo). */
 .context-panel {
+  flex: 0 1 auto;
+  min-height: 96px;
+  overflow-y: auto;
   margin: 0 10px 6px;
   padding: 10px 12px;
   border-radius: 16px;
@@ -3499,8 +3734,35 @@ select {
 }
 
 .context-summary {
+  margin-left: auto;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.context-close {
+  flex: none;
+  align-self: center;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin: -4px -6px -4px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.context-close:hover {
+  background: rgba(167, 123, 255, 0.2);
+  color: var(--ink);
+}
+
+.context-close svg {
+  width: 14px;
+  height: 14px;
 }
 
 .context-bar {
@@ -3555,6 +3817,36 @@ select {
   color: var(--muted);
 }
 
+.context-limit {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.context-limit-select {
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(167, 123, 255, 0.4);
+  background: var(--input-bg);
+  color: var(--ink);
+}
+
+.context-limit-select option {
+  background-color: #ffffff;
+  color: #0f1b2a;
+}
+
+@media (prefers-color-scheme: dark) {
+  .context-limit-select option {
+    background-color: #1d222b;
+    color: #e8f0fa;
+  }
+}
+
 .context-note {
   margin: 8px 0 0;
   color: var(--muted);
@@ -3571,12 +3863,6 @@ select {
 .ctx-files { background: var(--ctx-files); }
 .ctx-thinking { background: var(--ctx-thinking); }
 .ctx-free { background: var(--ctx-free); }
-
-/* Con el desglose abierto, los mensajes no pasan por debajo del cristal de la caja. */
-.chat-main:has(> .input-row.liquid):has(> .status-line[hidden]):has(> .approval[hidden]):has(> .context-panel:not([hidden])) > .messages {
-  margin-bottom: 0;
-  padding-bottom: 8px;
-}
 
 /* ---------- Clip: menú de adjuntar / sacar foto ---------- */
 
@@ -3692,7 +3978,7 @@ select {
 /* ---------- Cámara: foto del usuario o Lemo mirando ---------- */
 
 /* Con la cámara abierta ocupa el sitio de la conversación (vuelve al cerrarla). */
-.chat-main.is-camera > .messages {
+.chat-main.is-camera > .chat-content > .messages {
   display: none;
 }
 
@@ -3894,3 +4180,139 @@ select {
 .msg-lemo:has(> .msg-files) > .msg-body:empty {
   display: none;
 }
+
+/* Interactive response cards */
+.msg-lemo .msg-body:has(.lw) { width:100%; max-width:100%; min-width:0; box-sizing:border-box; }
+.lw { background:var(--card); color:var(--ink); border:1px solid var(--card-border); border-radius:14px; padding:12px; margin:8px 0; font-size:13px; font-variant-numeric:tabular-nums; }
+.lw:last-child { margin-bottom:0; }
+.lw:first-child { margin-top:0; }
+.lw-head,.lw-value,.lw label {display:flex; align-items:center; gap:8px;}
+.lw-head,.lw-value { justify-content:space-between; margin-bottom:8px; }
+.lw-head strong { font-size:14px; }
+.lw small,.lw-value span,.lw-head output { color:var(--muted); font-size:12px; }
+.lw-head output { white-space:nowrap; }
+.lw button { background:none; color:inherit; font:inherit; border:0; border-radius:7px; padding:4px 7px; cursor:pointer; }
+.lw button:hover,.lw .lw-tab,.lw button[aria-pressed=true] { background:color-mix(in srgb,var(--accent) 17%,transparent); color:var(--link); }
+.lw b,.lw-total { font-size:16px; font-weight:650; }
+.lw-total { font-size:23px; color:var(--link); }
+.lw svg { display:block; width:100%; max-height:220px; overflow:visible; }
+.lw svg rect,.lw svg circle {cursor:pointer;}
+.lw-keys { display:flex; flex-wrap:wrap; gap:4px; margin-top:8px; max-height:100px; overflow:auto; font-size:12px; }
+.lw-keys button { max-width:100%; overflow-wrap:anywhere; }
+.lw-keys button::before { content:''; display:inline-block; background:var(--series); width:8px; height:8px; margin-right:6px; border-radius:50%; }
+.lw-scroll { max-height:280px; overflow:auto; }
+.lw table { width:100%; border-collapse:collapse; }
+.lw th { text-align:left; position:sticky; top:0; background:var(--card); }
+.lw td { border-top:1px solid var(--card-border); padding:7px; min-width:54px; }
+.lw-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(105px,100%),1fr)); gap:6px; }
+.lw-metrics div { padding:9px; border-radius:10px; background:color-mix(in srgb,var(--accent) 10%,transparent); }
+.lw-metrics b { display:block; margin-top:3px; }
+.lw label { cursor:pointer; padding:6px 0; }
+.lw input,.lw progress { accent-color:var(--accent-deep); cursor:pointer; }
+.lw input:checked + span { color:var(--muted); text-decoration:line-through; }
+.lw .lw-slider { flex-wrap:wrap; justify-content:space-between; }
+.lw-slider b { font-size:13px; }
+.lw progress,.lw input[type=range] { width:100%; margin:0; }
+
+.mini-panel { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px; }
+.mini-panel button { color:var(--link); }
+.mini-panel iframe { grid-column:1/-1; width:100%; height:345px; border:0; }
+.mini-panel.expanded iframe { height:clamp(410px,65vh,780px); }
+
+/* ---------- Cambiar el tamaño del chat arrastrando ---------- */
+/* Los tiradores van en los bordes libres (lejos del personaje): arriba o abajo según .below y a la
+   derecha o izquierda según .align-left. Quedan dentro del panel para recibir el mouse. */
+.chat-resize {
+  position: absolute !important;
+  z-index: 20;
+  touch-action: none;
+}
+
+.chat-resize-y {
+  left: 18px;
+  right: 18px;
+  height: 6px;
+  top: 0;
+  cursor: ns-resize;
+}
+
+.chat-resize-x {
+  top: 18px;
+  bottom: 18px;
+  width: 6px;
+  left: 0;
+  cursor: ew-resize;
+}
+
+.chat-resize-corner {
+  width: 18px;
+  height: 18px;
+  top: 0;
+  left: 0;
+  cursor: nwse-resize;
+}
+
+.chat-panel.align-left .chat-resize-x,
+.chat-panel.align-left .chat-resize-corner {
+  left: auto;
+  right: 0;
+}
+
+.chat-panel.below .chat-resize-y,
+.chat-panel.below .chat-resize-corner {
+  top: auto;
+  bottom: 0;
+}
+
+/* Arriba a la derecha o abajo a la izquierda: la diagonal es la otra. */
+.chat-panel.align-left:not(.below) .chat-resize-corner,
+.chat-panel.below:not(.align-left) .chat-resize-corner {
+  cursor: nesw-resize;
+}
+
+/* Marca discreta en la esquina libre, visible al pasar el mouse por el panel. */
+.chat-resize-corner::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: 2px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  border-top: 2px solid var(--muted);
+  border-left: 2px solid var(--muted);
+  border-top-left-radius: 8px;
+}
+
+.chat-panel.align-left .chat-resize-corner::after {
+  border-left: 0;
+  border-right: 2px solid var(--muted);
+  border-top-left-radius: 2px;
+  border-top-right-radius: 8px;
+}
+
+.chat-panel.below .chat-resize-corner::after {
+  border-top: 0;
+  border-bottom: 2px solid var(--muted);
+  border-top-left-radius: 2px;
+  border-bottom-left-radius: 8px;
+}
+
+.chat-panel.below.align-left .chat-resize-corner::after {
+  border-bottom-left-radius: 2px;
+  border-bottom-right-radius: 8px;
+}
+
+.chat-panel:hover .chat-resize-corner::after,
+.chat-panel.resizing .chat-resize-corner::after {
+  opacity: 0.7;
+}
+
+/* Mientras se arrastra, el panel ocupa todo el alto elegido y no anima. */
+.chat-panel.resizing {
+  height: var(--chat-max-height, 410px);
+  transition: none;
+  user-select: none;
+}
+
+/* Conexiones del portátil, dentro de la pestaña IA */
+.brain-subtitle { display: block; margin: 12px 0 4px; font-size: 12px; }

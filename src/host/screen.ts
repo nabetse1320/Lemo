@@ -1,6 +1,7 @@
 // Pantalla del host (Fase 3): computer use sobre X11 con xdotool, scrot, xset y ffmpeg.
 // Mismas acciones y argumentos que computer.ts (Windows). Nunca se usa un shell: todo son
 // execFile con arrays de argumentos. Las acciones se serializan (una a la vez).
+import { atspi } from "./atspi";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -426,6 +427,13 @@ export class ScreenController {
       shotHeight: known?.shotH ?? 0,
       display: settings.display,
     };
+  }
+
+  accessible(key: string | undefined, signal: AbortSignal) {
+    return this.queue.run(async () => {
+      signal.throwIfAborted();
+      return atspi(x11Env(this.assertEnabled()), key, signal);
+    });
   }
 
   /** Ejecuta una acción (una a la vez). Valida antes de encolar. */

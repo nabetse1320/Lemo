@@ -12,15 +12,17 @@ export class OpenAIRecognizer implements Recognizer {
   private busy = false;
   private session: MicSession | null = null;
   private aborted = false;
+  private stopping = false;
 
   async listenOnce(options: ListenOptions): Promise<string> {
     if (this.busy) throw new SttError("busy", "Ya estoy escuchando.");
     this.busy = true;
     this.aborted = false;
+    this.stopping = false;
     try {
       const session = await startMic(options);
       this.session = session;
-      if (this.aborted) session.abort();
+      if (this.aborted || this.stopping) session.abort();
       const utterance = await session.done;
       this.session = null;
       if (this.aborted || utterance.speechMs < MIN_SPEECH_MS) return "";
@@ -40,6 +42,7 @@ export class OpenAIRecognizer implements Recognizer {
   }
 
   stop(): void {
+    this.stopping = true;
     this.session?.stop();
   }
 

@@ -1,4 +1,4 @@
-import type { HostStatus, Session, SessionList, SessionSummary } from "../shared/types";
+import { getProvider, tokenUsageTotal, type HostStatus, type Session, type SessionList, type SessionSummary } from "../shared/types";
 
 /** Vista de conversaciones guardadas dentro del panel de chat: lista, búsqueda y borrado. */
 
@@ -17,6 +17,8 @@ const DAY_MS = 86_400_000;
 const TIME_FMT = new Intl.DateTimeFormat("es", { hour: "2-digit", minute: "2-digit", hour12: false });
 const DAY_FMT = new Intl.DateTimeFormat("es", { day: "numeric", month: "short" });
 const DAY_YEAR_FMT = new Intl.DateTimeFormat("es", { day: "numeric", month: "short", year: "numeric" });
+const TOKENS_FMT = new Intl.NumberFormat("es", { notation: "compact", maximumFractionDigits: 1 });
+const TOKENS_FULL_FMT = new Intl.NumberFormat("es");
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -61,6 +63,8 @@ export class SessionsPanel {
   private currentId: string | null = null;
   /** Hay una conversación abriéndose: se ignoran nuevos clics hasta que termine. */
   private opening = false;
+  /** Conversaciones cuyo detalle de gasto de tokens está desplegado. */
+  private expandedUsage = new Set<string>();
   /** True tras el primer clic en "Borrar todo", mientras dura la confirmación. */
   private clearArmed = false;
   private clearTimer: number | null = null;
@@ -208,7 +212,7 @@ export class SessionsPanel {
     if (this.items.length === 0) this.disarmClear();
   }
 
-  private row(item: SessionSummary): HTMLDivElement {
+  private row(item: SessionSummary): Node {
     const isCurrent = item.id === this.currentId;
     const row = make("div", isCurrent ? "session-row current" : "session-row");
 
@@ -225,6 +229,27 @@ export class SessionsPanel {
       make("span", "session-meta", parts.join(" · ")),
     );
 
+    // Chip con el total de tokens gastados; al pulsarlo se despliega el detalle por proveedor.
+    const total = tokenUsageTotal(item.tokenUsage);
+    let usagePanel: HTMLElement | null = null;
+    if (total > 0) {
+      const chip = make("button", "session-tokens interactive", `⚡ ${TOKENS_FMT.format(total)}`);
+      chip.type = "button";
+      chip.title = "Ver cuántos tokens se gastaron en esta conversación";
+      chip.setAttribute("aria-label", "Ver el gasto de tokens de esta conversación");
+      chip.setAttribute("aria-expanded", this.expandedUsage.has(item.id) ? "true" : "false");
+      chip.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this.expandedUsage.has(item.id)) this.expandedUsage.delete(item.id);
+        else this.expandedUsage.add(item.id);
+        this.render();
+      });
+      row.append(open, chip);
+      usagePanel = this.usageDetail(item);
+    } else {
+      row.append(open);
+    }
+
     const del = make("button", "memory-forget session-delete interactive", "×");
     del.type = "button";
     del.title = "Borrar esta conversación";
@@ -233,9 +258,41 @@ export class SessionsPanel {
       e.stopPropagation();
       void this.deleteItem(item.id);
     });
+    row.append(del);
 
-    row.append(open, del);
-    return row;
+    if (!usagePanel) return row;
+    const wrap = make("div", "session-item");
+    wrap.append(row);
+    if (this.expandedUsage.has(item.id)) wrap.append(usagePanel);
+    return wrap;
+  }
+
+  /** Detalle del gasto de tokens: una línea por proveedor y el total entre todos. */
+  private usageDetail(item: SessionSummary): HTMLElement {
+    const panel = make("div", "session-usage");
+    const list = item.tokenUsage ?? [];
+    for (const u of list) {
+      const line = make("div", "session-usage-line");
+      const label = getProvider(u.provider).label + (u.model ? ` · ${u.model}` : "");
+      line.append(
+        make("span", "session-usage-provider", label),
+        make(
+          "span",
+          "session-usage-numbers",
+          `caché ${TOKENS_FULL_FMT.format(u.cache)} · entrada ${TOKENS_FULL_FMT.format(u.input)} · salida ${TOKENS_FULL_FMT.format(u.output)}`,
+        ),
+      );
+      panel.append(line);
+    }
+    panel.append(
+      make(
+        "div",
+        "session-usage-total",
+        `Total: ${TOKENS_FULL_FMT.format(tokenUsageTotal(list))} tokens` +
+          (list.length > 1 ? ` · ${list.length} proveedores` : ""),
+      ),
+    );
+    return panel;
   }
 
   private setStatus(text: string, isError: boolean): void {

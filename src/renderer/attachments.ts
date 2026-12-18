@@ -79,6 +79,12 @@ export class AttachmentTray {
       this.picker.value = "";
     });
     this.el.append(this.picker);
+    this.el.addEventListener("wheel", (event) => {
+      if (event.deltaX || !event.deltaY || this.el.scrollWidth <= this.el.clientWidth) return;
+      event.preventDefault();
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.el.clientWidth : 1;
+      this.el.scrollLeft += event.deltaY * unit;
+    }, { passive: false });
   }
 
   get count(): number {
@@ -124,8 +130,8 @@ export class AttachmentTray {
       this.updateWarning(item);
       this.el.append(chip);
     }
-    this.el.hidden = this.items.length === 0;
-    this.onChange();
+    this.refresh();
+    this.el.scrollLeft = this.el.scrollWidth;
   }
 
   /** Vacía la bandeja y devuelve los adjuntos listos para mandar y los chips para la burbuja del mensaje. */
@@ -133,7 +139,7 @@ export class AttachmentTray {
     const items = this.items;
     this.items = [];
     this.el.querySelectorAll(".attach-chip").forEach((c) => c.remove());
-    this.el.hidden = true;
+    this.refresh();
     const attachments: OutgoingAttachment[] = [];
     const chips: HTMLElement[] = [];
     for (const item of items) {
@@ -145,7 +151,6 @@ export class AttachmentTray {
       // La miniatura sigue viva en la burbuja (no se revoca la URL).
       chips.push(chipFor(item.name, item.file.size, item.kind, item.preview));
     }
-    this.onChange();
     return { attachments, chips };
   }
 
@@ -153,7 +158,11 @@ export class AttachmentTray {
     this.items = this.items.filter((x) => x !== item);
     item.chip.remove();
     if (item.preview) URL.revokeObjectURL(item.preview);
-    this.el.hidden = this.items.length === 0;
+    this.refresh();
+  }
+
+  private refresh(): void {
+    this.el.hidden = this.items.length === 0 && !this.el.querySelector(".attach-flash");
     this.onChange();
   }
 
@@ -167,17 +176,17 @@ export class AttachmentTray {
     }
     item.warning.textContent = reason ? `${reason} Lemo lo recibirá guardado, sin verlo.` : "";
     item.chip.classList.toggle("is-unsupported", reason !== null);
-    item.chip.title = reason ?? item.name;
+    item.chip.title = reason ? item.warning.textContent : item.name;
   }
 
   /** Aviso breve en la bandeja (límite de archivos o tamaño). */
   private flash(text: string): void {
     const note = make("div", "attach-flash", text);
-    this.el.hidden = false;
+    this.el.querySelector(".attach-flash")?.remove();
     this.el.append(note);
     window.setTimeout(() => {
       note.remove();
-      this.el.hidden = this.items.length === 0;
+      this.refresh();
     }, 4000);
   }
 }

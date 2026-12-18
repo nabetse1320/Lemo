@@ -1,9 +1,10 @@
+import { stableFrame } from "./live";
 // Computer use: screen capture and mouse/keyboard input. Input is delegated to
 // resources/input-host.ps1 (PowerShell + SendInput), which speaks a line-based JSON protocol.
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
-import { app, desktopCapturer, screen, type NativeImage } from "electron";
+import { app, desktopCapturer, nativeImage, screen, type NativeImage } from "electron";
 import { parseCombo, type KeyCode } from "./keys";
 import {
   READ_ONLY_ACTIONS,
@@ -286,7 +287,7 @@ class InputHost {
     try {
       parsed = JSON.parse(line);
     } catch {
-      console.error("[input-host] salida no válida:", line);
+      console.error("[input-host] salida no válida");
       return;
     }
     if (typeof parsed !== "object" || parsed === null) {
@@ -324,6 +325,29 @@ export class Computer implements IComputer {
   constructor(hooks: ComputerHooks = {}) {
     this.hooks = hooks;
     this.host = new InputHost(resolveScriptPath());
+  }
+
+  async afterInput(signal: AbortSignal) {
+    const g = currentGeometry();
+    const display = screen.getPrimaryDisplay().id;
+    let data = "";
+    try {
+      await stableFrame(async () => {
+        const reply = await this.host.request({ cmd: "frame", w: g.physW, h: g.physH, width: g.shotW, height: g.shotH });
+        if (typeof reply.jpeg !== "string") throw Error("Sin imagen");
+        data = reply.jpeg;
+        const image = nativeImage.createFromBuffer(Buffer.from(data, "base64"));
+        if (image.isEmpty()) throw Error("Imagen vacía");
+        return image;
+      }, signal);
+    } catch {
+      signal.throwIfAborted();
+      return this.screenshot();
+    }
+    signal.throwIfAborted();
+    if (screen.getPrimaryDisplay().id !== display) return this.screenshot();
+    this.geom = g;
+    return { data, mediaType: "image/jpeg" as const, width: g.shotW, height: g.shotH };
   }
 
   async screenshot(): Promise<{ data: string; mediaType: "image/jpeg" | "image/png"; width: number; height: number }> {

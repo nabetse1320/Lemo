@@ -11,9 +11,32 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Drawing;
+using System.Drawing.Imaging;
 
 public static class LemoInput
 {
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
+
+    public static string Frame(int w, int h, int width, int height)
+    {
+        if (w != GetSystemMetrics(0) || h != GetSystemMetrics(1) ||
+            width < 1 || height < 1 || width > 1366 || height > 1366)
+            throw new InvalidOperationException("Display changed");
+        using (var full = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+        using (var small = new Bitmap(width, height, PixelFormat.Format24bppRgb))
+        using (var output = new System.IO.MemoryStream())
+        {
+            using (var graphics = Graphics.FromImage(full))
+                graphics.CopyFromScreen(0, 0, 0, 0, full.Size, CopyPixelOperation.SourceCopy);
+            using (var graphics = Graphics.FromImage(small))
+                graphics.DrawImage(full, 0, 0, width, height);
+            small.Save(output, ImageFormat.Jpeg);
+            return Convert.ToBase64String(output.ToArray());
+        }
+    }
+
     private const uint INPUT_MOUSE = 0;
     private const uint INPUT_KEYBOARD = 1;
 
@@ -276,7 +299,7 @@ public static class LemoInput
 }
 '@
 
-Add-Type -TypeDefinition $source -Language CSharp
+Add-Type -TypeDefinition $source -Language CSharp -ReferencedAssemblies System.Drawing
 $dpiMode = [LemoInput]::EnableDpiAwareness()
 
 function Get-ErrorMessage($err) {
@@ -298,6 +321,9 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $id = $req.id
         $reply = @{ id = $id; ok = $true }
         switch ([string]$req.cmd) {
+            'frame' {
+                $reply.jpeg = [LemoInput]::Frame([int]$req.w, [int]$req.h, [int]$req.width, [int]$req.height)
+            }
             'ping' {
                 $reply.dpi = $dpiMode
             }

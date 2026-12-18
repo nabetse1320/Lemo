@@ -2,6 +2,7 @@
 // clientes del host (la app Android). Nunca loguea texto de mensajes, tokens ni claves.
 import { randomBytes, randomInt } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { SkillLibrary } from "../../main/skills";
 import { basename, join } from "node:path";
 import {
   ATTACHMENTS_MAX_COUNT,
@@ -24,6 +25,8 @@ import {
   type BrainMcpStatus,
   type BrainSettingsPatch,
   type BrainStatus,
+  type PcApprovalResponse,
+  type PhoneAdbStatus,
   type ScheduledTask,
   type TaskRunsResponse,
   type TasksResponse,
@@ -43,6 +46,7 @@ import type { IComputer } from "../../main/computer/types";
 import { Hands } from "../../main/hands/hands";
 import { HostBrowserTool } from "../../main/browser/browser";
 import { HostClient } from "../../main/host/client";
+import { RecoveryStore, eligible, type Recovery } from "../../main/agent/recovery";
 import { AssistantRouter } from "../../main/providers/router";
 import type { EngineDeps } from "../../main/providers/types";
 import { ScreenRouter } from "../../main/screen/router";
@@ -64,18 +68,24 @@ import {
   getCredentials,
   mergeSettingsPatch,
   parseCredentials,
+  providerIdOf,
   parseSettingsPatch,
 } from "./config";
+import { modelCatalog } from "../../main/providers/auto-model";
+import { listModels } from "../../main/auth/models";
+import { BrainModels } from "./models";
 import { AgentEvents } from "./events";
 import { HostMemory } from "./memory";
 import { HostMcp } from "./mcp";
+import { HostPhone } from "./phone";
+import { AdbBridge } from "../adb";
+import { HostPc } from "./pc";
 import { BrainError, type IBrain } from "./types";
 
 const MAX_TEXT_CHARS = 20_000;
 /** Routers (motores con historial en memoria) que se conservan para conversaciones inactivas. */
 const MAX_IDLE_ROUTERS = 4;
 /** Mismo límite que el almacén de escritorio y que HostStorage. */
-const MAX_SESSION_MESSAGES = 1000;
 const MAX_TURN_TEXT = 200_000;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -96,6 +106,7 @@ const NO_LOCAL_COMPUTER: IComputer = {
 };
 
 export interface BrainOptions {
+  linuxUI?: EngineDeps["linuxUI"];
   paths: HostPaths;
   storage: HostStorage;
   hostName: string;
@@ -147,6 +158,8 @@ interface PendingApproval {
   at: number;
   /** handoff: el usuario tiene que hacer algo en el host (ver AssistantEvent approval_request). */
   kind?: "handoff";
+  choices?: string[];
+  select?: (index: number) => void;
   timer: ReturnType<typeof setTimeout>;
   resolve: (allow: boolean) => void;
 }
@@ -159,10 +172,6 @@ function newSessionId(): string {
   let suffix = "";
   for (let i = 0; i < 6; i++) suffix += ID_ALPHABET[randomInt(ID_ALPHABET.length)];
   return `${Date.now().toString(36)}-${suffix}`;
-}
-
-function capped(turns: SessionTurn[]): SessionTurn[] {
-  return turns.length > MAX_SESSION_MESSAGES ? turns.slice(turns.length - MAX_SESSION_MESSAGES) : turns;
 }
 
 function summaryOf(s: Session): AgentSessionsResponse["items"][number] {
@@ -192,12 +201,21 @@ export class Brain implements IBrain, TaskRunner {
   readonly taskStore: TaskStore;
   /** Historial de ejecuciones de las tareas (task-runs/). El planificador lo usa directamente. */
   readonly taskRuns: TaskRunLog;
+  private readonly skills: SkillLibrary;
+  private readonly modelsService: BrainModels;
+  private readonly catalog = modelCatalog(s => listModels(s.provider, this.config.secrets(s.provider), s));
   private readonly config: BrainConfigStore;
   private readonly memory: HostMemory;
   private readonly client: HostClient;
   private readonly tasksTool: HostTasks;
   /** Servicios conectados (MCP) copiados desde la app (mcp.json). */
   private readonly mcp: HostMcp;
+  /** Teléfono emparejado (herramienta phone): estado y acciones en curso. */
+  private readonly phone: HostPhone;
+  /** ADB del portátil (control del teléfono por cable o depuración inalámbrica). */
+  private readonly adb = new AdbBridge();
+  /** Lemo del PC (herramienta ask_pc): si acepta encargos y los que están en curso. */
+  private readonly pc: HostPc;
   private scheduler: TaskScheduler | null = null;
   private readonly log: (msg: string) => void;
   private readonly approvalTimeoutMs: number;
@@ -208,14 +226,31 @@ export class Brain implements IBrain, TaskRunner {
   /** Escrituras de conversaciones en orden: cada turno ve el anterior ya guardado. */
   private readonly turnQueue = new SerialQueue();
   private disposed = false;
+  private pendingWork:RecoveryStore;
 
   constructor(private readonly opts: BrainOptions) {
     this.log = opts.log ?? defaultLog;
     this.approvalTimeoutMs = opts.approvalTimeoutMs ?? AGENT_APPROVAL_TIMEOUT_MS;
+    this.phone = new HostPhone({
+      publish: (sessionId, event) => this.events.publish(sessionId, event),
+      requireApproval: () => this.config.effectiveSettings().requireApproval,
+      log: this.log,
+      adb: this.adb,
+      adbEnabled: () => this.config.snapshot().settings.phoneAdb === true,
+    });
+    this.pc = new HostPc({
+      publish: (sessionId, event) => this.events.publish(sessionId, event),
+      requireApproval: () => this.config.effectiveSettings().requireApproval,
+      requestApproval: (sessionId, summary, o, signal) => this.requestApproval(sessionId, summary, o, signal),
+      log: this.log,
+    });
     const key = opts.key ?? readFileSync(opts.paths.key);
     if (key.length !== 32) throw new Error("La clave de cifrado (key.bin) no es válida.");
+    this.pendingWork=new RecoveryStore(join(opts.paths.home,"pending-work"),key);
+    this.skills = new SkillLibrary(join(opts.paths.home, "skills"));
     this.config = new BrainConfigStore(join(opts.paths.home, "brain.json"), key, this.log);
     this.config.load();
+    this.modelsService = new BrainModels(this.config);
     this.mcp = new HostMcp({ file: join(opts.paths.home, "mcp.json"), key, log: this.log, clientVersion: HOST_VERSION });
     this.taskStore = new TaskStore(join(opts.paths.home, "tasks.json"), this.log);
     this.taskStore.load();
@@ -247,9 +282,12 @@ export class Brain implements IBrain, TaskRunner {
     const settings = this.config.effectiveSettings();
     const provider = settings.provider;
     const configured = canAuthenticate(this.config, provider);
-    const account = chatGPTOf(this.config.snapshot().credentials)?.account;
+    const { connections } = this.config.snapshot();
+    const account = chatGPTOf(connections[provider])?.account;
     return {
       configured,
+      ai: this.modelsService.status(settings),
+      connectedProviders: Object.keys(connections),
       provider,
       model: settings.providers[provider].model,
       ...(account ? { account } : {}),
@@ -261,14 +299,27 @@ export class Brain implements IBrain, TaskRunner {
         sessionId: p.sessionId,
         summary: p.summary,
         at: p.at,
+        choices: p.choices,
         ...(p.kind ? { kind: p.kind } : {}),
       })),
     };
   }
 
+  models(raw: unknown) {
+    return this.modelsService.models(raw);
+  }
+
+  async select(raw: unknown): Promise<BrainStatus> {
+    if (this.running.size) throw new BrainError("busy", 409, "Espera a que el portátil termine la tarea en curso.");
+    await this.modelsService.select(raw);
+    return this.status();
+  }
+
   async putSettings(patch: BrainSettingsPatch): Promise<BrainStatus> {
     const clean = parseSettingsPatch(patch);
     await this.config.update((draft) => {
+      // El PC reenvía el proveedor activo al reconectar. No contaminar el perfil de respaldo.
+      if (draft.selection) delete clean.provider;
       draft.settings = mergeSettingsPatch(draft.settings, clean);
     });
     this.log("Ajustes del cerebro guardados.");
@@ -278,7 +329,12 @@ export class Brain implements IBrain, TaskRunner {
   async putCredentials(c: BrainCredentials): Promise<BrainStatus> {
     const clean = parseCredentials(c);
     await this.config.update((draft) => {
-      draft.credentials = clean;
+      const id = providerIdOf(clean.provider);
+      if ("apiKey" in clean && (id === "custom" || id === "ollama" || id === "basalt")) {
+        clean.baseUrl ??= this.config.effectiveSettings().providers[id].baseUrl;
+        if (!clean.baseUrl) throw bad("Guarda primero la URL de este proveedor.");
+      }
+      draft.connections[id] = clean;
     });
     this.log(`Credenciales del cerebro guardadas (${clean.provider}).`);
     return this.status();
@@ -300,10 +356,87 @@ export class Brain implements IBrain, TaskRunner {
     return out;
   }
 
-  async deleteCredentials(): Promise<BrainStatus> {
-    await forgetCredentials(this.config);
-    this.log("Credenciales del cerebro olvidadas.");
+  async deleteCredentials(provider?: string): Promise<BrainStatus> {
+    const id = provider === undefined ? this.config.effectiveSettings().provider : providerIdOf(provider);
+    await forgetCredentials(this.config, id);
+    this.log("Conexión del portátil eliminada (" + id + ").");
     return this.status();
+  }
+
+  /** POST /v1/agent/phone/status: qué ha encendido el usuario en el teléfono. */
+  phoneStatus(raw: unknown): void {
+    this.phone.setStatus(raw);
+  }
+
+  /** POST /v1/agent/phone/result: resultado de una acción. false si ya no esperaba. */
+  phoneResult(raw: unknown): boolean {
+    return this.phone.setResult(raw);
+  }
+
+  /** GET/POST /v1/agent/phone/adb: control del teléfono por ADB (encender, vincular, conectar). */
+  async phoneAdb(raw: unknown): Promise<PhoneAdbStatus> {
+    let result: string | undefined;
+    if (raw !== undefined) {
+      if (typeof raw !== "object" || raw === null) throw bad("El cuerpo debe ser un objeto JSON.");
+      const r = raw as Record<string, unknown>;
+      if (r.enabled !== undefined) {
+        if (typeof r.enabled !== "boolean") throw bad("«enabled» debe ser true o false.");
+        const enabled = r.enabled;
+        await this.config.update((draft) => {
+          draft.settings = { ...draft.settings, phoneAdb: enabled };
+        });
+        this.log(`Control del teléfono por ADB ${enabled ? "encendido" : "apagado"}.`);
+      }
+      const target = (v: unknown, what: string): { host: string; port: number } => {
+        if (typeof v !== "object" || v === null) throw bad(`${what} no es válido.`);
+        const t = v as Record<string, unknown>;
+        if (typeof t.host !== "string" || !/^[A-Za-z0-9.:-]{1,64}$/.test(t.host)) throw bad("La dirección del teléfono no es válida.");
+        if (typeof t.port !== "number" || !Number.isInteger(t.port) || t.port < 1 || t.port > 65535) throw bad("El puerto no es válido.");
+        return { host: t.host, port: t.port };
+      };
+      try {
+        if (r.pair !== undefined) {
+          const t = target(r.pair, "La vinculación");
+          const code = (r.pair as Record<string, unknown>).code;
+          if (typeof code !== "string" || !/^\d{6}$/.test(code.trim())) throw bad("El código de vinculación son 6 cifras.");
+          const out = await this.adb.pair(t.host, t.port, code.trim());
+          result = /success/i.test(out) ? "Vinculado." : out;
+          this.log("ADB: vinculación inalámbrica intentada.");
+        }
+        if (r.connect !== undefined) {
+          const t = target(r.connect, "La conexión");
+          await this.adb.connect(t.host, t.port);
+          result = (result ? result + " " : "") + "Conectado.";
+          this.log("ADB: conexión inalámbrica hecha.");
+        }
+      } catch (err) {
+        if (err instanceof BrainError) throw err;
+        result = `ADB: ${err instanceof Error ? err.message : "error"}`;
+      }
+    }
+    const s = await this.adb.status(true);
+    return {
+      enabled: this.config.snapshot().settings.phoneAdb === true,
+      installed: s.installed,
+      devices: s.devices,
+      ...(s.message ? { message: s.message } : {}),
+      ...(result ? { result } : {}),
+    };
+  }
+
+  /** POST /v1/agent/pc/status: si el Lemo del PC acepta encargos. */
+  pcStatus(raw: unknown): void {
+    this.pc.setStatus(raw);
+  }
+
+  /** POST /v1/agent/pc/result: respuesta de un encargo. false si ya no esperaba. */
+  pcResult(raw: unknown): boolean {
+    return this.pc.setResult(raw);
+  }
+
+  /** POST /v1/agent/pc/approval: permiso del PC durante un encargo (espera la respuesta). */
+  pcApproval(raw: unknown, signal: AbortSignal): Promise<PcApprovalResponse> {
+    return this.pc.approval(raw, signal);
   }
 
   sessions(): AgentSessionsResponse {
@@ -378,8 +511,9 @@ export class Brain implements IBrain, TaskRunner {
 
     const turn: SessionTurn = { role: "user", text: turnTextWithAttachments(text, files), at: now };
     conv.state.before = conv.state.messages.slice();
-    conv.state.messages = capped([...conv.state.messages, turn]);
+    conv.state.messages.push(turn);
     this.running.add(sessionId);
+    this.phone.newRequest(sessionId);
     const created = requested === null ? { title: sessionTitle(text || files[0]?.name || ""), createdAt: now } : undefined;
     try {
       await this.appendTurn(sessionId, turn, settings, created);
@@ -392,21 +526,30 @@ export class Brain implements IBrain, TaskRunner {
 
   stop(sessionId: string): void {
     this.conversations.get(sessionId)?.router.stop();
+    this.phone.stop(sessionId);
+    this.pc.stop(sessionId);
     for (const p of [...this.pending.values()]) {
       if (p.sessionId === sessionId) this.settle(p.id, false);
     }
   }
 
-  approve(id: string, allow: boolean): boolean {
+  approve(id: string, allow: boolean, choice?: number): boolean {
+    const pending = this.pending.get(id);
+    if (pending?.choices && allow) {
+      if (choice === undefined || !Number.isInteger(choice) || !pending.choices[choice]) return false;
+      pending.select?.(choice);
+    } else if (choice !== undefined) return false;
     return this.settle(id, allow);
   }
 
   dispose(): void {
     this.disposed = true;
     void this.mcp.closeAll();
+    this.phone.dispose();
+    this.pc.dispose();
     for (const id of [...this.pending.keys()]) this.settle(id, false);
     for (const conv of [...this.conversations.values()]) {
-      conv.router.stop();
+      conv.router.stop(true);
       this.drop(conv);
     }
     this.running.clear();
@@ -498,10 +641,11 @@ export class Brain implements IBrain, TaskRunner {
     const text = taskMessage(task, now);
     const turn: SessionTurn = { role: "user", text, at: now };
     conv.state.before = conv.state.messages.slice();
-    conv.state.messages = capped([...conv.state.messages, turn]);
+    conv.state.messages.push(turn);
     const run: TaskRunState = { notified: false, reply: "", failed: false };
     conv.state.run = run;
     this.running.add(sessionId);
+    this.phone.newRequest(sessionId);
     const created = existing ? undefined : { title: `⏰ ${task.title}`, createdAt: now };
     await this.appendTurn(sessionId, turn, settings, created);
 
@@ -526,9 +670,26 @@ export class Brain implements IBrain, TaskRunner {
 
   // ---------- Internos ----------
 
-  private async runTurn(conv: Conversation, sessionId: string, text: string, files: EngineAttachment[] = []): Promise<void> {
+  recoverPending() {
+    for (const row of this.pendingWork.list()) {
+      const session=this.getSession(row.id);
+      if (!session || !eligible(row,this.config.effectiveSettings(),session.messages)) {
+        this.pendingWork.clear(row.id);
+        continue;
+      }
+      if (!this.isConfigured() || this.disposed || this.running.size>=AGENT_MAX_CONCURRENT) break;
+      if (this.running.has(row.id)) continue;
+      const conv=this.createConversation(row.id,session.messages);
+      this.touch(conv);
+      conv.state.before=session.messages.slice();
+      this.running.add(row.id);
+      void this.runTurn(conv,row.id,row.request,[],row);
+    }
+  }
+
+  private async runTurn(conv: Conversation, sessionId: string, text: string, files: EngineAttachment[] = [], restored?:Recovery): Promise<void> {
     try {
-      await conv.router.send(text, files);
+      await conv.router.send(text, files,restored);
       // La respuesta ya se encoló para guardarse: esperar a que quede escrita antes de liberar la conversación.
       await this.turnQueue.run(async () => undefined);
     } catch (err) {
@@ -543,7 +704,7 @@ export class Brain implements IBrain, TaskRunner {
   private createConversation(sessionId: string, seed?: SessionTurn[]): Conversation {
     const state: ConversationState = {
       dropped: false,
-      messages: seed ? capped(seed.slice()) : [],
+      messages: seed ? seed.slice() : [],
       before: [],
       run: null,
     };
@@ -554,7 +715,7 @@ export class Brain implements IBrain, TaskRunner {
         if (e.type === "error") state.run.failed = true;
         if (e.type === "message_done") state.run.reply = e.text.trim();
       }
-      if (e.type === "message_done") {
+      if (e.type === "message_done" || e.type==="notice" && e.verification) {
         const reply = e.text.trim();
         if (reply !== "") this.recordReply(sessionId, state, reply);
       }
@@ -591,8 +752,15 @@ export class Brain implements IBrain, TaskRunner {
       this.notify(sessionId, title, text);
     };
     const deps: EngineDeps = {
+      skills: this.skills,
+      history: () => state.dropped ? [] : state.messages,
       getSettings: () => this.config.effectiveSettings(),
       computer: screen,
+      configuredProvider: id => id === "chatgpt"
+        ? !!this.config.secrets().get().chatgpt?.scope.split(/\s+/).includes("chatgpt.tokens.use.direct")
+        : canAuthenticate(this.config, id),
+      modelCatalog: this.catalog,
+      linuxUI: this.opts.linuxUI,
       emit,
       requestApproval: (summary, opts) => this.requestApproval(sessionId, summary, opts),
       onWorkingChange: () => undefined,
@@ -605,8 +773,19 @@ export class Brain implements IBrain, TaskRunner {
       // Servicios conectados: los permisos se piden en esta conversación (móvil o PC).
       mcp: { toolset: () => this.mcp.toolset((summary, opts) => this.requestApproval(sessionId, summary, opts)) },
       notify,
+      // Teléfono emparejado: los permisos se piden en esta conversación.
+      phone: this.phone.forSession(sessionId, (summary, opts) => this.requestApproval(sessionId, summary, opts)),
     };
-    const router = new AssistantRouter(deps, { getTranscript: () => state.before });
+    // Lemo del PC: la herramienta solo se ofrece mientras el PC está conectado y acepta encargos.
+    const pc = this.pc.forSession(sessionId, (summary, opts) => this.requestApproval(sessionId, summary, opts));
+    Object.defineProperty(deps, "pc", { get: () => (this.pc.available() ? pc : undefined), enumerable: true });
+    const router = new AssistantRouter(deps, {
+      getTranscript: () => state.before,
+      recovery: () => {
+        const at=state.messages.slice().reverse().find(t=>t.role==="user")?.at;
+        return !state.run && at ? {store:this.pendingWork,id:sessionId,at} : undefined;
+      },
+    });
     if (seed && seed.length > 0) router.loadHistory(seed);
     const conv: Conversation = { sessionId, router, screen, state };
     this.conversations.set(sessionId, conv);
@@ -616,7 +795,7 @@ export class Brain implements IBrain, TaskRunner {
   /** Guarda la respuesta completa del asistente en el registro de la conversación. */
   private recordReply(sessionId: string, state: ConversationState, reply: string): void {
     const turn: SessionTurn = { role: "assistant", text: reply.slice(0, MAX_TURN_TEXT), at: Date.now() };
-    state.messages = capped([...state.messages, turn]);
+    state.messages.push(turn);
     void this.appendTurn(sessionId, turn, this.config.effectiveSettings());
   }
 
@@ -651,7 +830,7 @@ export class Brain implements IBrain, TaskRunner {
         if (!base) return;
         const next: Session = {
           ...base,
-          messages: capped([...base.messages, turn]),
+          messages: [...base.messages, turn],
           updatedAt: turn.at,
           provider: settings.provider,
           model: settings.providers[settings.provider].model,
@@ -694,17 +873,18 @@ export class Brain implements IBrain, TaskRunner {
     conv.screen.dispose();
   }
 
-  private requestApproval(sessionId: string, summary: string, opts?: ApprovalOptions): Promise<boolean> {
-    if (this.disposed) return Promise.resolve(false);
+  private requestApproval(sessionId: string, summary: string, opts?: ApprovalOptions, signal?: AbortSignal): Promise<boolean> {
+    if (this.disposed || signal?.aborted) return Promise.resolve(false);
     const id = randomBytes(9).toString("base64url");
     const kind = opts?.kind;
+    signal?.addEventListener("abort", () => this.settle(id, false), { once: true });
     return new Promise<boolean>((resolve) => {
       // Un handoff espera a que el usuario haga algo en el host, aunque no haya nadie mirando: más tiempo.
       const timer = setTimeout(() => {
         this.settle(id, false);
-      }, kind === "handoff" ? HANDOFF_APPROVAL_TIMEOUT_MS : this.approvalTimeoutMs);
-      this.pending.set(id, { id, sessionId, summary, at: Date.now(), timer, resolve, ...(kind ? { kind } : {}) });
-      this.events.publish(sessionId, { type: "approval_request", id, summary, ...(kind ? { kind } : {}) });
+      }, opts?.choices || kind === "handoff" ? HANDOFF_APPROVAL_TIMEOUT_MS : this.approvalTimeoutMs);
+      this.pending.set(id, { id, sessionId, summary, at: Date.now(), timer, resolve, choices: opts?.choices, select: opts?.select, ...(kind ? { kind } : {}) });
+      this.events.publish(sessionId, { type: "approval_request", id, summary, choices: opts?.choices, ...(kind ? { kind } : {}) });
     });
   }
 

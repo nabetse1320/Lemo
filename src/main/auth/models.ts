@@ -1,8 +1,11 @@
 // Lista los modelos disponibles de cada proveedor con las credenciales guardadas.
+import { catalogPrice } from "../providers/prices";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import {
+  MODEL_EFFORTS,
   getProvider,
+  isQwen4Model,
   normalizeApiBaseUrl,
   type ModelInfo,
   type ModelListDraft,
@@ -43,6 +46,27 @@ function model(id: string, label: string, vision: boolean | undefined): ModelInf
   return vision === undefined ? { id, label } : { id, label, vision };
 }
 
+function withReasoning(info: ModelInfo, row: Raw): ModelInfo {
+  // OpenCode (Zen/Go) anuncia los niveles en capabilities.reasoning: { supported, effort: [...] }.
+  const caps = isRecord(row.capabilities) && isRecord(row.capabilities.reasoning) ? row.capabilities.reasoning : undefined;
+  if (caps) {
+    const supplied = new Set(caps.supported === false ? [] : stringList(caps.effort));
+    info.reasoningEfforts = MODEL_EFFORTS.filter((level) => supplied.has(level));
+    return info;
+  }
+  const reasoning = isRecord(row.reasoning) ? row.reasoning : undefined;
+  if (!Array.isArray(reasoning?.supported_efforts)) return info;
+  const supplied = new Set(stringList(reasoning.supported_efforts));
+  if (row.owned_by === "basalt") {
+    // Basalt incluye las dos grafías de su nivel más alto.
+    if (supplied.has("xhigh")) supplied.delete("max");
+    if (isQwen4Model(info.id) && supplied.has("high")) supplied.delete("medium");
+  }
+  const levels = MODEL_EFFORTS.filter((level) => supplied.has(level));
+  if (levels.length || reasoning.supported_efforts.length === 0) info.reasoningEfforts = levels;
+  return info;
+}
+
 /** Lista los modelos del proveedor. Lanza Error con mensaje en español. */
 export async function listModels(
   provider: ProviderId,
@@ -69,12 +93,14 @@ export async function listModels(
       requireKey(key);
       return guard(() => listDeepSeek(key));
     case "opencode":
+    case "opencodego":
     case "gemini":
     case "xai":
     case "ollama":
+    case "basalt":
     case "custom": {
       const baseUrl =
-        provider === "ollama" || provider === "custom"
+        provider === "ollama" || provider === "custom" || provider === "basalt"
           ? normalizeApiBaseUrl(draft.baseUrl?.trim() || settings.providers[provider].baseUrl)
           : getProvider(provider).baseUrl;
       if (!baseUrl) throw new Error("Escribe la URL de la API (p. ej. http://127.0.0.1:8080/v1).");
@@ -104,7 +130,14 @@ async function listAnthropic(key: string): Promise<ModelInfo[]> {
   });
   const models: ModelInfo[] = [];
   for await (const m of client.models.list()) {
-    models.push(model(m.id, m.display_name, true));
+    const info = model(m.id, m.display_name, true);
+    const effort = m.capabilities?.effort;
+    if (effort) {
+      info.reasoningEfforts = MODEL_EFFORTS.filter(
+        (level) => effort.supported && level !== "none" && level !== "minimal" && effort[level]?.supported === true,
+      );
+    }
+    models.push(info);
   }
   return models;
 }
@@ -117,15 +150,16 @@ async function listChatGPT(token: string): Promise<ModelInfo[]> {
       if (!isRecord(m) || m.visibility !== "list") continue;
       const slug = str(m.slug);
       if (!slug) continue;
-      out.push(model(slug, str(m.display_name) ?? slug, true));
+      out.push(withReasoning(model(slug, str(m.display_name) ?? slug, true), m));
     }
     return out;
   }
   if (isRecord(json) && Array.isArray(json.data)) {
     const out: ModelInfo[] = [];
     for (const m of json.data) {
-      const id = isRecord(m) ? str(m.id) : undefined;
-      if (id) out.push(model(id, id, true));
+      if (!isRecord(m)) continue;
+      const id = str(m.id);
+      if (id) out.push(withReasoning(model(id, id, true), m));
     }
     return out;
   }
@@ -134,9 +168,11 @@ async function listChatGPT(token: string): Promise<ModelInfo[]> {
 
 async function listOpenAI(key: string): Promise<ModelInfo[]> {
   const client = new OpenAI({ apiKey: key, timeout: TIMEOUT_MS, maxRetries: 0 });
-  const ids = (await listIds(client)).filter((id) => OPENAI_CHAT_ID.test(id));
-  ids.sort((a, b) => b.localeCompare(a));
-  return ids.map((id) => model(id, id, undefined));
+  const models: ModelInfo[] = [];
+  for await (const m of client.models.list()) {
+    if (OPENAI_CHAT_ID.test(m.id)) models.push(withReasoning(model(m.id, m.id, undefined), { ...m }));
+  }
+  return models.sort((a, b) => b.id.localeCompare(a.id));
 }
 
 async function listOpenRouter(key: string): Promise<ModelInfo[]> {
@@ -151,7 +187,9 @@ async function listOpenRouter(key: string): Promise<ModelInfo[]> {
     if (!id) continue;
     const arch = isRecord(m.architecture) ? m.architecture : undefined;
     const vision = stringList(arch?.input_modalities).includes("image");
-    out.push(model(id, str(m.name) ?? id, vision));
+    const info = withReasoning(model(id, str(m.name) ?? id, vision), m);
+    info.price = catalogPrice(m.pricing);
+    out.push(info);
   }
   out.sort((a, b) => a.label.localeCompare(b.label));
   return out;
@@ -159,8 +197,11 @@ async function listOpenRouter(key: string): Promise<ModelInfo[]> {
 
 async function listDeepSeek(key: string): Promise<ModelInfo[]> {
   const client = new OpenAI({ apiKey: key, baseURL: DEEPSEEK_BASE_URL, timeout: TIMEOUT_MS, maxRetries: 0 });
-  const ids = await listIds(client);
-  return ids.map((id) => model(id, id, deepseekVision(id)));
+  const models: ModelInfo[] = [];
+  for await (const m of client.models.list()) {
+    models.push(withReasoning(model(m.id, m.id, deepseekVision(m.id)), { ...m }));
+  }
+  return models;
 }
 
 function deepseekVision(id: string): boolean | undefined {
@@ -179,25 +220,24 @@ async function listCompatible(provider: ProviderId, baseUrl: string, key: string
   const isGemini = provider === "gemini";
   const models: ModelInfo[] = [];
   for (const m of json.data) {
-    const raw = isRecord(m) ? str(m.id) : undefined;
+    if (!isRecord(m)) continue;
+    const raw = str(m.id);
     if (!raw) continue;
     const id = isGemini ? raw.replace(/^models\//, "") : raw;
-    // Algunos servidores (OpenRouter, Basalt…) dicen qué entradas acepta el modelo.
-    const arch = isRecord(m) && isRecord(m.architecture) ? m.architecture : undefined;
-    const modalities = stringList(arch?.input_modalities);
+    // OpenCode marca el tipo: los de embeddings o decisiones no sirven para conversar.
+    if (typeof m.type === "string" && m.type !== "chat") continue;
+    // Algunos servidores (OpenRouter, Basalt…) dicen qué entradas acepta el modelo; OpenCode lo
+    // dice en modalities.input con tipos MIME ("image/png").
+    const arch = isRecord(m.architecture) ? m.architecture : undefined;
+    const openCodeInput = isRecord(m.modalities) ? stringList(m.modalities.input) : [];
+    const modalities = openCodeInput.length > 0
+      ? openCodeInput.map((t) => (t.startsWith("image") ? "image" : t))
+      : stringList(arch?.input_modalities);
     const vision = modalities.length > 0 ? modalities.includes("image") : VISION_HINT.test(id) ? true : undefined;
-    models.push(model(id, str((m as Raw).name) ?? id, vision));
+    models.push(withReasoning(model(id, str(m.name) ?? id, vision), m));
   }
   models.sort((a, b) => a.id.localeCompare(b.id));
   return models;
-}
-
-async function listIds(client: OpenAI): Promise<string[]> {
-  const ids: string[] = [];
-  for await (const m of client.models.list()) {
-    ids.push(m.id);
-  }
-  return ids;
 }
 
 async function fetchJson(url: string, headers: Record<string, string> = {}): Promise<unknown> {
@@ -205,6 +245,7 @@ async function fetchJson(url: string, headers: Record<string, string> = {}): Pro
   try {
     res = await fetch(url, {
       headers: { Accept: "application/json", ...headers },
+      redirect: "error",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (err) {

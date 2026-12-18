@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import type { BrainCredentials, BrainSettingsPatch } from "../../shared/host-protocol";
 import {
-  DEFAULT_SETTINGS,
+  CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_MIN, DEFAULT_SETTINGS, MODEL_EFFORTS, type ModelEffort, type ModelEffortChoice,
   PROVIDERS,
   getProvider,
   type Effort,
@@ -19,16 +19,26 @@ import { openJson, sealJson } from "../storage";
 import { SerialQueue, isNotFound, isRecord, writeFileAtomic } from "../util";
 import { BrainError } from "./types";
 
+export interface BrainSelection {
+  provider: ProviderId;
+  model: string;
+  effort: ModelEffortChoice;
+  levels: ModelEffort[];
+  vision: boolean;
+}
+
 export interface BrainConfig {
+  selection?: BrainSelection;
   settings: BrainSettingsPatch;
-  credentials?: BrainCredentials;
+  connections: Partial<Record<ProviderId, BrainCredentials>>;
+  profiles: Partial<Record<ProviderId, BrainSelection>>;
 }
 
 type ChatGPTCreds = Extract<BrainCredentials, { chatgpt: unknown }>["chatgpt"];
 
 const EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
 const APPROVAL_HOST: readonly HandsApprovalHost[] = ["standard", "outside", "none"];
-const BOOLEAN_KEYS = ["memory", "saveHistory", "webSearch", "handsTools", "requireApproval"] as const;
+const BOOLEAN_KEYS = ["autoModel", "memory", "saveHistory", "webSearch", "handsTools", "requireApproval", "phoneAdb"] as const;
 const MAX_MODEL_CHARS = 200;
 const MAX_URL_CHARS = 500;
 const MAX_KEY_CHARS = 1000;
@@ -42,10 +52,28 @@ function has(v: unknown): boolean {
   return v !== undefined && v !== null;
 }
 
-function providerIdOf(v: unknown): ProviderId {
+export function providerIdOf(v: unknown): ProviderId {
   const found = typeof v === "string" ? PROVIDERS.find((p) => p.id === v) : undefined;
   if (!found) throw bad("Proveedor no válido.");
   return found.id;
+}
+
+export function modelIdOf(v: unknown): string {
+  const model = stringOf(v, "El modelo", MAX_MODEL_CHARS, 1).trim();
+  if (!model || /[\s\x00-\x1f]/.test(model)) throw bad("Modelo no válido.");
+  return model;
+}
+
+function savedSelection(raw: unknown): BrainSelection | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.levels)) return;
+  try {
+    const levels = raw.levels.map(v => oneOf(v, MODEL_EFFORTS, "Nivel"));
+    const effort = oneOf(raw.effort, ["auto", ...levels] as const, "Razonamiento");
+    return { provider: providerIdOf(raw.provider), model: modelIdOf(raw.model), levels, effort, vision: boolOf(raw.vision, "Visión") };
+  } catch {
+    // Una selección obsoleta no invalida las credenciales guardadas.
+    return;
+  }
 }
 
 function stringOf(v: unknown, what: string, max: number, min = 0): string {
@@ -85,6 +113,12 @@ export function parseSettingsPatch(raw: unknown): BrainSettingsPatch {
   if (!has(raw)) return {};
   if (!isRecord(raw)) throw bad("Los ajustes deben ser un objeto.");
   const out: BrainSettingsPatch = {};
+  if (has(raw.quotaBackups)) {
+    if (!Array.isArray(raw.quotaBackups) || raw.quotaBackups.length > PROVIDERS.length) throw bad("Respaldos no válidos.");
+    out.quotaBackups = [...new Set(raw.quotaBackups.map(providerIdOf))];
+  }
+  if (has(raw.stepAccess)) out.stepAccess = oneOf(raw.stepAccess, ["off","same","all"] as const, "Acceso de auxiliares");
+  if (has(raw.providerRouting)) out.providerRouting = oneOf(raw.providerRouting, ["primary","local","cost"] as const, "Proveedores");
   if (has(raw.provider)) out.provider = providerIdOf(raw.provider);
   if (has(raw.providers)) {
     if (!isRecord(raw.providers)) throw bad("Los ajustes de los proveedores deben ser un objeto.");
@@ -103,6 +137,11 @@ export function parseSettingsPatch(raw: unknown): BrainSettingsPatch {
   if (has(raw.effort)) out.effort = oneOf(raw.effort, EFFORTS, "El esfuerzo");
   for (const key of BOOLEAN_KEYS) {
     if (has(raw[key])) out[key] = boolOf(raw[key], `«${key}»`);
+  }
+  if (has(raw.contextLimit)) {
+    const n = raw.contextLimit;
+    if (typeof n !== "number" || !Number.isFinite(n)) throw bad("El tope de contexto debe ser un número.");
+    out.contextLimit = n <= 0 ? 0 : Math.round(Math.min(CONTEXT_LIMIT_MAX, Math.max(CONTEXT_LIMIT_MIN, n)));
   }
   if (has(raw.handsApprovalHost)) {
     out.handsApprovalHost = oneOf(raw.handsApprovalHost, APPROVAL_HOST, "La aprobación de archivos en el host");
@@ -143,7 +182,8 @@ export function parseCredentials(raw: unknown): BrainCredentials {
   const provider = providerIdOf(raw.provider);
   const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
   if (apiKey === "" || apiKey.length > MAX_KEY_CHARS) throw bad("Falta la clave de API o no es válida.");
-  return { provider, apiKey };
+  const baseUrl = has(raw.baseUrl) ? httpUrl(stringOf(raw.baseUrl, "La URL de la API", MAX_URL_CHARS).trim()) : undefined;
+  return { provider, apiKey, ...(baseUrl ? { baseUrl } : {}) };
 }
 
 /** Ajustes efectivos: DEFAULT_SETTINGS fusionado con el parche, con los valores forzados del host. */
@@ -160,11 +200,16 @@ export function effectiveSettings(patch: BrainSettingsPatch): Settings {
     };
   }
   if (patch.effort !== undefined) s.effort = patch.effort as Effort;
+  if (patch.quotaBackups) s.quotaBackups = patch.quotaBackups.map(providerIdOf);
+  if (patch.stepAccess === "off" || patch.stepAccess === "same" || patch.stepAccess === "all") s.stepAccess = patch.stepAccess;
+  if (patch.providerRouting === "primary" || patch.providerRouting === "local" || patch.providerRouting === "cost") s.providerRouting = patch.providerRouting;
+  if (patch.autoModel !== undefined) s.autoModel = patch.autoModel;
   if (patch.memory !== undefined) s.memory = patch.memory;
   if (patch.webSearch !== undefined) s.webSearch = patch.webSearch;
   if (patch.handsTools !== undefined) s.handsTools = patch.handsTools;
   if (patch.handsApprovalHost !== undefined) s.handsApprovalHost = patch.handsApprovalHost as HandsApprovalHost;
   if (patch.requireApproval !== undefined) s.requireApproval = patch.requireApproval;
+  if (patch.contextLimit !== undefined) s.contextLimit = patch.contextLimit;
   s.screenDefault = "host";
   s.storageTarget = "local";
   s.saveHistory = patch.saveHistory !== false;
@@ -187,7 +232,7 @@ function notConnected(provider: ProviderId): string {
 
 /** Configuración del cerebro guardada en brain.json (ajustes y credenciales de la IA). */
 export class BrainConfigStore {
-  private cfg: BrainConfig = { settings: {} };
+  private cfg: BrainConfig = { settings: {}, connections: {}, profiles: {} };
   private readonly queue = new SerialQueue();
 
   constructor(
@@ -209,13 +254,32 @@ export class BrainConfigStore {
     try {
       const raw: unknown = openJson(this.key, text);
       if (!isRecord(raw)) throw bad("formato");
-      this.cfg = {
-        settings: parseSettingsPatch(raw.settings),
-        ...(has(raw.credentials) ? { credentials: parseCredentials(raw.credentials) } : {}),
-      };
+      const settings = parseSettingsPatch(raw.settings);
+      const connections: BrainConfig["connections"] = {};
+      const profiles: BrainConfig["profiles"] = {};
+      const selection = savedSelection(raw.selection);
+      // Las instalaciones anteriores solo tenían una conexión. La migración se
+      // persiste con el siguiente cambio, siempre dentro del archivo sellado.
+      const legacy = has(raw.credentials) ? parseCredentials(raw.credentials) : undefined;
+      for (const { id } of PROVIDERS) {
+        const entry = isRecord(raw.connections) ? raw.connections[id] : undefined;
+        try {
+          const c = entry ? parseCredentials(entry) : legacy?.provider === id ? legacy : undefined;
+          if (c?.provider === id) {
+            if ("apiKey" in c && !c.baseUrl && id === "custom") c.baseUrl = settings.providers?.custom?.baseUrl;
+            connections[id] = c;
+          }
+        } catch {
+          this.log("Se omitió una conexión no válida del portátil.");
+        }
+        const profile = isRecord(raw.profiles) ? savedSelection(raw.profiles[id]) : undefined;
+        if (profile?.provider === id) profiles[id] = profile;
+      }
+      if (selection) profiles[selection.provider] = selection;
+      this.cfg = { settings, connections, profiles, selection };
     } catch {
       this.log("brain.json no es válido; el cerebro empieza sin configurar.");
-      this.cfg = { settings: {} };
+      this.cfg = { settings: {}, connections: {}, profiles: {} };
     }
   }
 
@@ -225,7 +289,18 @@ export class BrainConfigStore {
   }
 
   effectiveSettings(): Settings {
-    return effectiveSettings(this.cfg.settings);
+    const s = effectiveSettings(this.cfg.settings);
+    if (this.cfg.selection) s.provider = this.cfg.selection.provider;
+    for (const { id } of PROVIDERS) {
+      const c = this.cfg.connections[id];
+      if (c && "apiKey" in c && c.baseUrl) s.providers[id].baseUrl = c.baseUrl;
+      const profile = this.cfg.profiles[id];
+      if (profile && (id !== s.provider || this.cfg.selection)) {
+        s.providers[id] = { ...s.providers[id], model: profile.model, vision: profile.vision,
+          reasoningEfforts: [...profile.levels], reasoningEffort: profile.effort };
+      }
+    }
+    return s;
   }
 
   /** Cambia la configuración y la guarda cifrada. Se encolan: cada cambio ve el anterior. */
@@ -239,29 +314,30 @@ export class BrainConfigStore {
   }
 
   /** Adaptador ISecretStore para los módulos de ChatGPT (renovar y cerrar sesión). */
-  secrets(): ISecretStore {
-    return new ConfigSecretStore(this);
+  secrets(provider: ProviderId = "chatgpt"): ISecretStore {
+    return new ConfigSecretStore(this, provider);
   }
 }
 
 /** Ve las credenciales del cerebro como SecretsData y escribe de vuelta solo la sesión de ChatGPT. */
 class ConfigSecretStore implements ISecretStore {
-  constructor(private readonly store: BrainConfigStore) {}
+  constructor(private readonly store: BrainConfigStore, private readonly provider: ProviderId) {}
 
   get(): SecretsData {
-    return secretsOf(this.store.snapshot().credentials);
+    return secretsOf(this.store.snapshot().connections[this.provider]);
   }
 
   async update(mutator: (data: SecretsData) => void): Promise<void> {
     await this.store.update((draft) => {
-      const data = secretsOf(draft.credentials);
+      const data = secretsOf(draft.connections.chatgpt);
       mutator(data);
-      draft.credentials = credentialsFrom(data, draft.credentials);
+      if (data.chatgpt) draft.connections.chatgpt = { provider: "chatgpt", chatgpt: { ...data.chatgpt } };
+      else delete draft.connections.chatgpt;
     });
   }
 
   authState(provider: ProviderId): ProviderAuthState {
-    const c = this.store.snapshot().credentials;
+    const c = this.store.snapshot().connections[provider];
     if (provider === "chatgpt") {
       const session = chatGPTOf(c);
       return {
@@ -287,16 +363,9 @@ function secretsOf(c: BrainCredentials | undefined): SecretsData {
   return data;
 }
 
-/** Sin sesión de ChatGPT tras la mutación, se olvida la sesión; las claves de API se conservan. */
-function credentialsFrom(data: SecretsData, prev: BrainCredentials | undefined): BrainCredentials | undefined {
-  if (data.chatgpt) return { provider: "chatgpt", chatgpt: { ...data.chatgpt } };
-  if (chatGPTOf(prev)) return undefined;
-  return prev;
-}
-
 /** true si hay credenciales utilizables para el proveedor (sin red). */
 export function canAuthenticate(store: BrainConfigStore, provider: ProviderId): boolean {
-  const c = store.snapshot().credentials;
+  const c = store.snapshot().connections[provider];
   if (provider === "chatgpt") return chatGPTOf(c) !== undefined;
   if (apiKeyOf(c, provider)) return true;
   return getProvider(provider).auth.includes("none");
@@ -304,7 +373,7 @@ export function canAuthenticate(store: BrainConfigStore, provider: ProviderId): 
 
 /** Mismo criterio que getCredentials de main.ts. Lanza Error en español si no hay acceso. */
 export async function getCredentials(store: BrainConfigStore, provider: ProviderId): Promise<Credentials> {
-  const c = store.snapshot().credentials;
+  const c = store.snapshot().connections[provider];
   if (provider === "chatgpt") {
     if (!chatGPTOf(c)) throw new Error(notConnected(provider));
     return { accessToken: await getChatGPTAccessToken(store.secrets()) };
@@ -315,13 +384,12 @@ export async function getCredentials(store: BrainConfigStore, provider: Provider
   throw new Error(notConnected(provider));
 }
 
-/** Cierra la sesión de ChatGPT del cerebro (revoca el token) y olvida las credenciales. */
-export async function forgetCredentials(store: BrainConfigStore): Promise<void> {
-  try {
-    if (chatGPTOf(store.snapshot().credentials)) await logoutChatGPT(store.secrets());
-  } finally {
-    await store.update((draft) => {
-      delete draft.credentials;
-    });
-  }
+/** Cada desconexión afecta únicamente al proveedor solicitado. */
+export async function forgetCredentials(store: BrainConfigStore, provider: ProviderId): Promise<void> {
+  if (provider === "chatgpt" && store.snapshot().connections.chatgpt) await logoutChatGPT(store.secrets());
+  await store.update(draft => {
+    if (provider !== "chatgpt") delete draft.connections[provider];
+    delete draft.profiles[provider];
+    if (draft.selection?.provider === provider) delete draft.selection;
+  });
 }

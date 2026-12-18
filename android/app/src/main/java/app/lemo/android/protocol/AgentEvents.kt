@@ -8,6 +8,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 
 /** Json tolerante: el host puede añadir campos nuevos sin romper la app. */
 internal val LemoJson = Json {
@@ -36,7 +37,7 @@ sealed interface AgentEvent {
     data class Action(val label: String) : AgentEvent
     data class MessageDone(val text: String) : AgentEvent
     /** kind "handoff": Lemo necesita que el usuario haga algo en el portátil (iniciar sesión, captcha…). */
-    data class ApprovalRequest(val id: String, val summary: String, val kind: String = "") : AgentEvent
+    data class ApprovalRequest(val id: String, val summary: String, val kind: String = "", val choices: List<String> = emptyList()) : AgentEvent
     data class RemoteScreen(val dataUrl: String, val hostName: String, val width: Int, val height: Int) : AgentEvent
     data class ScreenTarget(val target: String, val label: String) : AgentEvent
     data class FileShared(val file: SharedFile) : AgentEvent
@@ -48,6 +49,12 @@ sealed interface AgentEvent {
 
     /** Aviso del host (p. ej. una tarea programada terminó). `taskId` es opcional. */
     data class Notification(val id: String, val title: String, val text: String, val taskId: String = "") : AgentEvent
+
+    /** El cerebro pide una acción en este teléfono (herramienta phone). `deadline` en reloj del portátil. */
+    data class PhoneRequestEvent(val id: String, val request: PhoneRequest?, val deadline: Long) : AgentEvent
+
+    /** Se canceló una acción del teléfono (detenida o caducada). */
+    data class PhoneCancel(val id: String) : AgentEvent
 
     /** Cambió la lista de tareas programadas (evento global, sessionId vacío): hay que recargarla. */
     data object TasksChanged : AgentEvent
@@ -74,7 +81,8 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             "progress" -> AgentEvent.Progress(obj.str("text"))
             "action" -> AgentEvent.Action(obj.str("label"))
             "message_done" -> AgentEvent.MessageDone(obj.str("text"))
-            "approval_request" -> AgentEvent.ApprovalRequest(obj.str("id"), obj.str("summary"), obj.str("kind"))
+            "approval_request" -> AgentEvent.ApprovalRequest(obj.str("id"), obj.str("summary"), obj.str("kind"),
+                obj["choices"]?.let { LemoJson.decodeFromJsonElement<List<String>>(it) }.orEmpty())
             "remote_screen" -> AgentEvent.RemoteScreen(
                 dataUrl = obj.str("dataUrl"),
                 hostName = obj.str("hostName"),
@@ -98,6 +106,12 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
                 text = obj.str("text"),
                 taskId = obj.str("taskId"),
             )
+            "phone_request" -> AgentEvent.PhoneRequestEvent(
+                id = obj.str("id"),
+                request = (obj["request"] as? JsonObject)?.let { PhoneRequest.parse(it) },
+                deadline = (obj["deadline"] as? JsonPrimitive)?.longOrNull ?: 0L,
+            )
+            "phone_cancel" -> AgentEvent.PhoneCancel(obj.str("id"))
             "tasks_changed" -> AgentEvent.TasksChanged
             "resync" -> AgentEvent.Resync
             else -> AgentEvent.Unknown(type)

@@ -103,13 +103,42 @@ data class PendingApproval(
     val at: Long = 0L,
     /** "handoff": el usuario tiene que hacer algo en el portátil; "" = permiso normal. */
     val kind: String = "",
+    val choices: List<String> = emptyList(),
 ) {
     val isHandoff: Boolean get() = kind == "handoff"
 }
 
+@Serializable
+data class BrainModel(val id: String, val label: String, val efforts: List<String> = emptyList())
+
+@Serializable
+data class BrainModels(val models: List<BrainModel>)
+
+@Serializable
+data class BrainProvider(
+    val id: String,
+    val label: String,
+    val model: String,
+    val efforts: List<String>,
+    val effort: String = "auto",
+)
+
+@Serializable
+data class BrainAi(
+    val providers: List<BrainProvider>,
+    val effort: String,
+    val override: Boolean,
+    /** Tope de contexto en tokens (0 = el máximo del modelo); null en hosts antiguos. */
+    val contextLimit: Long? = null,
+    /** Ventana máxima del modelo activo. */
+    val contextMax: Long? = null,
+)
+
 /** Estado del cerebro del host (GET /v1/brain/status). */
 @Serializable
 data class BrainStatus(
+    val connectedProviders: List<String>? = null,
+    val ai: BrainAi? = null,
     val configured: Boolean = false,
     val provider: String = "",
     val model: String = "",

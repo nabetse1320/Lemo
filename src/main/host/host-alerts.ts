@@ -4,6 +4,7 @@
 //   - approval_request (permiso o petición de ayuda de una conversación del portátil): tarjeta en el chat y,
 //     si Lemo no está delante, aviso de Windows. La respuesta vuelve al portátil (id con prefijo "host:").
 //   - approval_resolved: se cierran la tarjeta y su aviso.
+//   - pc_request / pc_cancel: encargos del portátil para este PC (van a PcTasks, ver pc-tasks.ts).
 // Empieza «desde ahora»: no reproduce el historial. Tras una caída reconecta con el cursor (after + epoch).
 import { Notification, nativeImage } from "electron";
 import type { AgentEnvelope, BrainStatus } from "../../shared/host-protocol";
@@ -36,8 +37,14 @@ const APPROVAL_BODY_MAX = 200;
 export interface HostAlertsDeps {
   /** Cliente del host emparejado (cambia al emparejar o desvincular), o null. */
   getClient: () => HostClient | null;
-  /** Ajuste hostAlerts. */
+  /** true si hace falta la conexión (ajuste hostAlerts o acceptHostTasks). */
   enabled: () => boolean;
+  /** Ajuste hostAlerts: avisos y tarjetas de permiso. Sin él, la conexión solo sirve para los encargos. */
+  alerts: () => boolean;
+  /** Encargos del portátil (pc_request y pc_cancel). */
+  onPcEvent: (event: Record<string, unknown>) => void;
+  /** Se conectó (o reconectó) con el host. */
+  onConnected: () => void;
   /** Envía un evento a la ventana de Lemo (no pasa por el historial de conversaciones). */
   emit: (event: AssistantEvent) => void;
   /** true si Lemo está visible y con el foco: entonces no hace falta aviso de Windows para sus permisos. */
@@ -54,6 +61,7 @@ export interface HostAlertsDeps {
 interface PendingCard {
   summary: string;
   kind?: "handoff";
+  choices?: string[];
   sessionTitle?: string;
 }
 
@@ -62,6 +70,7 @@ interface ApprovalRequest {
   sessionId: string;
   summary: string;
   kind?: "handoff";
+  choices?: string[];
 }
 
 function str(value: unknown): string | undefined {
@@ -94,6 +103,7 @@ function cardEvent(hostId: string, card: PendingCard): AssistantEvent {
     type: "approval_request",
     id: HOST_APPROVAL_PREFIX + hostId,
     summary: card.summary,
+    choices: card.choices,
     ...(card.kind ? { kind: card.kind } : {}),
     source: "host",
     ...(card.sessionTitle ? { sessionTitle: card.sessionTitle } : {}),
@@ -138,7 +148,7 @@ export class HostAlerts {
    * Respuesta de un permiso del portátil (id "host:<id>") desde el chat. 404 = ya estaba respondido o
    * caducado: se cierra. Otro fallo: el permiso sigue pendiente en el portátil y la tarjeta vuelve a salir.
    */
-  async respond(id: string, allow: boolean): Promise<void> {
+  async respond(id: string, allow: boolean, choice?: number): Promise<void> {
     if (!id.startsWith(HOST_APPROVAL_PREFIX)) return;
     const hostId = id.slice(HOST_APPROVAL_PREFIX.length);
     const client = this.deps.getClient();
@@ -147,7 +157,7 @@ export class HostAlerts {
       return;
     }
     try {
-      await client.respondAgentApproval({ id: hostId, allow });
+      await client.respondAgentApproval({ id: hostId, allow, choice });
       this.closeApproval(hostId);
     } catch (err) {
       if (err instanceof HostApiError && err.status === 404) {
@@ -197,6 +207,7 @@ export class HostAlerts {
               if (signal.aborted) return;
               delay = RETRY_MIN_MS;
               if (hostNow !== undefined) this.clockOffsetMs = hostNow - Date.now();
+              this.deps.onConnected();
               void this.syncPending(client, signal);
             },
             onEnvelope: (envelope) => this.onEnvelope(client, envelope, signal),
@@ -230,6 +241,11 @@ export class HostAlerts {
     if (isOlderThan(envelope.at, this.hostNow(), MAX_EVENT_AGE_MS)) return;
 
     const event = envelope.event;
+    if (event.type === "pc_request" || event.type === "pc_cancel") {
+      this.deps.onPcEvent(event);
+      return;
+    }
+    if (!this.deps.alerts()) return;
     switch (event.type) {
       case "notification":
         this.onNotification(envelope.sessionId, event);
@@ -243,6 +259,7 @@ export class HostAlerts {
             id,
             sessionId: envelope.sessionId,
             summary: str(event.summary) ?? "",
+            choices: Array.isArray(event.choices) ? event.choices.filter((v): v is string => typeof v === "string") : undefined,
             ...(event.kind === "handoff" ? { kind: "handoff" as const } : {}),
           },
           true,
@@ -290,6 +307,7 @@ export class HostAlerts {
 
     const card: PendingCard = {
       summary: req.summary,
+      choices: req.choices,
       ...(req.kind ? { kind: req.kind } : {}),
       ...(sessionTitle ? { sessionTitle } : {}),
     };
@@ -301,7 +319,7 @@ export class HostAlerts {
       const body = sessionTitle ? `${line} · ${sessionTitle}` : line;
       this.toast(
         `a:${req.id}`,
-        req.kind === "handoff" ? "Lemo necesita tu ayuda" : "Lemo pide permiso",
+        req.choices ? "Lemo tiene una pregunta" : req.kind === "handoff" ? "Lemo necesita tu ayuda" : "Lemo pide permiso",
         clipText(body, APPROVAL_BODY_MAX),
         () => this.deps.showLemo(),
       );
@@ -310,6 +328,7 @@ export class HostAlerts {
 
   /** Permisos pendientes del host (GET /v1/brain/status) que aún no se mostraron. */
   private async syncPending(client: HostClient, signal: AbortSignal): Promise<void> {
+    if (!this.deps.alerts()) return;
     let status: BrainStatus;
     try {
       status = await client.brainStatus();
@@ -328,6 +347,7 @@ export class HostAlerts {
           id: pending.id,
           sessionId: pending.sessionId,
           summary: pending.summary,
+          choices: pending.choices,
           ...(pending.kind === "handoff" ? { kind: "handoff" as const } : {}),
         },
         pending.kind === "handoff",

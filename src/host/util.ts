@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 /** Versión del servicio (la reporta /v1/ping). */
-export const HOST_VERSION = "0.1.0";
+export const HOST_VERSION = "0.1.1";
 
 /** Error con estado HTTP y mensaje en español, pensado para devolverse tal cual al cliente. */
 export class HostError extends Error {

@@ -6,7 +6,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
-import androidx.lifecycle.viewmodel.compose.viewModel
 import app.lemo.android.ui.AppViewModel
 import app.lemo.android.ui.LemoRoot
 import app.lemo.android.ui.theme.LemoTheme
@@ -62,7 +61,8 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             LemoTheme {
-                val vm: AppViewModel = viewModel()
+                // Mismo estado que Lemo flotante (ver LemoApp.appViewModel).
+                val vm: AppViewModel = (application as LemoApp).appViewModel
                 LaunchedEffect(Unit) {
                     for (text in pairLinks) vm.onPairLinkText(text)
                 }

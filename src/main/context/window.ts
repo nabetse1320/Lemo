@@ -8,6 +8,17 @@ export interface ContextWindow {
   tokens: number;
   /** false si es una aproximación (el proveedor no lo dijo). */
   known: boolean;
+  /** Ventana máxima del modelo, cuando el tope de Ajustes la recorta (ver capWindow). */
+  max?: number;
+}
+
+/**
+ * Aplica el tope de Ajustes (Settings.contextLimit, 0 = sin tope). Nunca pasa del máximo del modelo:
+ * un tope mayor no hace nada.
+ */
+export function capWindow(window: ContextWindow, limit: number | undefined): ContextWindow {
+  if (!limit || limit <= 0 || limit >= window.tokens) return window;
+  return { tokens: limit, known: window.known, max: window.tokens };
 }
 
 const TIMEOUT_MS = 6000;
@@ -54,6 +65,11 @@ export function contextWindow(provider: ProviderId, model: string, source: Windo
   return run;
 }
 
+/** Ventana ya conocida (sin preguntar al proveedor), o la aproximación por nombre. */
+export function knownWindow(provider: ProviderId, model: string): ContextWindow {
+  return cache.get(`${provider}\n${model}`)?.value ?? { tokens: guessWindow(model), known: false };
+}
+
 /** Guarda la ventana que dijo el propio servidor (p. ej. en un error de contexto). */
 export function rememberWindow(provider: ProviderId, model: string, tokens: number): void {
   cache.set(`${provider}\n${model}`, { value: { tokens, known: true }, until: Date.now() + KNOWN_TTL_MS });
@@ -87,6 +103,8 @@ function findInModelList(json: unknown, model: string): number | undefined {
     return (
       numberOf(m.context_length) ??
       numberOf(m.context_window) ??
+      numberOf(m.n_ctx) ??
+      numberOf(m.context_size) ??
       numberOf(m.max_model_len) ?? // vLLM
       numberOf(m.max_context_length) ??
       numberOf(m.input_token_limit) ?? // Gemini

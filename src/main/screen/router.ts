@@ -1,7 +1,7 @@
 // Reparte el computer use entre la pantalla de este PC y la del Lemo Host emparejado.
 import type { ScreenInfo } from "../../shared/host-protocol";
 import type { AssistantEvent, ScreenTarget } from "../../shared/types";
-import type { IComputer, ToolOutput } from "../computer/types";
+import { afterInput, type IComputer, type ToolOutput } from "../computer/types";
 import type { HostClient } from "../host/client";
 import { RemoteComputer, SCREEN_DISABLED_MESSAGE, hostFailure, type RemoteShot } from "./remote";
 import { type IScreenRouter, type ScreenRouterDeps } from "./types";
@@ -193,6 +193,10 @@ export class ScreenRouter implements IScreenRouter {
   }
 
   // ---------- IComputer: delega en la pantalla actual ----------
+
+  afterInput(signal: AbortSignal) {
+    return afterInput(this.current(), signal);
+  }
 
   screenshot(): ReturnType<IComputer["screenshot"]> {
     return this.current().screenshot();

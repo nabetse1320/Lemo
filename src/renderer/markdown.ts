@@ -3,6 +3,10 @@
  * Construye nodos DOM con createElement/textContent: nunca usa innerHTML con texto del modelo.
  */
 
+import { parseWidget, widgetBlock } from "../shared/widgets";
+import { parseMini } from "../shared/mini";
+import { renderWidget } from "./widgets";
+
 const INLINE_TOKEN = /`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*/g;
 const LINK = /\[([^\]\n]+)\]\(([^)\s]+)\)/g;
 
@@ -37,7 +41,43 @@ function appendInline(parent: Node, source: string): void {
 }
 
 /** Convierte texto de Markdown en un fragmento DOM seguro. */
-export function renderMarkdown(text: string): DocumentFragment {
+export function renderMarkdown(text:string):DocumentFragment {
+  const result=document.createDocumentFragment();
+  let start=0, count=0;
+  for(const m of text.matchAll(widgetBlock)) {
+    result.append(renderText(text.slice(start,m.index)));
+    const w=++count<=4 && parseWidget(m[1]);
+    const app=!w && count<=4 && parseMini(m[1]);
+    if(app) {
+      const panel=document.createElement("section");
+      panel.className="lw mini-panel";
+      const title=document.createElement("strong");
+      title.textContent=app.title;
+      const toggle=document.createElement("button");
+      toggle.textContent="Ampliar";
+      const frame=document.createElement("iframe");
+      frame.title=app.title;
+      frame.setAttribute("sandbox","allow-scripts");
+      frame.referrerPolicy="no-referrer";
+      frame.src="./mini.html";
+      frame.onload=()=>frame.contentWindow?.postMessage(m[1],"*");
+      toggle.onclick=()=>{toggle.textContent=panel.classList.toggle("expanded")?"Reducir":"Ampliar";};
+      panel.append(title,toggle,frame);
+      result.append(panel);
+    } else if(w) result.append(renderWidget(w));
+    else {
+      const details=document.createElement("details");
+      const title=document.createElement("summary");
+      title.textContent="Visualización no disponible · ver datos";
+      details.append(title,document.createTextNode(m[1].slice(0,12000)));
+      result.append(details);
+    }
+    start=m.index!+m[0].length;
+  }
+  result.append(renderText(text.slice(start)));
+  return result;
+}
+function renderText(text: string): DocumentFragment {
   const frag = document.createDocumentFragment();
   let paragraph: string[] = [];
   let list: HTMLUListElement | HTMLOListElement | null = null;

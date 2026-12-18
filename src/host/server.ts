@@ -14,6 +14,8 @@ import { agentInboxDir } from "./inbox";
 import { pipeline } from "node:stream/promises";
 import {
   AGENT_SSE_PING_MS,
+  PC_RESULT_MAX_BYTES,
+  PHONE_RESULT_MAX_BYTES,
   HOST_COLLECTIONS,
   HOST_MAX_BODY_BYTES,
   HOST_PROTOCOL_VERSION,
@@ -40,6 +42,7 @@ import {
   resolveForTransfer,
   runExec,
   runFs,
+  checkedFs,
   streamToFile,
   ToolError,
   toolErrorStatus,
@@ -149,7 +152,10 @@ type RouteName =
   | "pair_new"
   | "brain_status"
   | "brain_settings"
+  | "brain_models"
+  | "brain_selection"
   | "brain_credentials"
+  | "brain_disconnect"
   | "brain_mcp"
   | "agent_sessions"
   | "agent_send"
@@ -157,6 +163,12 @@ type RouteName =
   | "agent_stop"
   | "agent_approval"
   | "agent_events"
+  | "agent_phone_status"
+  | "agent_phone_result"
+  | "agent_phone_adb"
+  | "agent_pc_status"
+  | "agent_pc_result"
+  | "agent_pc_approval"
   | "tasks"
   | "task"
   | "task_run"
@@ -250,8 +262,14 @@ function resolveRoute(path: string): Route | null {
     switch (rest[1]) {
       case "status":
         return { name: "brain_status", pattern: "/v1/brain/status", methods: ["GET"] };
+      case "models":
+        return { name: "brain_models", pattern: "/v1/brain/models", methods: ["POST"] };
+      case "selection":
+        return { name: "brain_selection", pattern: "/v1/brain/selection", methods: ["PUT"] };
       case "settings":
         return { name: "brain_settings", pattern: "/v1/brain/settings", methods: ["PUT"] };
+      case "disconnect":
+        return { name: "brain_disconnect", pattern: "/v1/brain/disconnect", methods: ["POST"] };
       case "credentials":
         return {
           name: "brain_credentials",
@@ -266,6 +284,17 @@ function resolveRoute(path: string): Route | null {
   }
 
   if (rest[0] === "agent") {
+    if (rest.length === 3 && rest[1] === "phone") {
+      if (rest[2] === "status") return { name: "agent_phone_status", pattern: "/v1/agent/phone/status", methods: ["POST"] };
+      if (rest[2] === "result") return { name: "agent_phone_result", pattern: "/v1/agent/phone/result", methods: ["POST"] };
+      if (rest[2] === "adb") return { name: "agent_phone_adb", pattern: "/v1/agent/phone/adb", methods: ["GET", "POST"] };
+    }
+    if (rest.length === 3 && rest[1] === "pc") {
+      if (rest[2] === "status") return { name: "agent_pc_status", pattern: "/v1/agent/pc/status", methods: ["POST"] };
+      if (rest[2] === "result") return { name: "agent_pc_result", pattern: "/v1/agent/pc/result", methods: ["POST"] };
+      if (rest[2] === "approval") return { name: "agent_pc_approval", pattern: "/v1/agent/pc/approval", methods: ["POST"] };
+      return null;
+    }
     if (rest.length !== 2) return null;
     switch (rest[1]) {
       case "sessions":
@@ -444,6 +473,14 @@ function reqId(o: Record<string, unknown>, key: string): string {
 function parseSettingsPatch(raw: unknown): BrainSettingsPatch {
   if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
   const out: BrainSettingsPatch = {};
+  if (Array.isArray(raw.quotaBackups) && raw.quotaBackups.length <= 16 && raw.quotaBackups.every(v => typeof v === "string"))
+    out.quotaBackups = raw.quotaBackups;
+  const access = optString(raw, "stepAccess", 16);
+  if (access !== undefined) out.stepAccess = access;
+  const routing = optString(raw, "providerRouting", 16);
+  if (routing !== undefined) out.providerRouting = routing;
+  const autoModel = optBool(raw, "autoModel");
+  if (autoModel !== undefined) out.autoModel = autoModel;
   const provider = optString(raw, "provider", 64);
   if (provider !== undefined) out.provider = provider;
   const effort = optString(raw, "effort", 32);
@@ -506,7 +543,7 @@ function parseCredentials(raw: unknown): BrainCredentials {
       },
     };
   }
-  return { provider, apiKey: reqString(raw, "apiKey", 1000) };
+  return { provider, apiKey: reqString(raw, "apiKey", 1000), baseUrl: optString(raw, "baseUrl", 500) };
 }
 
 function parseSendRequest(raw: unknown): AgentSendRequest {
@@ -663,7 +700,11 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         authenticate(deps, req);
         const workspace = requireToolsEnabled(ctx.paths);
         const body = parseJsonBody(await readBody(req)) as FsRequest;
-        const out = await runFs(body, fsContextFor(ctx.paths, workspace));
+        const version = req.headers["x-lemo-fs-version"];
+        const fsCtx = fsContextFor(ctx.paths, workspace);
+        const out = typeof version === "string" && /^(?:new|[a-f0-9]{64})$/.test(version)
+          ? await checkedFs(body,fsCtx,version === "new" ? undefined : version)
+          : await runFs(body,fsCtx);
         log(`Archivos: ${out.op} ${out.path}`);
         return out;
       }
@@ -737,10 +778,22 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       case "brain_status":
         authenticate(deps, req);
         return deps.brain.status();
+      case "brain_models":
+      case "brain_selection": {
+        authenticate(deps, req);
+        const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+        return route.name === "brain_models" ? deps.brain.models(raw) : deps.brain.select(raw);
+      }
       case "brain_settings": {
         authenticate(deps, req);
         const patch = parseSettingsPatch(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
         return deps.brain.putSettings(patch);
+      }
+      case "brain_disconnect": {
+        authenticate(deps, req);
+        const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+        if (!isRecord(raw)) throw badRequest("Falta el proveedor.");
+        return deps.brain.deleteCredentials(reqId(raw, "provider"));
       }
       case "brain_credentials": {
         authenticate(deps, req);
@@ -775,6 +828,53 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         deps.brain.stop(reqId(raw, "sessionId"));
         return { ok: true };
       }
+      case "agent_phone_status": {
+        authenticate(deps, req);
+        deps.brain.phoneStatus(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+        return { ok: true };
+      }
+      case "agent_phone_result": {
+        authenticate(deps, req);
+        // Nunca se registra el contenido: puede llevar texto de la pantalla del teléfono y su captura.
+        if (!deps.brain.phoneResult(parseJsonBody(await readBody(req, PHONE_RESULT_MAX_BYTES)))) {
+          throw new HostError(404, "not_found", "Esa acción del teléfono ya no espera respuesta.");
+        }
+        return { ok: true };
+      }
+      case "agent_phone_adb": {
+        authenticate(deps, req);
+        // Nunca se registra el código de vinculación.
+        if (req.method === "GET") return deps.brain.phoneAdb(undefined);
+        return deps.brain.phoneAdb(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+      }
+      case "agent_pc_status": {
+        authenticate(deps, req);
+        deps.brain.pcStatus(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+        return { ok: true };
+      }
+      case "agent_pc_result": {
+        authenticate(deps, req);
+        // Nunca se registra el contenido: es la respuesta del Lemo del PC y su captura.
+        if (!deps.brain.pcResult(parseJsonBody(await readBody(req, PC_RESULT_MAX_BYTES)))) {
+          throw new HostError(404, "not_found", "Ese encargo del PC ya no espera respuesta.");
+        }
+        return { ok: true };
+      }
+      case "agent_pc_approval": {
+        authenticate(deps, req);
+        const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+        // Si el PC cierra la petición (lo respondieron allí), el permiso se retira del portátil y el móvil.
+        const ac = new AbortController();
+        const onClose = (): void => {
+          if (!res.writableFinished) ac.abort();
+        };
+        res.on("close", onClose);
+        try {
+          return await deps.brain.pcApproval(raw, ac.signal);
+        } finally {
+          res.off("close", onClose);
+        }
+      }
       case "agent_approval": {
         authenticate(deps, req);
         const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
@@ -782,7 +882,9 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         const id = reqId(raw, "id");
         const allow = optBool(raw, "allow");
         if (allow === undefined) throw badRequest("Falta «allow».");
-        if (!deps.brain.approve(id, allow)) {
+        const choice = raw.choice;
+        if (choice !== undefined && (typeof choice !== "number" || !Number.isInteger(choice))) throw badRequest("Opción inválida.");
+        if (!deps.brain.approve(id, allow, choice)) {
           throw new HostError(404, "not_found", "Ese permiso ya no está pendiente.");
         }
         return { ok: true };
@@ -1152,7 +1254,8 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         sendJson(req, res, status, { error: "interno", message: "Error interno del host." });
       }
     } finally {
-      log(`${method} ${pattern} ${status} ${Date.now() - started} ms`);
+      // Los latidos del teléfono y del PC llegan cada 30 s: solo se registran si fallan.
+      if ((pattern !== "/v1/agent/phone/status" && pattern !== "/v1/agent/pc/status") || status !== 200) log(`${method} ${pattern} ${status} ${Date.now() - started} ms`);
     }
   }
 

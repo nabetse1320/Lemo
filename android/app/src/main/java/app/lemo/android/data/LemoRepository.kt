@@ -122,6 +122,9 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
     /** El servicio de avisos en segundo plano está activo (lo fija el propio servicio). */
     private var serviceActive = false
 
+    /** Lemo flotante está activo (lo fija overlay/FloatingService). */
+    private var overlayActive = false
+
     /** La app está en primer plano (true) o en segundo plano (false). */
     val isForeground: Boolean get() = foreground
 
@@ -257,7 +260,13 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     // ---------- Llamadas REST (con token) ----------
 
+    suspend fun brainModels(provider: String) = authed { LemoApi.brainModels(it, provider).models }
+    suspend fun selectBrain(provider: String?, model: String, effort: String) =
+        authed { LemoApi.selectBrain(it, provider, model, effort) }
+
     suspend fun brainStatus(): BrainStatus = authed { LemoApi.brainStatus(it) }
+
+    suspend fun setBrainContextLimit(tokens: Long): BrainStatus = authed { LemoApi.setBrainContextLimit(it, tokens) }
 
     suspend fun listSessions(): List<SessionSummary> = authed { LemoApi.listSessions(it) }
 
@@ -274,7 +283,13 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     suspend fun stop(sessionId: String) = authed { LemoApi.stop(it, sessionId) }
 
-    suspend fun respondApproval(id: String, allow: Boolean) = authed { LemoApi.respondApproval(it, id, allow) }
+    suspend fun phoneStatus(see: Boolean, control: Boolean, width: Int, height: Int, device: String) =
+        authed { LemoApi.phoneStatus(it, see, control, width, height, device) }
+
+    suspend fun phoneResult(id: String, ok: Boolean, text: String, image: String?, width: Int, height: Int) =
+        authed { LemoApi.phoneResult(it, id, ok, text, image, width, height) }
+
+    suspend fun respondApproval(id: String, allow: Boolean, choice: Int? = null) = authed { LemoApi.respondApproval(it, id, allow, choice) }
 
     /** Acción en la pantalla del portátil (captura, clic, escribir…). Ver LemoApi.screenAction. */
     suspend fun screenAction(name: String, input: JsonObject = JsonObject(emptyMap())): ScreenActionResponse =
@@ -328,9 +343,15 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         updateStream()
     }
 
-    /** El flujo debe correr si hay primer plano o servicio; si no, se cierra. */
+    /** Lemo flotante está encendido (true) o apagado (false). Llamado desde overlay/FloatingService. */
+    fun setOverlayActive(value: Boolean) {
+        overlayActive = value
+        updateStream()
+    }
+
+    /** El flujo debe correr si hay primer plano, servicio de avisos o Lemo flotante; si no, se cierra. */
     private fun updateStream() {
-        if (foreground || serviceActive) startEvents() else stopEvents()
+        if (foreground || serviceActive || overlayActive) startEvents() else stopEvents()
     }
 
     /** Abre el flujo si hay que correrlo y hay portátil emparejado. */

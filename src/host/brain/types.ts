@@ -51,17 +51,31 @@ export interface AgentEventHub {
 export interface IBrain {
   readonly events: AgentEventHub;
   status(): BrainStatus;
+  models(raw: unknown): Promise<{ models: import("../../shared/host-protocol").BrainModel[] }>;
+  select(raw: unknown): Promise<BrainStatus>;
   /** Valida y guarda (cifrado junto a las credenciales en ~/.lemo-host/brain.json). */
   putSettings(patch: BrainSettingsPatch): Promise<BrainStatus>;
   putCredentials(c: BrainCredentials): Promise<BrainStatus>;
   /** Con ChatGPT revoca el refresh token (mejor esfuerzo) antes de olvidarlo. */
-  deleteCredentials(): Promise<BrainStatus>;
+  deleteCredentials(provider?: string): Promise<BrainStatus>;
   /** Servicios conectados (MCP) del host y su estado. */
   mcpStatus(): BrainMcpStatus;
   /** Alta o cambio de un servicio (BrainMcpPut, se valida aquí). */
   putMcp(raw: unknown): Promise<BrainMcpStatus>;
   deleteMcp(id: unknown): Promise<BrainMcpStatus>;
   sessions(): AgentSessionsResponse;
+  /** Estado del teléfono (PhoneStatusRequest, se valida aquí). */
+  phoneStatus(raw: unknown): void;
+  /** Resultado de una acción del teléfono (PhoneResultRequest). false si ya no esperaba (404). */
+  phoneResult(raw: unknown): boolean;
+  /** Control del teléfono por ADB (PhoneAdbRequest; undefined = solo leer el estado). */
+  phoneAdb(raw: unknown): Promise<import("../../shared/host-protocol").PhoneAdbStatus>;
+  /** Estado del Lemo del PC (PcStatusRequest). */
+  pcStatus(raw: unknown): void;
+  /** Respuesta de un encargo al PC (PcResultRequest). false si ya no esperaba (404). */
+  pcResult(raw: unknown): boolean;
+  /** Permiso del PC durante un encargo (PcApprovalRequest); espera la respuesta. 404 si el encargo terminó. */
+  pcApproval(raw: unknown, signal: AbortSignal): Promise<import("../../shared/host-protocol").PcApprovalResponse>;
   /**
    * Empieza a responder en segundo plano y devuelve enseguida el id de la conversación (nueva si
    * sessionId es null/ausente). 409 brain_not_configured / busy, 404 not_found, 400 bad_request.
@@ -69,7 +83,7 @@ export interface IBrain {
   send(req: AgentSendRequest): Promise<AgentSendResponse>;
   stop(sessionId: string): void;
   /** false si ese permiso ya no estaba pendiente (la ruta responde 404). */
-  approve(id: string, allow: boolean): boolean;
+  approve(id: string, allow: boolean, choice?: number): boolean;
   /** Tareas programadas (lista y hora actual del host). */
   tasksList(): TasksResponse;
   /** Crea una tarea. raw se valida aquí: BrainError bad_request con mensaje en español. */

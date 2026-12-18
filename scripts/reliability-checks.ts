@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { DEFAULT_SETTINGS } from "../src/shared/types";
+import { RecoveryRun, RecoveryStore, eligible } from "../src/main/agent/recovery";
+import { CycleGuard } from "../src/main/agent/reliability";
+import { Work } from "../src/main/agent/work";
+import { TaskRoute } from "../src/main/providers/auto-model";
+import { TurnProgress } from "../src/main/providers/quota";
+import type { EngineDeps } from "../src/main/providers/types";
+
+export async function checkReliability() {
+  const settings=structuredClone(DEFAULT_SETTINGS);
+  const progress=new TurnProgress();
+  const deps={emit:()=>{},getSettings:()=>settings,progress:()=>progress} as unknown as EngineDeps;
+  const explicit=new TaskRoute(settings,deps,"Implementa la aplicación con estos requisitos\n1. Búsqueda\n2. Modo oscuro",false);
+  assert.equal(explicit.requirements.length,2);
+  const work=new Work(deps);
+  const signal=new AbortController().signal;
+  const steps=["Búsqueda","Modo oscuro","Verificar"];
+  const plan=(done:number,checks?:string[],proofs?:number[])=>work.run("update_plan",
+    {steps,done,evidence:"Probé las dos opciones",checks,proofs},signal,{approved:false});
+  assert.equal((await plan(0)).isError,false);
+  const read={name:"files",input:{action:"read",path:"test"},output:"informe",failed:false};
+  const checks=["Filtro devolvió dos notas","Fondo oscuro aplicado"];
+  work.observe([read],false);
+  assert.ok((await plan(3)).isError);
+  assert.ok((await plan(3,checks,[1,99])).isError);
+  assert.ok((await plan(3,[checks[0],checks[0]],[1,1])).isError);
+  work.observe([{name:"computer",input:{action:"screenshot"},failed:false}],true);
+  assert.equal((await plan(3,checks,[1,2])).isError,false);
+  assert.match(work.summary,/Búsqueda.*dos notas.*files read/);
+  assert.match(work.summary,/Modo oscuro.*Fondo.*screenshot/);
+  work.observe([{name:"files",input:{action:"write"},output:"Bytes comprobados.",failed:false}],false);
+  assert.ok((await plan(3,checks,[1,2])).isError);
+  assert.match(work.summary,/sin verificar/);
+  const cycle=new CycleGuard();
+  const pair=()=>{
+    cycle.sample("files",read.input,"mismo",false);
+    cycle.sample("run_command",{command:"test"},"Código de salida: 1 (1s)",true);
+  };
+  pair();pair();pair();
+  assert.match(cycle.guidance,/Bucle/);
+  for(let i=0;i<4;i++) pair();
+  assert.ok(cycle.blocked);
+  const advancing=new CycleGuard();
+  for(let i=0;i<60;i++) advancing.sample("files",read.input,String(i),false);
+  assert.equal(advancing.warnings,0);
+  for(let i=0;i<3;i++) advancing.sample("files",read.input,"igual",false);
+  assert.ok(advancing.guidance);
+  advancing.sample("files",read.input,"nuevo",false);
+  assert.equal(advancing.guidance,"");
+  const dir=mkdtempSync(join(tmpdir(),"lemo-recover-"));
+  try {
+    const key=randomBytes(32);
+    const store=new RecoveryStore(dir,key);
+    const slot={store,id:"demo",at:Date.now()};
+    const run=new RecoveryRun(slot,settings,"Objetivo confidencial");
+    const write={action:"write",path:"out",content:"secreto"};
+    run.before("files",write);
+    const path=join(dir,"demo.task");
+    const encrypted=readFileSync(path);
+    assert.ok(!encrypted.includes("confidencial"));
+    assert.equal(new RecoveryStore(dir,randomBytes(32)).list().length,0);
+    const row=new RecoveryStore(dir,key).list()[0];
+    const history=[{role:"user" as const,text:row.request,at:slot.at}];
+    assert.ok(eligible(row,settings,history));
+    assert.ok(!eligible(row,settings,[]));
+    assert.ok(!eligible({...row,attempts:2},settings,history));
+    assert.ok(!eligible({...row,target:"otro"},settings,history));
+    const restored=new RecoveryRun(slot,settings,row.request,row);
+    assert.ok(restored.before("files",write));
+    assert.ok(restored.before("run_command",{command:"abc"}));
+    restored.after("files",read.input,false);
+    assert.match(restored.before("run_command",{command:"abc"})!,/incierto/);
+    encrypted[31]^=1;
+    writeFileSync(path,encrypted);
+    assert.equal(store.list().length,0);
+    restored.finish();
+    assert.equal(store.list().length,0);
+  } finally {rmSync(dir,{recursive:true,force:true});}
+  let tries=0;
+  const route=new TaskRoute(settings,deps,"implementa la prueba",false);
+  const result=await route.run(signal,async()=>{
+    if (!tries++) throw Object.assign(new Error("Red"),{status:503});
+    return "reconectado";
+  });
+  assert.equal(result.value,"reconectado");
+  assert.equal(tries,2);
+  console.log("ok: requisitos, pruebas obsoletas, ciclos, cifrado, efecto incierto y reconexión");
+}

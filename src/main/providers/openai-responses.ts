@@ -1,16 +1,24 @@
 // Motor de la OpenAI Responses API (clave de OpenAI o plan de ChatGPT, que solo admite POST /v1/responses).
 import { prepareAttachments, responsesContent, type EngineAttachment } from "./attachments";
+import { interjectionPrompt, joinInterjections } from "./interject";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
 import { doneEvent, emitPart } from "./visible";
 import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
+import { PHONE_TOOL_DESCRIPTION, PHONE_TOOL_NAME, PHONE_TOOL_PARAMETERS } from "../phone";
+import { PC_TOOL_DESCRIPTION, PC_TOOL_NAME, PC_TOOL_PARAMETERS, PC_TOOL_PARAMETERS_TEXT } from "../pc";
 import OpenAI from "openai";
 import type { CharacterState, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
-import { normalizeTurns } from "../sessions/turns";
 import type { McpToolset } from "../mcp/toolset";
 import type { EngineDeps, IAssistant } from "./types";
 import { computeContextUsage, type ToolSpec } from "../context/usage";
-import { contextWindow, rememberWindow } from "../context/window";
+import { capWindow, contextWindow, rememberWindow } from "../context/window";
+import { FINISH_SKILL, SkillLearner } from "../skill-learning";
+import { TaskRoute, SHORT_PROMPT } from "./auto-model";
+import { markResult, markScreen } from "../context/repeated-results";
+import { PLAN, CHECK, CHECK_PROMPT, controlTool, draftMessage, forgetDrafts } from "../agent/work";
+import { ASK_USER } from "../agent/decision";
+import { HISTORY_TOOL } from "../context/history";
 import { HistoryCompactor, estimateTokens } from "../context/compact";
 import {
   MEMORY_TOOL_DESCRIPTION,
@@ -44,7 +52,7 @@ import {
   NOT_EXECUTED,
   STOPPED_BY_USER,
   describeEngineError,
-  effortParams,
+  modelEffortParams,
   genericSystemPrompt,
   keepRecentResponseImages,
   runComputerCalls,
@@ -55,9 +63,6 @@ type InputItem = OpenAI.Responses.ResponseInputItem;
 type ResponsesCreateParams = OpenAI.Responses.ResponseCreateParamsStreaming;
 
 const BASE_URL = "https://api.openai.com/v1";
-const MAX_ITERATIONS = 60;
-const MAX_HISTORY_ENTRIES = 300;
-const LONG_CONVERSATION = "La conversación era muy larga; empecé una nueva.";
 const CUT_OFF = "(respuesta cortada)";
 
 interface PendingCall {
@@ -71,7 +76,8 @@ interface StreamedTurn {
   calls: PendingCall[];
   incomplete: boolean;
   /** Uso que devolvió la API al completar la respuesta. */
-  usage?: { input: number; output: number };
+  /** Uso que devolvió la API, si lo dio. `input` no incluye `cache`. */
+  usage?: { input: number; output: number; cache: number };
 }
 
 export class ResponsesAssistant implements IAssistant {
@@ -109,12 +115,15 @@ export class ResponsesAssistant implements IAssistant {
   /** Instrucciones y herramientas de la última petición, para el uso de contexto. */
   private lastRequest: { system: string; tools: ToolSpec[] } | null = null;
   /** Resume el historial al acercarse al límite de contexto (ver context/compact.ts). */
-  private readonly compactor = new HistoryCompactor<InputItem>((e) => this.deps.emit(e));
+  private readonly compactor = new HistoryCompactor<InputItem>(
+    e => this.deps.emit(e),
+    (summary, previous) => this.deps.saveCheckpoint?.(summary, previous),
+  );
   private abort: AbortController | null = null;
   private _busy = false;
 
   /** Tras un rechazo por parámetros de razonamiento, no se vuelven a enviar. */
-  private omitReasoning = false;
+  private readonly omitReasoning = new Set<string>();
 
   // Estado por petición (send).
   private visibleTurns: string[] = [];
@@ -139,11 +148,6 @@ export class ResponsesAssistant implements IAssistant {
         message: "Estoy terminando otra tarea; pulsa detener o espera un momento.",
       });
       return;
-    }
-
-    // Antes de marcar la petición como activa: reset() llama a stop().
-    if (this.items.length > MAX_HISTORY_ENTRIES) {
-      this.reset(LONG_CONVERSATION);
     }
 
     this._busy = true;
@@ -191,7 +195,7 @@ export class ResponsesAssistant implements IAssistant {
       }
       if (this.screenPending) {
         // Elige la pantalla de la conversación (nunca lanza) y fija su sección del prompt.
-        await this.deps.computer.reset();
+        if (!this.deps.progress?.()?.resumed) await this.deps.computer.reset();
         this.screenSection = this.deps.computer.promptSection();
         this.screenPending = false;
       }
@@ -199,20 +203,31 @@ export class ResponsesAssistant implements IAssistant {
       const prepared = prepareAttachments(attachments, this.provider, config.model, config.vision);
       for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
       this.compactor.beginTurn(history.length);
+      if (this.deps.skills) await this.compactor.loadSkills(this.deps.skills, text, abort.signal);
       history.push({ role: "user", content: responsesContent(text, prepared) });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
       ctx.mcp = this.mcp;
       this.setState("thinking");
 
-      await this.runLoop(settings, history, ctx, label);
+      const route = new TaskRoute(settings, this.deps, text, !!attachments?.length || this.compactor.usingSkill, this.compactor.usingSkill ? undefined : prepared.included);
+      const reply = await route.delegate(abort.signal);
+      if (reply) {
+        history.push({ role: "assistant", content: reply });
+        this.visibleTurns.push(reply);
+        this.deps.emit({ type: "text_delta", text: reply });
+        return;
+      }
+      await this.runLoop(settings, history, ctx, label, route);
     } catch (err) {
       if (!abort.signal.aborted) {
         this.deps.emit({ type: "error", message: describeEngineError(err, label) });
         this.setState("error");
       }
     } finally {
+      this.compactor.clearSkills();
       const stopped = abort.signal.aborted;
       if (history) {
+        forgetDrafts(history);
         // Cada function_call necesita su function_call_output.
         closeDanglingCalls(history, stopped ? STOPPED_BY_USER : NOT_EXECUTED);
       }
@@ -273,8 +288,8 @@ export class ResponsesAssistant implements IAssistant {
   loadHistory(turns: readonly SessionTurn[]): void {
     this.stop();
     // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
-    this.compactor.reset();
-    this.items = normalizeTurns(turns).map(
+    const restored = this.compactor.restore(turns, this.deps.getSummary?.());
+    this.items = restored.map(
       (t): InputItem =>
         t.role === "user"
           ? { role: "user", content: [{ type: "input_text", text: t.text }] }
@@ -322,21 +337,35 @@ export class ResponsesAssistant implements IAssistant {
     history: InputItem[],
     ctx: ComputerTurn,
     label: string,
+    route: TaskRoute,
   ): Promise<void> {
     const signal = ctx.signal;
-    for (let i = 0; i < MAX_ITERATIONS; i++) {
-      if (signal.aborted) return;
-
+    const supplemental = await ctx.work.begin(route,signal);
+    if (supplemental) history.push(draftMessage(supplemental));
+    const learner = new SkillLearner(this.deps, ctx.requestText, this.compactor.usingSkill);
+    while (!signal.aborted) {
+      if (ctx.work.exhausted) { this.visibleTurns.push(ctx.work.exhausted); return; }
       const client = await this.clientFor(label);
       keepRecentResponseImages(history);
-      const turn = await this.fitTurn(client, settings, history, signal);
+      const learn = !ctx.work.incomplete && await learner.available();
+      const { value: turn, used } = await route.run(signal, selected =>
+        this.fitTurn(client, selected, history, signal, ctx.work.guidance, learn, route.compact, ctx.work.checkOnly));
+      if (ctx.work.checkOnly && turn.calls.some(call => call.name !== PLAN.name))
+        throw new Error("Se rechazó una acción ajena a la verificación.");
+      if (turn.calls.length === 1 && turn.calls[0].name === FINISH_SKILL.name && !turn.incomplete) {
+        const reply = ctx.work.incomplete ? undefined : await learner.finish(turn.calls[0].arguments, signal);
+        if (reply) {
+          turn.text = [turn.text.trim(), reply].filter(Boolean).join("\n\n");
+          turn.calls = [];
+        }
+      }
 
       // Solo texto visible y llamadas: nunca se devuelven elementos de razonamiento.
       if (turn.text) history.push({ role: "assistant", content: turn.text });
       for (const call of turn.calls) {
         history.push({ type: "function_call", call_id: call.call_id, name: call.name, arguments: call.arguments });
       }
-      this.reportUsage(settings, history, turn.usage);
+      this.reportUsage(used, history, turn.usage);
       if (signal.aborted) return;
 
       if (turn.text.trim()) this.visibleTurns.push(turn.text.trim());
@@ -345,7 +374,13 @@ export class ResponsesAssistant implements IAssistant {
         this.visibleTurns.push(CUT_OFF);
         return;
       }
-      if (turn.calls.length === 0) return;
+      if (turn.calls.length === 0) {
+        if (!ctx.work.review(turn.text)) return;
+        // Sustituye la pausa por un nuevo intento sin simular un mensaje del usuario.
+        history.pop();
+        this.visibleTurns.pop();
+        continue;
+      }
 
       // Lo escrito antes de usar las herramientas sale ya como mensaje propio.
       this.partsSent = emitPart(this.visibleTurns, this.partsSent, this.deps.emit);
@@ -355,8 +390,16 @@ export class ResponsesAssistant implements IAssistant {
         ctx,
       );
       // Se envían todos los resultados juntos, también si se detuvo a mitad del lote.
+      const observations = turn.calls.map((call, i) => ({
+        name: call.name, input: call.arguments, failed: run.results[i]?.isError ?? true, output: run.results[i]?.text,
+      }));
+      const hasImage = run.images.length > 0;
+      ctx.work.observe(observations, hasImage,run.images[0]?.data);
+      learner.observe(observations, hasImage);
+      const proposal = await ctx.work.assist(observations,signal,run.images.length === 1 ? run.images[0] : undefined);
+      if (proposal) run.results[0].text += "\n" + proposal;
       for (const result of run.results) {
-        history.push({ type: "function_call_output", call_id: result.id, output: result.text });
+        history.push(markResult<InputItem>({ type: "function_call_output", call_id: result.id, output: result.text },result.version));
       }
       if (run.images.length > 0) {
         history.push({
@@ -365,72 +408,24 @@ export class ResponsesAssistant implements IAssistant {
         });
       }
       if (signal.aborted) return;
+      this.pushInterjections(history, ctx);
       this.setState("thinking");
     }
-
-    this.deps.emit({ type: "error", message: "Llegué al límite de pasos para esta tarea." });
-    this.setState("error");
   }
 
-  /** Un turno que cabe en el contexto: resume el historial antes si hace falta (o si el servidor lo rechaza). */
-  private fitTurn(client: OpenAI, settings: Settings, history: InputItem[], signal: AbortSignal): Promise<StreamedTurn> {
-    const model = settings.providers[this.provider].model.trim();
-    return this.compactor.guard(history, {
-      signal,
-      window: async () => (await contextWindow(this.provider, model)).tokens,
-      estimate: () => estimateTokens([this.lastRequest?.system, this.lastRequest?.tools, history]),
-      onWindow: (tokens) => rememberWindow(this.provider, model, tokens),
-      complete: async (system, user, sig) => {
-        // En streaming y sin max_output_tokens: el plan de ChatGPT no acepta otra cosa.
-        const stream = await client.responses.create(
-          {
-            model,
-            instructions: system,
-            input: [{ role: "user", content: [{ type: "input_text", text: user }] }],
-            stream: true,
-            store: false,
-          },
-          { signal: sig },
-        );
-        let text = "";
-        for await (const event of stream) {
-          if (event.type === "response.output_text.delta") text += event.delta;
-        }
-        return text;
-      },
-      request: () => this.streamTurn(client, settings, history, signal),
-    });
+  /** Añade como mensaje del usuario lo que escribió mientras se trabajaba (nada si no hay). */
+  private pushInterjections(history: InputItem[], ctx: ComputerTurn): void {
+    const items = this.deps.takeInterjections?.() ?? [];
+    if (items.length === 0) return;
+    ctx.work.redirect();
+    const joined = joinInterjections(items);
+    const config = this.deps.getSettings().providers[this.provider];
+    const prepared = prepareAttachments(joined.attachments, this.provider, config.model, config.vision);
+    for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+    history.push({ role: "user", content: responsesContent(interjectionPrompt(joined.text), prepared) });
   }
 
-  /** Un turno con reintento sin parámetros de razonamiento si el proveedor los rechaza. */
-  private async streamTurn(
-    client: OpenAI,
-    settings: Settings,
-    history: InputItem[],
-    signal: AbortSignal,
-  ): Promise<StreamedTurn> {
-    const effort = this.omitReasoning
-      ? {}
-      : effortParams(getProvider(this.provider).effortStyle, settings.effort, "responses");
-    const sentEffort = Object.keys(effort).length > 0;
-    try {
-      return await this.streamOnce(client, settings, history, effort, signal);
-    } catch (err) {
-      if (sentEffort && !signal.aborted && isReasoningRejection(err)) {
-        this.omitReasoning = true;
-        return this.streamOnce(client, settings, history, {}, signal);
-      }
-      throw err;
-    }
-  }
-
-  private async streamOnce(
-    client: OpenAI,
-    settings: Settings,
-    history: InputItem[],
-    extra: Record<string, unknown>,
-    signal: AbortSignal,
-  ): Promise<StreamedTurn> {
+  private buildPrompt(settings: Settings, learn: boolean) {
     const cfg = settings.providers[this.provider];
     const vision = cfg.vision;
     const tools: OpenAI.Responses.Tool[] = [];
@@ -453,6 +448,11 @@ export class ResponsesAssistant implements IAssistant {
         },
       );
     }
+    for (const tool of vision && (this.deps.windowsUI || this.deps.linuxUI) ? [PLAN, controlTool(this.deps)] : [PLAN]) {
+      tools.push({ type: "function", ...tool, strict: false });
+    }
+    tools.push({ type: "function", ...ASK_USER, strict: false });
+    if (this.deps.history) tools.push({ type: "function", ...HISTORY_TOOL, strict: false });
     // La memoria se ofrece con o sin visión, según la fijada al empezar la conversación.
     if (this.memorySection) {
       tools.push({
@@ -480,6 +480,26 @@ export class ResponsesAssistant implements IAssistant {
         name: CAMERA_TOOL_NAME,
         description: CAMERA_TOOL_DESCRIPTION,
         parameters: CAMERA_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    // Teléfono del usuario (cerebro del host): solo con visión (las capturas vuelven como imagen).
+    if (vision && this.deps.phone) {
+      tools.push({
+        type: "function",
+        name: PHONE_TOOL_NAME,
+        description: PHONE_TOOL_DESCRIPTION,
+        parameters: PHONE_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    // Lemo del PC (cerebro del host): la captura final solo con visión.
+    if (this.deps.pc) {
+      tools.push({
+        type: "function",
+        name: PC_TOOL_NAME,
+        description: PC_TOOL_DESCRIPTION,
+        parameters: vision ? PC_TOOL_PARAMETERS : PC_TOOL_PARAMETERS_TEXT,
         strict: false,
       });
     }
@@ -554,9 +574,78 @@ export class ResponsesAssistant implements IAssistant {
       (this.tasksSection ? `\n\n${this.tasksSection}` : "") +
       (this.mcp ? `\n\n${this.mcp.section}` : "") +
       (this.webSearchActive ? `\n\n${WEB_SEARCH_PROMPT}` : "") +
-      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "") +
-      this.compactor.section();
+      (this.deps.expressions ? `\n\n${this.deps.expressions.promptSection()}` : "");
+    if (learn) tools.push({ type: "function", ...FINISH_SKILL, strict: false });
+    return { instructions, tools };
+  }
 
+  /** Un turno que cabe en el contexto: resume el historial antes si hace falta (o si el servidor lo rechaza). */
+  private fitTurn(client: OpenAI, settings: Settings, history: InputItem[], signal: AbortSignal, guidance: string, learn: boolean, compact: boolean, checking:boolean): Promise<StreamedTurn> {
+    const model = settings.providers[this.provider].model.trim();
+    const prompt = checking ? {instructions:CHECK_PROMPT,tools:[{type:"function" as const,...CHECK,strict:false}]} : compact
+      ? { instructions: SHORT_PROMPT + (this.memorySection ? "\n" + this.memorySection : ""), tools: [] }
+      : this.buildPrompt(settings, learn);
+    if (guidance) prompt.instructions += "\n" + guidance;
+    return this.compactor.guard(history, {
+      signal,
+      window: async () => capWindow(await contextWindow(this.provider, model), this.deps.getSettings().contextLimit).tokens,
+      promptTokens: estimateTokens([prompt]),
+      onWindow: (tokens) => rememberWindow(this.provider, model, tokens),
+      complete: async (system, user, sig) => {
+        // En streaming y sin max_output_tokens: el plan de ChatGPT no acepta otra cosa.
+        const stream = await client.responses.create(
+          {
+            model,
+            instructions: system,
+            input: [{ role: "user", content: [{ type: "input_text", text: user }] }],
+            stream: true,
+            store: false,
+          },
+          { signal: sig },
+        );
+        let text = "";
+        for await (const event of stream) {
+          if (event.type === "response.output_text.delta") text += event.delta;
+        }
+        return text;
+      },
+      request: () => this.streamTurn(client, settings, prompt, this.compactor.withSummary(history, "input_text"), signal),
+    });
+  }
+
+  /** Un turno con reintento sin parámetros de razonamiento si el proveedor los rechaza. */
+  private async streamTurn(
+    client: OpenAI,
+    settings: Settings,
+    prompt: ReturnType<ResponsesAssistant["buildPrompt"]>,
+    history: InputItem[],
+    signal: AbortSignal,
+  ): Promise<StreamedTurn> {
+    const effort = this.omitReasoning.has(settings.providers[this.provider].model)
+      ? {}
+      : modelEffortParams(this.provider, settings, "responses");
+    const sentEffort = Object.keys(effort).length > 0;
+    try {
+      return await this.streamOnce(client, settings, prompt, history, effort, signal);
+    } catch (err) {
+      if (sentEffort && !signal.aborted && isReasoningRejection(err)) {
+        this.omitReasoning.add(settings.providers[this.provider].model);
+        return this.streamOnce(client, settings, prompt, history, {}, signal);
+      }
+      throw err;
+    }
+  }
+
+  private async streamOnce(
+    client: OpenAI,
+    settings: Settings,
+    prompt: ReturnType<ResponsesAssistant["buildPrompt"]>,
+    history: InputItem[],
+    extra: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<StreamedTurn> {
+    const instructions = prompt.instructions + this.compactor.section();
+    const { tools } = prompt;
     this.lastRequest = {
       system: instructions,
       tools: tools.map((tool): ToolSpec => {
@@ -573,7 +662,7 @@ export class ResponsesAssistant implements IAssistant {
     // No se envían max_output_tokens, temperature, top_p, truncation, metadata, user ni previous_response_id
     // (el plan de ChatGPT los rechaza). effortParams solo produce el campo de razonamiento.
     const body: ResponsesCreateParams = {
-      model: cfg.model.trim(),
+      model: settings.providers[this.provider].model.trim(),
       instructions,
       input: history,
       tools,
@@ -582,7 +671,13 @@ export class ResponsesAssistant implements IAssistant {
       ...(extra as Partial<ResponsesCreateParams>),
     };
 
-    const stream = await client.responses.create(body, { signal });
+    const checking = instructions.startsWith(CHECK_PROMPT);
+    if (checking) body.tool_choice = "required";
+    const stream = await client.responses.create(body, { signal }).catch(err => {
+      if (!checking || signal.aborted || ![400,422].includes(err?.status)) throw err;
+      delete body.tool_choice;
+      return client.responses.create(body, { signal });
+    });
 
     this.talking = false;
     let text = "";
@@ -621,19 +716,19 @@ export class ResponsesAssistant implements IAssistant {
           }
           break;
         case "response.completed":
-          if (event.response.usage) usage = { input: event.response.usage.input_tokens, output: event.response.usage.output_tokens };
+          usage = usageOf(event.response.usage) ?? usage;
           completed = true;
           if (event.response.status === "incomplete") incomplete = true;
           break;
         case "response.incomplete":
-          if (event.response.usage) usage = { input: event.response.usage.input_tokens, output: event.response.usage.output_tokens };
+          usage = usageOf(event.response.usage) ?? usage;
           completed = true;
           incomplete = true;
           break;
         case "response.failed":
-          throw new Error(event.response.error?.message ?? `La respuesta de ${getProvider(this.provider).label} falló.`);
+          throw Object.assign(new Error(event.response.error?.message ?? "Respuesta fallida."), {code:event.response.error?.code});
         case "error":
-          throw new Error(event.message);
+          throw Object.assign(new Error(event.message), {code:event.code});
         default:
           break;
       }
@@ -649,12 +744,26 @@ export class ResponsesAssistant implements IAssistant {
   /** Emite el uso de contexto tras una respuesta. No bloquea: la ventana del modelo se pide aparte. */
   private reportUsage(settings: Settings, history: InputItem[], usage: StreamedTurn["usage"]): void {
     const request = this.lastRequest;
-    if (!request) return;
     const model = settings.providers[this.provider].model.trim();
-    const snapshot = [...history];
+    // El gasto de tokens se acumula en la conversación aunque falte el prompt de la última petición.
+    if (usage && (usage.input > 0 || usage.output > 0)) {
+      this.deps.emit({
+        type: "token_usage",
+        provider: this.provider,
+        model,
+        cache: usage.cache,
+        input: usage.input,
+        output: usage.output,
+      });
+    }
+    if (!request) return;
+    this.compactor.recordUsage(history.length, usage);
+    const snapshot = [...this.compactor.withSummary(history, "input_text")];
     const memory = this.memorySection;
     const mcp = this.mcp?.section ?? "";
-    void contextWindow(this.provider, model).then((window) => {
+    const contextLimit = this.deps.getSettings().contextLimit;
+    void contextWindow(this.provider, model).then((raw) => {
+      const window = capWindow(raw, contextLimit);
       // Si la conversación cambió mientras tanto (reinicio, otra cargada), no se avisa.
       if (this.items !== history) return;
       this.deps.emit({
@@ -666,6 +775,7 @@ export class ResponsesAssistant implements IAssistant {
           history: snapshot,
           actual: usage && usage.input > 0 ? usage : undefined,
           limit: window.tokens,
+          modelLimit: window.max,
           limitKnown: window.known,
         }),
       });
@@ -680,10 +790,23 @@ export class ResponsesAssistant implements IAssistant {
 // ---------------------------------------------------------------------------
 
 function imagePart(image: ComputerImage): OpenAI.Responses.ResponseInputImage {
-  return {
+  const part:OpenAI.Responses.ResponseInputImage = {
     type: "input_image",
     image_url: `data:${image.mediaType};base64,${image.data}`,
     detail: "high",
+  };
+  return image.camera ? part : markScreen(part,image.data,image.mediaType);
+}
+
+/** Uso de la API de Responses, con la caché separada de la entrada. Los de caché son parte de input_tokens. */
+function usageOf(usage: unknown): StreamedTurn["usage"] {
+  if (!usage || typeof usage !== "object") return undefined;
+  const u = usage as { input_tokens?: number; output_tokens?: number; input_tokens_details?: { cached_tokens?: number } | null };
+  const cached = u.input_tokens_details?.cached_tokens ?? 0;
+  return {
+    cache: cached,
+    input: Math.max(0, (u.input_tokens ?? 0) - cached),
+    output: u.output_tokens ?? 0,
   };
 }
 

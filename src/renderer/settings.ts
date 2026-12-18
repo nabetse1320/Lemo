@@ -1,11 +1,14 @@
-import { PROVIDERS, VOICE_LIMITS, WHISPER_MODELS, defaultProviderConfigs, getProvider, webSearchMode } from "../shared/types";
+import { CHAT_SIZE_LIMITS, DEFAULT_SETTINGS, MODEL_EFFORTS, PROVIDERS, VOICE_LIMITS, WHISPER_MODELS, defaultProviderConfigs, getProvider, modelEffortChoice, modelEffortLevels, normalizeApiBaseUrl, providerEffortStyle, webSearchMode } from "../shared/types";
 import type {
+  FaceCommand,
+  FaceMode,
   Effort,
   HandsApprovalHost,
   HandsApprovalPc,
   HostStatus,
   UpdateStatus,
   MemoryItem,
+  ModelEffortChoice,
   ModelInfo,
   ProviderAuthState,
   ProviderConfig,
@@ -21,6 +24,7 @@ import {
   HOST_DEFAULT_PORT,
   fingerprintShort,
   normalizePairCode,
+  type BrainModel,
   type BrainStatus,
   type PairCodeResponse,
 } from "../shared/host-protocol";
@@ -208,11 +212,23 @@ const EFFORTS: ReadonlyArray<{ value: Effort; label: string }> = [
   { value: "max", label: "Máximo" },
 ];
 
-export type SettingsTab = "ia" | "memory" | "tasks" | "connectors" | "internet" | "voice" | "general";
+const MODEL_EFFORT_LABELS: Record<ModelEffortChoice, string> = {
+  auto: "Predeterminado del modelo",
+  none: "Desactivado",
+  minimal: "Mínimo",
+  low: "Bajo",
+  medium: "Medio",
+  high: "Alto",
+  xhigh: "Muy alto",
+  max: "Máximo",
+};
+
+export type SettingsTab = "ia" | "memory" | "skills" | "tasks" | "connectors" | "internet" | "voice" | "general";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "ia", label: "IA" },
   { id: "memory", label: "Memoria" },
+  { id: "skills", label: "Skills" },
   { id: "tasks", label: "Tareas" },
   { id: "connectors", label: "Conectores" },
   { id: "internet", label: "Internet" },
@@ -227,7 +243,7 @@ const VOICE_PREVIEW_TEXT = "¡Hola! Soy Lemo. Así sonará mi voz al leer tus re
 
 /** Proveedores que dejan elegir la URL de la API. */
 function hasBaseUrlField(id: ProviderId): boolean {
-  return id === "ollama" || id === "custom";
+  return id === "ollama" || id === "custom" || id === "basalt";
 }
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text?: string): HTMLElementTagNameMap[K] {
@@ -289,6 +305,90 @@ function field(label: string, forId: string, ...content: Node[]): HTMLDivElement
   return wrap;
 }
 
+function faceSection(): HTMLElement {
+  const modes = choiceGroup<FaceMode>("esp-method", [["wifi", "Wi-Fi"], ["ble", "Bluetooth"]]);
+  modes.el.classList.add("esp-method");
+  modes.el.setAttribute("aria-label", "Conexión de ESP-Face");
+  const ip = textInput("esp-ip", "text");
+  const key = textInput("esp-key", "password");
+  const wifi = field("IP del ESP32", ip.id, ip);
+  const bluetooth = make("p", "hint provider-note",
+    "Lemo busca ESP-Face por Bluetooth LE. Si el teléfono está conectado por Bluetooth, desconéctalo primero.");
+  const status = make("div", "hint");
+  status.setAttribute("aria-live", "polite");
+  const note = make("p", "hint provider-note");
+  let timer: number | undefined;
+  let visible = false;
+  let revision = 0;
+  let current: FaceMode = "wifi";
+  let initialized = false;
+
+  function renderMode(mode: FaceMode) {
+    current = mode;
+    modes.inputs.get(mode)!.checked = true;
+    wifi.hidden = ip.disabled = mode !== "wifi";
+    bluetooth.hidden = mode !== "ble";
+  }
+  async function update(command?: FaceCommand): Promise<void> {
+    window.clearTimeout(timer);
+    const request = ++revision;
+    try {
+      const result = await window.lemo.faceDevice(command);
+      if (request !== revision) return;
+      if (!initialized || command || current !== result.mode) {
+        renderMode(result.mode);
+        ip.value = result.ip;
+        key.value = "";
+        key.placeholder = result.paired ? "Clave guardada" : "32 caracteres";
+        note.textContent = result.paired
+          ? "El cambio se aplica al instante y conserva la clave. Solo un método puede estar activo."
+          : "Pulsa BOOT tres veces para ver la clave. Vincular permite mostrar Lemo y dictar con el sensor.";
+        connect.textContent = result.paired ? "Reconectar" : "Vincular";
+        forget.hidden = !result.paired;
+        initialized = true;
+      }
+      if (result.status !== status.textContent) status.textContent = result.status;
+      if (visible) timer = window.setTimeout(() => void update(), 1000);
+    } catch (err) {
+      if (request !== revision) return;
+      renderMode(current);
+      status.textContent = String(err);
+    }
+  }
+
+  function action(label: string, run: () => void) {
+    const btn = make("button", "btn", label);
+    btn.type = "button";
+    btn.onclick = run;
+    return btn;
+  }
+  const connect = action("Vincular", () => void update({
+    action: "connect", mode: current, ip: current === "wifi" ? ip.value : undefined, key: key.value,
+  }));
+  const forget = action("Desvincular", () => void update({ action: "forget" }));
+  const el = section("ESP-Face", modes.el, wifi, bluetooth, status, note,
+    field("Clave local", key.id, key), connect, forget);
+  renderMode(current);
+  for (const [mode, input] of modes.inputs) {
+    input.onchange = () => {
+      if (input.checked) void update({ action: "select", mode });
+    };
+  }
+  for (const event of ["input","change"]) el.addEventListener(event, e => e.stopPropagation());
+  el.addEventListener("keydown", e => {
+    if (e.key === "Enter" && (e.target === ip || e.target === key)) {
+      e.preventDefault();
+      connect.click();
+    }
+  });
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    if (visible) void update();
+    else window.clearTimeout(timer);
+  }).observe(el);
+  return el;
+}
+
 function section(title: string, ...children: Node[]): HTMLElement {
   const sec = make("section", "settings-section");
   sec.append(make("h3", "section-title", title), ...children);
@@ -348,7 +448,7 @@ function errorText(err: unknown): string {
 
 /** Mensaje de un error de IPC, sin el prefijo que Electron añade ("Error invoking remote method…"). */
 function hostErrorText(err: unknown): string {
-  return errorText(err).replace(/^Error invoking remote method '[^']*':\s*(Error:\s*)?/, "");
+  return errorText(err).replace(/^Error invoking remote method '[^']*':\s*/, "").replace(/^(\w*Error:\s*)+/, "");
 }
 
 /** Nombre de un proveedor para mostrar (el id tal cual si no se conoce). */
@@ -418,7 +518,7 @@ export class SettingsPanel {
   private selected: ProviderId = "anthropic";
   /** Valores de modelo/URL/visión por proveedor, tal como se ven en el formulario. */
   private drafts: Record<ProviderId, ProviderConfig> = defaultProviderConfigs();
-  private readonly modelCache = new Map<ProviderId, ModelInfo[]>();
+  private readonly modelCache = new Map<ProviderId, { baseUrl: string; models: ModelInfo[] }>();
   private authBusy = false;
   private oauthProvider: ProviderId | null = null;
   /** Sube en cada inicio o cancelación de OAuth para descartar respuestas viejas. */
@@ -452,8 +552,19 @@ export class SettingsPanel {
   private readonly modelErrors = new Map<ProviderId, string>();
   private readonly visionInput: HTMLInputElement;
   private readonly visionField: HTMLDivElement;
+  private readonly autoModel = document.createElement("input");
+  private readonly quotaBackups = document.createElement("div");
+  private readonly hostQuotaBackups = document.createElement("div");
+  private readonly stepAccess = document.createElement("select");
+  private readonly hostStepAccess = document.createElement("select");
+  private readonly providerRouting = document.createElement("select");
+  private readonly hostProviderRouting = document.createElement("select");
+  private readonly hostAutoModel = document.createElement("input");
   private readonly effortSelect: HTMLSelectElement;
   private readonly effortField: HTMLDivElement;
+  private readonly modelEffortSelect: HTMLSelectElement;
+  private readonly modelEffortField: HTMLDivElement;
+  private modelEffortKey = "";
   private readonly cardStatusEl: HTMLElement;
 
   // General
@@ -500,7 +611,12 @@ export class SettingsPanel {
   private vncBusy = false;
   private readonly historyInput: HTMLInputElement;
   private readonly hostAlertsInput: HTMLInputElement;
+  private readonly hostTasksInput: HTMLInputElement;
   private readonly showInCapturesInput: HTMLInputElement;
+  private readonly chatWidthInput: HTMLInputElement;
+  private readonly chatWidthValue: HTMLSpanElement;
+  private readonly chatHeightInput: HTMLInputElement;
+  private readonly chatHeightValue: HTMLSpanElement;
   private readonly saveBtn: HTMLButtonElement;
   private readonly statusEl: HTMLElement;
   private readonly dirtyEl: HTMLSpanElement;
@@ -526,6 +642,9 @@ export class SettingsPanel {
   private sttBusy = false;
 
   // Memoria
+  private readonly learningInput = document.createElement("input");
+  private readonly skillList = make("div", "skill-list");
+  private readonly skillStatus = make("p", "save-status");
   private readonly memoryInput: HTMLInputElement;
   private readonly memoryCountEl: HTMLSpanElement;
   private readonly memoryClearBtn: HTMLButtonElement;
@@ -575,8 +694,23 @@ export class SettingsPanel {
   /** Una acción sobre el cerebro (usar clave, desconectar) en curso. */
   private brainBusy = false;
   /** Primer clic en "Desconectar": pide confirmación mientras dura el aviso. */
-  private brainArmed = false;
+  private brainArmed: ProviderId | null = null;
   private brainArmTimer: number | null = null;
+  /** Elección de proveedor, modelo y razonamiento del portátil (antes solo desde el móvil). */
+  private readonly brainPickBlock: HTMLElement;
+  private readonly brainPickProvider: HTMLSelectElement;
+  private readonly brainPickModel: HTMLSelectElement;
+  private readonly brainPickEffort: HTMLSelectElement;
+  private readonly brainPickApply: HTMLButtonElement;
+  private readonly brainPickReset: HTMLButtonElement;
+  private readonly brainPickNote: HTMLElement;
+  /** Catálogos que ya devolvió el portátil, por proveedor. */
+  private readonly brainCatalog = new Map<string, BrainModel[]>();
+  private readonly brainCatalogLoading = new Set<string>();
+  /** Proveedores cuyo catálogo no se pudo pedir al portátil (se muestra en la nota de la elección). */
+  private readonly brainCatalogFailed = new Set<string>();
+  /** El usuario tocó la elección del portátil y aún no la aplicó: no pisarla al refrescar. */
+  private brainPickDirty = false;
   private readonly phoneSection: HTMLElement;
   private readonly phoneBtn: HTMLButtonElement;
   private readonly phoneBody: HTMLDivElement;
@@ -631,7 +765,7 @@ export class SettingsPanel {
     const form = make("form", "settings-form interactive");
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      void this.save();
+      if (this.tab !== "skills") void this.save();
     });
     // Cualquier edición de un control del formulario deja cambios pendientes.
     form.addEventListener("input", (e) => this.onFormEdit(e));
@@ -706,10 +840,40 @@ export class SettingsPanel {
     this.visionField.append(visionCheck, visionHelp);
 
     // Esfuerzo
+    for (const [panel,id] of [[this.quotaBackups,"pc-backups"],[this.hostQuotaBackups,"host-backups"]] as const) {
+      panel.id = id;
+      panel.append(make("p","hint","Si se agota la cuota, continúa en el orden elegido. Cada respaldo puede recibir historial, memoria, adjuntos, capturas y resultados de herramientas y cobrar por uso. Este permiso es independiente de la delegación. Sin selección no hay cambio."));
+      this.renderBackups(panel,[]);
+    }
+    for (const [access,toggle,id] of [
+      [this.stepAccess,this.autoModel,"pc-step-access"],
+      [this.hostStepAccess,this.hostAutoModel,"host-step-access"],
+    ] as const) {
+      access.id = id;
+      access.add(new Option("No delegar estos pasos","off"));
+      access.add(new Option("Solo modelos del proveedor principal","same"));
+      access.add(new Option("También los demás proveedores permitidos","all"));
+      toggle.addEventListener("change", () => { access.disabled = !toggle.checked; });
+    }
+    for (const [select,toggle,id] of [
+      [this.providerRouting,this.autoModel,"pc-routing"],
+      [this.hostProviderRouting,this.hostAutoModel,"host-routing"],
+    ] as const) {
+      select.id = id;
+      select.disabled = !toggle.checked;
+      select.add(new Option("Solo el proveedor principal","primary"));
+      select.add(new Option("Locales y proveedor principal","local"));
+      select.add(new Option("Locales, plan incluido y API por coste","cost"));
+      toggle.addEventListener("change", () => { select.disabled = !toggle.checked; });
+    }
     this.effortSelect = document.createElement("select");
     this.effortSelect.id = "lemo-effort";
     for (const e of EFFORTS) this.effortSelect.add(new Option(e.label, e.value));
     this.effortField = field("Esfuerzo", this.effortSelect.id, this.effortSelect);
+    this.modelEffortSelect = document.createElement("select");
+    this.modelEffortSelect.id = "lemo-model-effort";
+    this.modelEffortField = field("Esfuerzo", this.modelEffortSelect.id, this.modelEffortSelect);
+    this.baseUrlInput.addEventListener("input", () => this.renderEffort());
 
     this.cardStatusEl = make("p", "save-status");
     this.cardStatusEl.setAttribute("aria-live", "polite");
@@ -742,6 +906,18 @@ export class SettingsPanel {
         "Recordatorios, resultados de tareas y cuando Lemo te pide permiso o ayuda en el portátil. " +
           "Te llegan también al móvil; respondes en el que tengas a mano.",
       ),
+      (() => {
+        this.hostTasksInput = document.createElement("input");
+        this.hostTasksInput.id = "lemo-host-tasks";
+        return checkbox(this.hostTasksInput, "Aceptar encargos del portátil");
+      })(),
+      make(
+        "p",
+        "hint",
+        "Así puedes pedirle desde el móvil algo que hay que hacer en este PC: el Lemo del portátil se lo encarga a este, " +
+          "que lo hace aquí con sus herramientas y le devuelve la respuesta. Lemo abre una conversación nueva para cada encargo, " +
+          "y los permisos que pida te llegan al móvil y aquí. Solo funciona con Lemo abierto y este PC encendido.",
+      ),
     );
 
     // Visibilidad de Lemo en capturas y grabaciones de pantalla.
@@ -755,6 +931,33 @@ export class SettingsPanel {
         "p",
         "hint",
         "Desactivado, Lemo no sale en capturas ni grabaciones (ni las ve la IA). Actívalo si quieres capturarlo a él.",
+      ),
+    );
+
+    // Tamaño del panel de chat (ancho y alto máximo). Se aplica al guardar.
+    this.chatWidthInput = rangeInput("lemo-chat-width", CHAT_SIZE_LIMITS.width);
+    this.chatWidthValue = make("span", "range-value");
+    this.chatHeightInput = rangeInput("lemo-chat-height", CHAT_SIZE_LIMITS.height);
+    this.chatHeightValue = make("span", "range-value");
+    for (const input of [this.chatWidthInput, this.chatHeightInput]) {
+      input.addEventListener("input", () => this.renderChatSizeValues());
+    }
+    const chatSizeReset = make("button", "btn btn-small interactive", "Tamaño por defecto");
+    chatSizeReset.type = "button";
+    chatSizeReset.addEventListener("click", () => {
+      this.chatWidthInput.value = String(DEFAULT_SETTINGS.chatWidth);
+      this.chatHeightInput.value = String(DEFAULT_SETTINGS.chatHeight);
+      this.renderChatSizeValues();
+    });
+    const chatSizeSection = section(
+      "Tamaño del chat",
+      rangeField("Ancho", this.chatWidthInput, this.chatWidthValue),
+      rangeField("Alto", this.chatHeightInput, this.chatHeightValue),
+      chatSizeReset,
+      make(
+        "p",
+        "hint",
+        "Se aplica al guardar. Si no cabe en la pantalla, Lemo lo ajusta al espacio que hay. El alto es el máximo: con pocos mensajes el chat ocupa menos.",
       ),
     );
 
@@ -884,6 +1087,11 @@ export class SettingsPanel {
       "ia",
       field("Proveedor", this.providerSelect.id, this.providerSelect),
       this.card,
+      checkbox(this.autoModel, "Elegir modelo y razonamiento según la tarea en este PC"),
+      field("Proveedores automáticos", this.providerRouting.id, this.providerRouting),
+      field("Respaldos por cuota del PC", this.quotaBackups.id, this.quotaBackups),
+      field("Archivos, capturas y controles del escritorio", this.stepAccess.id, this.stepAccess),
+      make("p", "hint", "Otros proveedores pueden recibir consultas breves y fragmentos. Si los autorizas también para archivos y escritorio, pueden recibir contenido privado visible en pantalla o en archivos. El principal controla los permisos y verifica cada acción."),
     );
 
     // Memoria
@@ -1013,21 +1221,61 @@ export class SettingsPanel {
     // Cerebro del host y móvil: solo con host emparejado (renderHost oculta estas secciones).
     this.brainStatusEl = make("p", "auth-line brain-status");
     this.brainStatusEl.setAttribute("role", "status");
-    this.brainActions = make("div", "auth-actions");
+    this.brainActions = make("div", "auth-actions brain-connections");
     this.brainMsgEl = make("p", "save-status");
     this.brainMsgEl.setAttribute("aria-live", "polite");
+    this.brainPickProvider = document.createElement("select");
+    this.brainPickProvider.id = "lemo-brain-provider";
+    this.brainPickProvider.className = "interactive";
+    this.brainPickProvider.addEventListener("change", () => this.renderBrainPick(true));
+    this.brainPickModel = document.createElement("select");
+    this.brainPickModel.id = "lemo-brain-model";
+    this.brainPickModel.className = "interactive";
+    this.brainPickModel.addEventListener("change", () => {
+      this.brainPickDirty = true;
+      this.renderBrainEfforts();
+    });
+    this.brainPickEffort = document.createElement("select");
+    this.brainPickEffort.id = "lemo-brain-effort";
+    this.brainPickEffort.className = "interactive";
+    this.brainPickEffort.addEventListener("change", () => (this.brainPickDirty = true));
+    this.brainPickApply = make("button", "btn btn-primary interactive", "Usar en el portátil");
+    this.brainPickApply.type = "button";
+    this.brainPickApply.addEventListener("click", () => void this.applyBrainPick());
+    this.brainPickReset = make("button", "link-btn interactive", "Volver a usar el proveedor de este PC");
+    this.brainPickReset.type = "button";
+    this.brainPickReset.addEventListener("click", () => void this.resetBrainPick());
+    const pickActions = make("div", "auth-actions");
+    pickActions.append(this.brainPickApply, this.brainPickReset);
+    this.brainPickNote = make("p", "hint");
+    this.brainPickBlock = block([
+      field("Proveedor del portátil", this.brainPickProvider.id, this.brainPickProvider),
+      field("Modelo del portátil", this.brainPickModel.id, this.brainPickModel),
+      field("Razonamiento del portátil", this.brainPickEffort.id, this.brainPickEffort),
+      pickActions,
+      this.brainPickNote,
+    ]);
     this.brainSection = section(
       "Cerebro en el portátil",
       make(
         "p",
         "hint",
-        "Permite usar Lemo desde el móvil y que el portátil trabaje aunque tu PC esté apagado.",
+        "Permite usar Lemo desde el móvil y que el portátil trabaje aunque tu PC esté apagado. Lo que elijas aquí es lo mismo que «IA del portátil» en el móvil.",
       ),
       this.brainStatusEl,
+      this.brainPickBlock,
+      checkbox(this.hostAutoModel, "Elegir modelo y razonamiento según la tarea en el portátil"),
+      field("Proveedores del portátil", this.hostProviderRouting.id, this.hostProviderRouting),
+      field("Respaldos por cuota del portátil", this.hostQuotaBackups.id, this.hostQuotaBackups),
+      field("Archivos, capturas y controles del portátil", this.hostStepAccess.id, this.hostStepAccess),
+      make("p", "hint", "Otras conexiones pueden procesar consultas breves y fragmentos. Si las autorizas para archivos y escritorio, también pueden recibir contenido privado. El modelo elegido arriba (o desde el móvil) coordina y verifica."),
+      make("strong", "brain-subtitle", "Conexiones del portátil"),
       this.brainActions,
-      make("p", "hint", "El portátil usa su propia sesión: la de este PC no cambia."),
+      make("p", "hint", "El portátil y el móvil solo ven los proveedores cuya clave está guardada en el portátil. Solo se copian las claves que elijas."),
       this.brainMsgEl,
     );
+    // En la pestaña IA, junto a la elección del PC.
+    aiPanel.append(this.brainSection);
     this.phoneBtn = make("button", "btn interactive", "Emparejar un móvil");
     this.phoneBtn.type = "button";
     this.phoneBtn.addEventListener("click", () => void this.pairPhone());
@@ -1039,7 +1287,6 @@ export class SettingsPanel {
     const memoryPanel = this.panel(
       "memory",
       storageSection,
-      this.brainSection,
       this.phoneSection,
       memoryRow,
       memoryNote,
@@ -1106,8 +1353,10 @@ export class SettingsPanel {
       "general",
       updateSection,
       startupSection,
+      faceSection(),
       alertsSection,
       capturesSection,
+      chatSizeSection,
       field("Atajo para mostrar/esconder", this.hotkeyInput.id, this.hotkeyInput),
       field("Atajo para detener", this.stopHotkeyInput.id, this.stopHotkeyInput),
       field("Esconderse tras (minutos, 0 = nunca)", this.idleInput.id, this.idleInput),
@@ -1138,7 +1387,7 @@ export class SettingsPanel {
     const tasksPanel = this.panel("tasks", this.tasks.el);
     this.connectors = new ConnectorsPanel();
     const connectorsPanel = this.panel("connectors", this.connectors.el);
-    body.append(aiPanel, memoryPanel, tasksPanel, connectorsPanel, internetPanel, voicePanel, generalPanel);
+    body.append(aiPanel, memoryPanel, this.skillsPanel(), tasksPanel, connectorsPanel, internetPanel, voicePanel, generalPanel);
     form.append(body, footer);
     this.el.append(header, tabBar, form);
     // Suscripción única: el bloque de Lemo Host se mantiene al día mientras Ajustes está visible.
@@ -1174,6 +1423,7 @@ export class SettingsPanel {
     this.panels.forEach((el, tabId) => {
       el.hidden = tabId !== id;
     });
+    if (id === "skills" && !this.el.hidden) void this.refreshSkills();
     if (id === "tasks" && !this.el.hidden) this.tasks.show();
     else this.tasks.hide();
     if (id === "connectors" && !this.el.hidden) void this.connectors.show();
@@ -1211,7 +1461,7 @@ export class SettingsPanel {
   private onFormEdit(e: Event): void {
     if (e.target === this.keyInput || e.target === this.searchKeyInput) return;
     // Conectores se guarda por su cuenta (botones propios), no con Guardar.
-    if (e.target instanceof Node && this.connectors.el.contains(e.target)) return;
+    if (e.target instanceof Node && (this.connectors.el.contains(e.target) || this.panels.get("skills")?.contains(e.target))) return;
     this.setDirty(true);
   }
 
@@ -1240,6 +1490,7 @@ export class SettingsPanel {
     this.startHostClock();
     if (this.phoneCode) this.startPhoneClock();
     this.renderPhone();
+    if (this.tab === "skills") void this.refreshSkills();
     if (this.tab === "tasks") this.tasks.show();
     if (this.tab === "connectors") void this.connectors.show();
   }
@@ -1465,6 +1716,11 @@ export class SettingsPanel {
     select.value = selectedName;
   }
 
+  private renderChatSizeValues(): void {
+    this.chatWidthValue.textContent = `${this.chatWidthInput.value} px`;
+    this.chatHeightValue.textContent = `${this.chatHeightInput.value} px`;
+  }
+
   private renderVoiceValues(): void {
     this.voiceRateValue.textContent = `${formatDecimal(Number(this.voiceRateInput.value))}×`;
     this.voicePitchValue.textContent = formatDecimal(Number(this.voicePitchInput.value));
@@ -1651,7 +1907,20 @@ export class SettingsPanel {
     this.drafts = copyConfigs(s.providers);
     this.selected = s.provider;
     this.providerSelect.value = s.provider;
+    this.autoModel.checked = s.autoModel;
+    this.hostAutoModel.checked = s.hostAutoModel;
+    this.renderBackups(this.quotaBackups,s.quotaBackups);
+    this.renderBackups(this.hostQuotaBackups,s.hostQuotaBackups);
+    this.stepAccess.value = s.stepAccess;
+    this.hostStepAccess.value = s.hostStepAccess;
+    this.stepAccess.disabled = !s.autoModel;
+    this.hostStepAccess.disabled = !s.hostAutoModel;
+    this.providerRouting.value = s.providerRouting;
+    this.hostProviderRouting.value = s.hostProviderRouting;
+    this.providerRouting.disabled = !s.autoModel;
+    this.hostProviderRouting.disabled = !s.hostAutoModel;
     this.effortSelect.value = s.effort;
+    this.modelEffortKey = "";
     this.hotkeyInput.value = s.hotkey;
     this.stopHotkeyInput.value = s.stopHotkey;
     this.idleInput.value = String(s.idleMinutes);
@@ -1667,7 +1936,11 @@ export class SettingsPanel {
     for (const [value, input] of this.handsHostInputs) input.checked = value === s.handsApprovalHost;
     this.historyInput.checked = s.saveHistory;
     this.hostAlertsInput.checked = s.hostAlerts;
+    this.hostTasksInput.checked = s.acceptHostTasks;
     this.showInCapturesInput.checked = s.showInCaptures;
+    this.chatWidthInput.value = String(s.chatWidth);
+    this.chatHeightInput.value = String(s.chatHeight);
+    this.renderChatSizeValues();
     this.memoryInput.checked = s.memory;
     this.webSearchInput.checked = s.webSearch;
     this.storageLocalInput.checked = s.storageTarget !== "host";
@@ -1703,11 +1976,13 @@ export class SettingsPanel {
   /** Guarda en el borrador lo que hay en los controles (antes de cambiar o guardar). */
   private captureCurrent(): void {
     const info = getProvider(this.selected);
-    this.drafts[this.selected] = {
-      model: this.modelInput.value.trim(),
-      baseUrl: this.baseUrlInput.value.trim(),
-      vision: info.id === "anthropic" ? true : this.visionInput.checked,
-    };
+    const config = this.currentModelConfig();
+    config.vision = info.id === "anthropic" || this.visionInput.checked;
+    const effort = this.modelEffortSelect.value;
+    if (!this.modelEffortField.hidden) {
+      config.reasoningEffort = MODEL_EFFORTS.find((level) => level === effort) ?? "auto";
+    }
+    this.drafts[this.selected] = config;
   }
 
   /** Reconstruye el contenido de la tarjeta del proveedor seleccionado. */
@@ -1733,9 +2008,52 @@ export class SettingsPanel {
     if (hasBaseUrlField(info.id)) nodes.push(this.baseUrlField);
     nodes.push(this.modelField);
     if (info.id !== "anthropic") nodes.push(this.visionField);
-    if (info.effortStyle !== "none") nodes.push(this.effortField);
+    this.renderEffort();
+    nodes.push(this.effortField, this.modelEffortField);
     nodes.push(this.cardStatusEl);
     this.card.replaceChildren(...nodes);
+  }
+
+  private renderEffort(): void {
+    const config = this.currentModelConfig();
+    const levels = modelEffortLevels(this.selected, config);
+    this.effortField.hidden = levels !== undefined || providerEffortStyle(this.selected, config) === "none";
+    this.modelEffortField.hidden = !levels?.length;
+    const key = JSON.stringify([this.selected, normalizeApiBaseUrl(config.baseUrl), config.model]);
+    const current = key === this.modelEffortKey ? this.modelEffortSelect.value : "";
+    this.modelEffortKey = key;
+    if (!levels?.length) {
+      this.modelEffortSelect.replaceChildren();
+      return;
+    }
+    const selected = current || config.reasoningEffort || this.effortSelect.value;
+    const preferred = MODEL_EFFORTS.find((level) => level === selected) ?? "auto";
+    const choices: ModelEffortChoice[] = ["auto", ...levels];
+    if (choices.some((level, index) => this.modelEffortSelect.options[index]?.value !== level) ||
+        this.modelEffortSelect.options.length !== choices.length) {
+      this.modelEffortSelect.replaceChildren(...choices.map((level) => new Option(MODEL_EFFORT_LABELS[level], level)));
+    }
+    this.modelEffortSelect.value = modelEffortChoice(levels, preferred);
+  }
+
+  private currentModelConfig(): ProviderConfig {
+    const model = this.modelInput.value.trim();
+    const baseUrl = this.baseUrlInput.value.trim();
+    const draft = this.drafts[this.selected];
+    const sameModel = model === draft.model && normalizeApiBaseUrl(baseUrl) === normalizeApiBaseUrl(draft.baseUrl);
+    const advertised = this.cachedModels(this.selected)?.find((item) => item.id === model)?.reasoningEfforts;
+    return {
+      model, baseUrl, vision: this.visionInput.checked,
+      reasoningEfforts: advertised ?? (sameModel ? draft.reasoningEfforts : undefined),
+      reasoningEffort: sameModel ? draft.reasoningEffort : undefined,
+    };
+  }
+
+  private cachedModels(provider: ProviderId): ModelInfo[] | undefined {
+    const cached = this.modelCache.get(provider);
+    if (!cached) return undefined;
+    const baseUrl = provider === this.selected ? this.baseUrlInput.value : this.drafts[provider].baseUrl;
+    return cached.baseUrl === normalizeApiBaseUrl(baseUrl) ? cached.models : undefined;
   }
 
   private keyBlock(info: ProviderInfo, auth: ProviderAuthState, locked: boolean): HTMLDivElement {
@@ -1831,6 +2149,7 @@ export class SettingsPanel {
   // ---------- Desplegable de modelos ----------
 
   private onModelInput(): void {
+    this.renderEffort();
     this.syncVisionFromModel();
     if (this.menuOpen) {
       this.menuFilter = this.modelInput.value.trim();
@@ -1887,7 +2206,7 @@ export class SettingsPanel {
     this.modelMenu.hidden = false;
     this.modelInput.setAttribute("aria-expanded", "true");
     this.modelToggle.setAttribute("aria-expanded", "true");
-    if (!this.modelCache.has(this.selected) && !this.modelsLoading.has(this.selected)) void this.loadModels();
+    if (!this.cachedModels(this.selected) && !this.modelsLoading.has(this.selected)) void this.loadModels();
     this.renderMenu();
     if (scrollToCurrent) {
       const current = this.modelInput.value.trim();
@@ -1914,7 +2233,7 @@ export class SettingsPanel {
   private renderMenu(): void {
     if (!this.menuOpen) return;
     const provider = this.selected;
-    const cached = this.modelCache.get(provider);
+    const cached = this.cachedModels(provider);
     const rows: HTMLElement[] = [];
     this.menuModels = [];
     this.menuOptions = [];
@@ -1989,6 +2308,7 @@ export class SettingsPanel {
 
   private selectModel(id: string): void {
     this.modelInput.value = id;
+    this.renderEffort();
     this.syncVisionFromModel();
     this.setDirty(true);
     this.closeMenu();
@@ -2013,13 +2333,15 @@ export class SettingsPanel {
   /** Carga los modelos al abrir la tarjeta, si el proveedor ya tiene acceso y no están en caché. */
   private autoLoadModels(): void {
     const s = this.state;
-    if (!s || this.modelCache.has(this.selected)) return;
+    if (!s || this.cachedModels(this.selected) || this.modelsLoading.has(this.selected)) return;
     const info = getProvider(this.selected);
     if (isProviderReady(info, s.auth[this.selected], this.drafts[this.selected])) void this.loadModels();
   }
 
   private async loadModels(): Promise<void> {
     const provider = this.selected;
+    if (this.modelsLoading.has(provider)) return;
+    const baseUrl = normalizeApiBaseUrl(this.baseUrlInput.value);
     this.modelsLoading.add(provider);
     this.modelErrors.delete(provider);
     this.loadModelsBtn.disabled = true;
@@ -2031,8 +2353,9 @@ export class SettingsPanel {
         ? { baseUrl: this.baseUrlInput.value.trim(), apiKey: this.keyInput.value.trim() }
         : { apiKey: this.keyInput.value.trim() };
       const models = await window.lemo.listModels(provider, draft);
-      this.modelCache.set(provider, models);
+      this.modelCache.set(provider, { baseUrl, models });
       if (provider === this.selected) {
+        this.renderEffort();
         this.setModelStatus(
           models.length > 0
             ? `${models.length} modelos disponibles con tu cuenta.`
@@ -2056,7 +2379,7 @@ export class SettingsPanel {
   /** Si el modelo elegido se conoce y se sabe si ve imágenes, ajusta la casilla de visión. */
   private syncVisionFromModel(): void {
     const id = this.modelInput.value.trim();
-    const found = (this.modelCache.get(this.selected) ?? []).find((m) => m.id === id);
+    const found = this.cachedModels(this.selected)?.find((m) => m.id === id);
     if (found?.vision !== undefined) this.visionInput.checked = found.vision;
   }
 
@@ -2165,6 +2488,116 @@ export class SettingsPanel {
   private dismissNotice(): void {
     this.noticeEl?.remove();
     this.noticeEl = null;
+  }
+
+  private skillsPanel(): HTMLElement {
+    const learning = checkbox(this.learningInput, "Aprender skills, correcciones y errores recurrentes");
+    this.learningInput.id = "skill-learning";
+    this.learningInput.disabled = true;
+    this.learningInput.onchange = async () => {
+      this.learningInput.disabled = true;
+      try {
+        await window.lemo.setSkillLearning(this.learningInput.checked);
+        this.skillStatus.textContent = this.learningInput.checked ? "Aprendizaje activado." : "Aprendizaje desactivado. Conservas las skills existentes.";
+      } catch (e) {
+        this.learningInput.checked = !this.learningInput.checked;
+        this.skillStatus.textContent = errorText(e);
+      } finally {
+        this.learningInput.disabled = false;
+      }
+    };
+    const actions = make("div", "skill-actions");
+    const create = make("button", "btn btn-primary interactive", "Nueva skill");
+    const folder = make("button", "link-btn interactive", "Abrir carpeta");
+    const reload = make("button", "link-btn interactive", "Recargar");
+    const editor = make("div", "skill-editor");
+    editor.hidden = true;
+    const name = textInput("skill-name", "text");
+    name.placeholder = "revisar-codigo";
+    const description = textInput("skill-description", "text");
+    description.placeholder = "Revisa código para detectar errores y regresiones";
+    const manualOnly = document.createElement("input");
+    const body = make("textarea", "interactive");
+    body.id = "skill-body";
+    body.rows = 5;
+    body.placeholder = "Lee los cambios. Comprueba los casos límite y ejecuta las pruebas del proyecto.";
+    const save = make("button", "btn btn-primary interactive", "Crear skill");
+    const cancel = make("button", "btn btn-ghost interactive", "Cancelar");
+    for (const button of [create, folder, reload, save, cancel]) button.type = "button";
+    this.skillStatus.setAttribute("aria-live", "polite");
+    create.onclick = () => {
+      editor.hidden = false;
+      create.hidden = true;
+      this.skillStatus.textContent = "";
+      name.focus();
+    };
+    cancel.onclick = () => { editor.hidden = true; create.hidden = false; };
+    folder.onclick = () => void window.lemo.openSkills().catch(e => { this.skillStatus.textContent = errorText(e); });
+    reload.onclick = () => void this.refreshSkills();
+    save.onclick = async () => {
+      save.disabled = true;
+      try {
+        const source = ["---", "name: " + JSON.stringify(name.value.trim()),
+          "description: " + JSON.stringify(description.value.trim()), "disable-model-invocation: " + manualOnly.checked,
+          "---", "", body.value.trim(), ""].join("\n");
+        await window.lemo.createSkill(source);
+        for (const input of [name, description, body]) input.value = "";
+        manualOnly.checked = false;
+        editor.hidden = true;
+        create.hidden = false;
+        await this.refreshSkills();
+      } catch (e) {
+        this.skillStatus.textContent = errorText(e);
+      } finally {
+        save.disabled = false;
+      }
+    };
+    const buttons = make("div", "skill-actions");
+    buttons.append(cancel, save);
+    editor.append(field("Nombre", name.id, name), field("Descripción", description.id, description),
+      checkbox(manualOnly, "Solo activar cuando escriba su nombre con $ o /"),
+      field("Instrucciones", body.id, body), buttons);
+    actions.append(create, folder, reload);
+    return this.panel("skills",
+      make("p", "hint", "Lemo elige las skills en este equipo según la tarea, el nombre y la descripción. Solo envía las instrucciones elegidas. Escribe $nombre para elegir tú o «sin skills» para omitirlas."),
+      learning, make("p", "hint", "Guarda procedimientos, preferencias reconocidas y recuentos de errores en este equipo. Escribe «no aprendas» para excluir una tarea."),
+      actions, editor, this.skillStatus, this.skillList,
+      make("p", "hint", "Para importar o editar, abre la carpeta y usa nombre/SKILL.md. Añade solo guías de confianza y sin secretos. El portátil usa su propia carpeta."));
+  }
+
+  private async refreshSkills(): Promise<void> {
+    try {
+      const { items, errors, learning } = await window.lemo.listSkills();
+      this.learningInput.checked = learning;
+      this.learningInput.disabled = false;
+      this.skillStatus.textContent = errors.join("\n");
+      this.skillList.replaceChildren();
+      if (!items.length) this.skillList.append(make("p", "hint", "Aún no hay skills activas en este PC."));
+      for (const item of items) {
+        const row = make("div", "skill-card");
+        row.append(make("strong", "", "$" + item.name), make("p", "", item.description),
+          make("p", "hint", item.manualOnly ? "Solo manual" : ["Automática", ...item.triggers].join(" · ")));
+        if (item.learned) {
+          const preview = make("button", "link-btn interactive", "Aprendida · Ver pasos");
+          preview.type = "button";
+          const steps = make("p", "skill-preview");
+          steps.hidden = true;
+          preview.onclick = async () => {
+            try {
+              if (steps.hidden) steps.textContent = await window.lemo.previewSkill(item.name);
+              steps.hidden = !steps.hidden;
+              preview.textContent = steps.hidden ? "Aprendida · Ver pasos" : "Ocultar pasos";
+            } catch (e) {
+              this.skillStatus.textContent = errorText(e);
+            }
+          };
+          row.append(preview, steps);
+        }
+        this.skillList.append(row);
+      }
+    } catch (e) {
+      this.skillStatus.textContent = errorText(e);
+    }
   }
 
   // ---------- Memoria ----------
@@ -2604,6 +3037,9 @@ export class SettingsPanel {
     if (this.hostStatus.state === "unpaired") return;
     try {
       this.brainInfo = await window.lemo.hostBrainStatus();
+      this.brainCatalog.clear();
+      this.brainCatalogFailed.clear();
+      this.brainPickDirty = false;
       this.setBrainMsg("", false);
     } catch (err) {
       this.setBrainMsg(hostErrorText(err), true);
@@ -2612,6 +3048,27 @@ export class SettingsPanel {
   }
 
   /** Estado y botones del cerebro: conectar, usar la clave de este PC y desconectar (con confirmación). */
+  private backupIds(panel:HTMLElement) {
+    return Array.from(panel.querySelectorAll("select"),s => s.value as ProviderId).filter(Boolean);
+  }
+
+  private renderBackups(panel:HTMLElement, ids:ProviderId[]) {
+    panel.querySelectorAll("select").forEach(s => s.remove());
+    const rows = ids.length < PROVIDERS.length ? [...ids,""] : ids;
+    rows.forEach((id,i) => {
+      const select = document.createElement("select");
+      select.setAttribute("aria-label","Respaldo " + (i+1));
+      select.style.width = "100%";
+      select.style.marginBottom = "4px";
+      select.add(new Option(id ? "Quitar respaldo" : ids.length ? "Añadir respaldo…" : "Sin respaldo · elegir proveedor…",""));
+      for (const p of PROVIDERS) if (p.id === id || !ids.includes(p.id))
+        select.add(new Option((i+1) + ". " + p.label,p.id));
+      select.value = id;
+      select.addEventListener("change",() => this.renderBackups(panel,this.backupIds(panel)));
+      panel.append(select);
+    });
+  }
+
   private renderBrain(): void {
     const s = this.brainInfo;
     if (s === undefined) this.brainStatusEl.textContent = "Comprobando…";
@@ -2626,30 +3083,188 @@ export class SettingsPanel {
       nodes.push(waiting, this.actionButton("Cancelar", "link-btn", false, () => this.cancelBrainLogin()));
     } else {
       nodes.push(
-        this.actionButton("Conectar con ChatGPT", "btn-pill", this.brainBusy, () => void this.connectBrainChatGPT()),
+        this.actionButton(s?.connectedProviders?.includes("chatgpt") ? "Renovar sesión de ChatGPT" : "Conectar con ChatGPT", "btn-pill", this.brainBusy || !s, () => void this.connectBrainChatGPT()),
       );
     }
 
-    const provider = this.state?.provider;
-    if (provider && !this.brainWaiting && this.state?.auth[provider].hasKey) {
-      nodes.push(
-        this.actionButton(`Usar mi clave de ${providerLabel(provider)}`, "btn", this.brainBusy, () =>
-          void this.useBrainKey(),
-        ),
-      );
-    }
-
-    if (s?.configured) {
-      const disconnect = this.actionButton(
-        this.brainArmed ? "¿Seguro? Pulsa otra vez" : "Desconectar",
-        "link-btn danger",
-        this.brainBusy,
-        () => this.onBrainDisconnectClick(),
-      );
-      disconnect.classList.toggle("armed", this.brainArmed);
-      nodes.push(disconnect);
+    if (s && !this.brainWaiting) {
+      const connected = s.connectedProviders ?? (s.configured ? [s.provider] : []);
+      const available = PROVIDERS.filter(p => p.id !== "chatgpt" && this.state?.auth[p.id]?.hasKey);
+      for (const { id, label } of PROVIDERS) {
+        if (!connected.includes(id)) continue;
+        const row = make("div", "brain-provider");
+        const armed = this.brainArmed === id;
+        row.append(make("strong", "", label), make("span", "hint", s.provider === id ? "En uso" : "Guardado"));
+        if (s.connectedProviders && available.some(p => p.id === id)) {
+          row.append(this.actionButton("Actualizar clave", "link-btn", this.brainBusy, () => void this.useBrainKey(id)));
+        }
+        const disconnect = this.actionButton(armed ? "Confirmar desconexión" : "Desconectar",
+          "link-btn danger", this.brainBusy, () => this.onBrainDisconnectClick(id));
+        disconnect.classList.toggle("armed", armed);
+        row.append(disconnect);
+        nodes.push(row);
+      }
+      if (s.connectedProviders) {
+        const missing = available.filter(p => !connected.includes(p.id));
+        if (missing.length > 1) nodes.push(this.actionButton(
+          "Guardar en el portátil todas las claves de este PC (" + missing.length + ")", "btn btn-primary", this.brainBusy,
+          () => void this.copyAllBrainKeys(missing.map(p => p.id))));
+        for (const { id, label } of available) {
+          if (!connected.includes(id)) nodes.push(this.actionButton("Guardar clave de " + label, "btn", this.brainBusy,
+            () => void this.useBrainKey(id)));
+        }
+        nodes.push(make("p", "hint", "Si falta un proveedor, guarda su clave en Ajustes → IA."));
+      } else {
+        const current = available.find(p => p.id === this.state?.provider);
+        if (current) nodes.push(this.actionButton("Usar clave de " + current.label + " (reemplaza la conexión)", "btn",
+          this.brainBusy, () => void this.useBrainKey(current.id)));
+        nodes.push(make("p", "hint", "Actualiza Lemo Host para guardar varios proveedores."));
+      }
     }
     this.brainActions.replaceChildren(...nodes);
+    this.renderBrainPick();
+  }
+
+  /**
+   * Proveedor, modelo y razonamiento del portátil. Solo lista los proveedores con clave en el portátil
+   * (los mismos que ve el móvil). `providerChanged`: el usuario cambió de proveedor.
+   */
+  private renderBrainPick(providerChanged = false): void {
+    const s = this.brainInfo;
+    const ai = s?.ai;
+    this.brainPickBlock.hidden = !ai;
+    if (!s || !ai) return;
+    if (providerChanged) this.brainPickDirty = true;
+    const providers = ai.providers;
+    const ids = providers.map(p => p.id).join(",");
+    if (this.brainPickProvider.dataset.ids !== ids) {
+      this.brainPickProvider.replaceChildren(...providers.map(p => new Option(p.label, p.id)));
+      this.brainPickProvider.dataset.ids = ids;
+    }
+    if (!this.brainPickDirty || !providers.some(p => p.id === this.brainPickProvider.value)) {
+      this.brainPickProvider.value = providers.some(p => p.id === s.provider) ? s.provider : providers[0]?.id ?? "";
+    }
+    const provider = providers.find(p => p.id === this.brainPickProvider.value);
+    if (!provider) {
+      this.brainPickModel.replaceChildren();
+      this.brainPickEffort.replaceChildren();
+      this.brainPickNote.textContent = "Guarda en el portátil la clave de algún proveedor (abajo) para elegirlo.";
+      this.setBrainPickDisabled(true);
+      return;
+    }
+    const catalog = this.brainCatalog.get(provider.id);
+    const keep = this.brainPickDirty && !providerChanged && this.brainPickModel.value ? this.brainPickModel.value : provider.model;
+    const list: BrainModel[] = catalog ? [...catalog] : [];
+    if (keep && !list.some(m => m.id === keep)) list.unshift({ id: keep, label: keep, efforts: provider.efforts });
+    this.brainPickModel.replaceChildren(...list.map(m => new Option(m.label && m.label !== m.id ? `${m.label} · ${m.id}` : m.id, m.id)));
+    if (list.length === 0) this.brainPickModel.add(new Option("Sin modelos", ""));
+    this.brainPickModel.value = keep;
+    if (!catalog) void this.loadBrainCatalog(provider.id);
+    this.brainPickNote.textContent = !catalog
+      ? "Cargando los modelos desde el portátil…"
+      : this.brainCatalogFailed.has(provider.id)
+        ? "No pude pedir la lista de modelos al portátil (revisa su clave o su conexión). Puedes usar el modelo guardado."
+      : ai.override
+        ? "El portátil usa su propia elección; los cambios de proveedor en este PC no la tocan."
+        : "Ahora el portátil sigue al proveedor de este PC.";
+    this.renderBrainEfforts();
+    this.brainPickReset.hidden = !ai.override;
+    this.setBrainPickDisabled(this.brainBusy);
+  }
+
+  private renderBrainEfforts(): void {
+    const ai = this.brainInfo?.ai;
+    const provider = ai?.providers.find(p => p.id === this.brainPickProvider.value);
+    if (!ai || !provider) return;
+    const modelId = this.brainPickModel.value;
+    const info = this.brainCatalog.get(provider.id)?.find(m => m.id === modelId);
+    const efforts = info?.efforts ?? (modelId === provider.model ? provider.efforts : []);
+    const saved = provider.id === this.brainInfo?.provider ? ai.effort : provider.effort ?? "auto";
+    const want = this.brainPickDirty && this.brainPickEffort.value ? this.brainPickEffort.value : saved;
+    const choices = ["auto", ...efforts.filter(e => e !== "auto")];
+    this.brainPickEffort.replaceChildren(...choices.map(e =>
+      new Option(MODEL_EFFORT_LABELS[e as ModelEffortChoice] ?? e, e)));
+    this.brainPickEffort.value = choices.includes(want) ? want : "auto";
+  }
+
+  private setBrainPickDisabled(disabled: boolean): void {
+    for (const el of [this.brainPickProvider, this.brainPickModel, this.brainPickEffort, this.brainPickApply, this.brainPickReset]) {
+      el.disabled = disabled;
+    }
+    if (!this.brainPickModel.value) this.brainPickApply.disabled = true;
+  }
+
+  /** Pide al portátil el catálogo del proveedor (con la clave del portátil). */
+  private async loadBrainCatalog(id: string): Promise<void> {
+    if (this.brainCatalogLoading.has(id)) return;
+    this.brainCatalogLoading.add(id);
+    try {
+      this.brainCatalog.set(id, await window.lemo.hostBrainModels(id as ProviderId));
+    } catch {
+      // Lista vacía: se puede usar el modelo guardado y no se reintenta en bucle.
+      this.brainCatalog.set(id, []);
+      this.brainCatalogFailed.add(id);
+    } finally {
+      this.brainCatalogLoading.delete(id);
+      if (this.brainPickProvider.value === id) this.renderBrainPick();
+    }
+  }
+
+  private async applyBrainPick(): Promise<void> {
+    const provider = this.brainPickProvider.value as ProviderId;
+    const model = this.brainPickModel.value;
+    if (this.brainBusy || !provider || !model) return;
+    this.brainBusy = true;
+    this.setBrainMsg("", false);
+    this.renderBrain();
+    try {
+      this.brainInfo = await window.lemo.hostBrainSelect({ provider, model, effort: this.brainPickEffort.value || "auto" });
+      this.brainPickDirty = false;
+      this.setBrainMsg("El portátil usará " + providerLabel(provider) + " · " + model + ".", false);
+    } catch (err) {
+      this.setBrainMsg(hostErrorText(err), true);
+    } finally {
+      this.brainBusy = false;
+      this.renderBrain();
+    }
+  }
+
+  private async resetBrainPick(): Promise<void> {
+    if (this.brainBusy) return;
+    this.brainBusy = true;
+    this.setBrainMsg("", false);
+    this.renderBrain();
+    try {
+      this.brainInfo = await window.lemo.hostBrainSelect(null);
+      this.brainPickDirty = false;
+      this.setBrainMsg("El portátil vuelve a seguir al proveedor de este PC.", false);
+    } catch (err) {
+      this.setBrainMsg(hostErrorText(err), true);
+    } finally {
+      this.brainBusy = false;
+      this.renderBrain();
+    }
+  }
+
+  /** Copia al portátil, una a una, las claves de este PC que el portátil aún no tiene. */
+  private async copyAllBrainKeys(ids: ProviderId[]): Promise<void> {
+    if (this.brainBusy) return;
+    this.brainBusy = true;
+    this.setBrainMsg("Guardando claves en el portátil…", false);
+    this.renderBrain();
+    const failed: string[] = [];
+    for (const id of ids) {
+      try {
+        this.brainInfo = await window.lemo.hostBrainUseApiKey(id);
+      } catch {
+        failed.push(providerLabel(id));
+      }
+    }
+    this.brainBusy = false;
+    this.setBrainMsg(failed.length
+      ? "No pude guardar: " + failed.join(", ") + "."
+      : "Claves guardadas. El portátil y el móvil ya pueden usar esos proveedores.", failed.length > 0);
+    this.renderBrain();
   }
 
   /** Inicia sesión con ChatGPT en el navegador para el cerebro del host (cancelable). */
@@ -2663,7 +3278,7 @@ export class SettingsPanel {
       const status = await window.lemo.hostBrainConnectChatGPT();
       if (seq !== this.brainSeq) return;
       this.brainInfo = status;
-      this.setBrainMsg("Listo: el portátil usa tu cuenta de ChatGPT.", false);
+      this.setBrainMsg("Sesión de ChatGPT guardada en el portátil.", false);
     } catch (err) {
       if (seq !== this.brainSeq) return;
       this.setBrainMsg(hostErrorText(err), true);
@@ -2684,15 +3299,14 @@ export class SettingsPanel {
   }
 
   /** Usa en el cerebro la clave de API que este PC tiene para el proveedor elegido. */
-  private async useBrainKey(): Promise<void> {
-    const provider = this.state?.provider;
+  private async useBrainKey(provider: ProviderId): Promise<void> {
     if (this.brainBusy || !provider) return;
     this.brainBusy = true;
     this.setBrainMsg("", false);
     this.renderBrain();
     try {
       this.brainInfo = await window.lemo.hostBrainUseApiKey(provider);
-      this.setBrainMsg("Listo: el portátil usa tu clave.", false);
+      this.setBrainMsg("Clave de " + providerLabel(provider) + " guardada en el portátil.", false);
     } catch (err) {
       this.setBrainMsg(hostErrorText(err), true);
     } finally {
@@ -2702,17 +3316,17 @@ export class SettingsPanel {
   }
 
   /** Primer clic: pide confirmación. Segundo clic dentro del aviso: desconecta. */
-  private onBrainDisconnectClick(): void {
-    if (!this.brainArmed) {
-      this.armBrainDisconnect();
+  private onBrainDisconnectClick(provider: ProviderId): void {
+    if (this.brainArmed !== provider) {
+      this.armBrainDisconnect(provider);
       return;
     }
     this.disarmBrainDisconnect();
-    void this.disconnectBrain();
+    void this.disconnectBrain(provider);
   }
 
-  private armBrainDisconnect(): void {
-    this.brainArmed = true;
+  private armBrainDisconnect(provider: ProviderId): void {
+    this.brainArmed = provider;
     if (this.brainArmTimer !== null) window.clearTimeout(this.brainArmTimer);
     this.brainArmTimer = window.setTimeout(() => this.disarmBrainDisconnect(), HOST_FORGET_MS);
     this.renderBrain();
@@ -2722,18 +3336,18 @@ export class SettingsPanel {
     if (this.brainArmTimer !== null) window.clearTimeout(this.brainArmTimer);
     this.brainArmTimer = null;
     if (!this.brainArmed) return;
-    this.brainArmed = false;
+    this.brainArmed = null;
     this.renderBrain();
   }
 
-  private async disconnectBrain(): Promise<void> {
+  private async disconnectBrain(provider: ProviderId): Promise<void> {
     if (this.brainBusy) return;
     this.brainBusy = true;
     this.setBrainMsg("", false);
     this.renderBrain();
     try {
-      this.brainInfo = await window.lemo.hostBrainDisconnect();
-      this.setBrainMsg("Cerebro desconectado.", false);
+      this.brainInfo = await window.lemo.hostBrainDisconnect(this.brainInfo?.connectedProviders ? provider : undefined);
+      this.setBrainMsg("Desconectado del portátil · " + providerLabel(provider), false);
     } catch (err) {
       this.setBrainMsg(hostErrorText(err), true);
     } finally {
@@ -2895,13 +3509,22 @@ export class SettingsPanel {
     for (const p of PROVIDERS) {
       const d = this.drafts[p.id];
       const o = s.providers[p.id];
-      const changed = d.model !== o.model || d.baseUrl !== o.baseUrl || d.vision !== o.vision;
+      const changed = d.model !== o.model || d.baseUrl !== o.baseUrl || d.vision !== o.vision ||
+        d.reasoningEffort !== o.reasoningEffort || d.reasoningEfforts?.join() !== o.reasoningEfforts?.join();
       if (p.id === this.selected || changed) providers[p.id] = { ...d };
     }
 
     const patch: SettingsPatch = {
       provider: this.selected,
       providers,
+      autoModel: this.autoModel.checked,
+      hostAutoModel: this.hostAutoModel.checked,
+      quotaBackups: this.backupIds(this.quotaBackups),
+      hostQuotaBackups: this.backupIds(this.hostQuotaBackups),
+      stepAccess: this.stepAccess.value as PublicSettings["stepAccess"],
+      hostStepAccess: this.hostStepAccess.value as PublicSettings["hostStepAccess"],
+      providerRouting: this.providerRouting.value as PublicSettings["providerRouting"],
+      hostProviderRouting: this.hostProviderRouting.value as PublicSettings["hostProviderRouting"],
       effort: toEffort(this.effortSelect.value),
       hotkey,
       stopHotkey,
@@ -2917,7 +3540,10 @@ export class SettingsPanel {
       memory: this.memoryInput.checked,
       saveHistory: this.historyInput.checked,
       hostAlerts: this.hostAlertsInput.checked,
+      acceptHostTasks: this.hostTasksInput.checked,
       showInCaptures: this.showInCapturesInput.checked,
+      chatWidth: Math.round(Number(this.chatWidthInput.value)),
+      chatHeight: Math.round(Number(this.chatHeightInput.value)),
       webSearch: this.webSearchInput.checked,
       // Sin host emparejado la radio "host" está deshabilitada: se guarda "local".
       storageTarget: this.storageHostInput.checked && !this.storageHostInput.disabled ? "host" : "local",

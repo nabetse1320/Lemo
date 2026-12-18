@@ -1,6 +1,6 @@
 // Contrato compartido entre main, preload y renderer. No importar electron aquí.
 
-import type { BrainStatus, PairCodeResponse, ScheduledTask, TaskPatch, TaskRunsResponse, TasksResponse } from "./host-protocol";
+import type { BrainModel, BrainStatus, PairCodeResponse, ScheduledTask, TaskPatch, TaskRunsResponse, TasksResponse } from "./host-protocol";
 import type { FaceExpression } from "./expressions";
 
 export type CharacterState =
@@ -12,6 +12,9 @@ export type CharacterState =
   | "error";
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+export const MODEL_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ModelEffort = (typeof MODEL_EFFORTS)[number];
+export type ModelEffortChoice = ModelEffort | "auto";
 
 // ---------------------------------------------------------------------------
 // Proveedores
@@ -23,9 +26,11 @@ export type ProviderId =
   | "openrouter"
   | "deepseek"
   | "opencode"
+  | "opencodego"
   | "gemini"
   | "xai"
   | "ollama"
+  | "basalt"
   | "custom";
 
 /**
@@ -43,6 +48,7 @@ export type EffortStyle =
   | "anthropic" // output_config.effort
   | "openai" // reasoning_effort (chat) / reasoning.effort (responses): low|medium|high
   | "deepseek" // reasoning_effort: low|high|max
+  | "basalt" // Qwen4: low|high|xhigh
   | "openrouter" // reasoning: { effort: low|medium|high }
   | "none"; // no se envía
 
@@ -142,6 +148,19 @@ export const PROVIDERS: readonly ProviderInfo[] = [
     note: "Solo modelos que usan Chat Completions.",
   },
   {
+    id: "opencodego",
+    label: "OpenCode Go",
+    engine: "chat",
+    auth: ["apikey"],
+    // Chat Completions de la suscripción Go (la consola traduce también los modelos de otras APIs).
+    baseUrl: "https://opencode.ai/inference/go/openai/v1",
+    defaultModel: "deepseek-v4.1-flash",
+    visionDefault: true,
+    effortStyle: "none",
+    keyUrl: "https://opencode.ai/console/api",
+    note: "Suscripción mensual de OpenCode Go (una clave de Zen no sirve). Kimi, GLM, DeepSeek, Qwen, MiniMax y más con la misma clave.",
+  },
+  {
     id: "gemini",
     label: "Google Gemini",
     engine: "chat",
@@ -174,6 +193,16 @@ export const PROVIDERS: readonly ProviderInfo[] = [
     visionDefault: false,
     effortStyle: "none",
     note: "Modelos en tu propio equipo. Para ver la pantalla usa uno con visión (p. ej. qwen-vl) y activa «Puede ver la pantalla».",
+  },
+  {
+    id: "basalt",
+    label: "Basalt (local)",
+    engine: "chat",
+    auth: ["none"],
+    baseUrl: "http://127.0.0.1:8080/v1",
+    defaultModel: "qwen4",
+    visionDefault: true,
+    effortStyle: "basalt",
   },
   {
     id: "custom",
@@ -219,11 +248,52 @@ export interface ModelListDraft {
 /** Ajustes por proveedor (no secretos). */
 export interface ProviderConfig {
   model: string;
-  /** Solo se usa en ollama/custom (en el resto manda ProviderInfo.baseUrl). */
+  /** Solo se usa en ollama/basalt/custom (en el resto manda ProviderInfo.baseUrl). */
   baseUrl: string;
   /** El modelo acepta imágenes: Lemo puede ver y controlar la pantalla. */
   vision: boolean;
+  /** Capacidades y selección del modelo de esta conexión. */
+  reasoningEfforts?: ModelEffort[];
+  reasoningEffort?: ModelEffortChoice;
 }
+
+export function isQwen4Model(model: string): boolean {
+  return /^(?:qwen\/)?qwen4(?:$|[-_:])/i.test(model.trim());
+}
+
+/** Reconoce Qwen4 en la API local de Basalt para las conexiones guardadas como «Otro». */
+export function providerEffortStyle(id: ProviderId, config: Pick<ProviderConfig, "model" | "baseUrl">): EffortStyle {
+  if (id === "custom" && isQwen4Model(config.model)) {
+    try {
+      const url = new URL(normalizeApiBaseUrl(config.baseUrl));
+      const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+      if (loopback && url.protocol === "http:" && url.port === "8080" && url.pathname === "/v1") {
+        return "basalt";
+      }
+    } catch {
+      // La URL todavía puede estar incompleta en el formulario.
+    }
+  }
+  return getProvider(id).effortStyle;
+}
+
+export function modelEffortLevels(id: ProviderId, config: ProviderConfig): readonly ModelEffort[] | undefined {
+  if (config.reasoningEfforts !== undefined) return config.reasoningEfforts;
+  if (providerEffortStyle(id, config) === "basalt" && isQwen4Model(config.model)) {
+    return ["none", "low", "high", "xhigh"];
+  }
+  return undefined;
+}
+
+export function modelEffortChoice(levels: readonly ModelEffort[], preferred: ModelEffortChoice): ModelEffortChoice {
+  if (preferred === "auto" || levels.includes(preferred)) return preferred;
+  // Los ajustes previos al selector por modelo podían usar estos dos alias.
+  if (preferred === "medium" && levels.includes("high")) return "high";
+  if (preferred === "max" && levels.includes("xhigh")) return "xhigh";
+  return "auto";
+}
+
+export type ProviderRouting = "primary" | "local" | "cost";
 
 export interface Settings {
   provider: ProviderId;
@@ -235,6 +305,11 @@ export interface Settings {
   stopHotkey: string;
   /** Minutos sin uso antes de esconderse. 0 = nunca. */
   idleMinutes: number;
+  /**
+   * Tope de la ventana de contexto en tokens (0 = el máximo del modelo). Nunca pasa del máximo del
+   * modelo: con un tope menor Lemo resume antes y cada petición cuesta menos.
+   */
+  contextLimit: number;
   /** Leer en voz alta las respuestas (speechSynthesis). */
   voice: boolean;
   /** Nombre de la voz del sistema (SpeechSynthesisVoice.name). "" = automática (la primera en español). */
@@ -287,11 +362,28 @@ export interface Settings {
    */
   vncViewerPath: string;
   /** Permitir que Lemo busque en internet (ver webSearchMode). Se aplica desde la próxima conversación. */
+  quotaBackups: ProviderId[];
+  hostQuotaBackups: ProviderId[];
+  stepAccess: "off" | "same" | "all";
+  hostStepAccess: "off" | "same" | "all";
+  providerRouting: ProviderRouting;
+  hostProviderRouting: ProviderRouting;
+  autoModel: boolean;
+  hostAutoModel: boolean;
   webSearch: boolean;
   /** Avisos del portátil en Windows: recordatorios, avisos de tareas y peticiones de permiso o ayuda de las conversaciones del portátil. */
   hostAlerts: boolean;
+  /**
+   * El Lemo del portátil puede encargarle tareas a este PC (herramienta ask_pc), p. ej. cuando le pides algo
+   * desde el móvil. Apagado por defecto: lo enciende el usuario.
+   */
+  acceptHostTasks: boolean;
   /** Mostrar la ventana de Lemo en capturas y grabaciones de pantalla. Por defecto se oculta (la IA nunca se ve a sí misma). */
   showInCaptures: boolean;
+  /** Ancho del panel de chat en px (CHAT_SIZE_LIMITS.width). */
+  chatWidth: number;
+  /** Alto máximo del panel de chat en px (CHAT_SIZE_LIMITS.height). */
+  chatHeight: number;
 }
 
 /**
@@ -308,6 +400,12 @@ export function webSearchMode(provider: ProviderId): "native" | "tavily" {
 
 /** Un mensaje de una conversación guardada. Solo texto: nunca capturas de pantalla. */
 /** Límites de los ajustes de voz (los valores fuera de rango se ajustan al más cercano). */
+/** Tamaños que admite el panel de chat (Ajustes → General → Tamaño del chat). */
+export const CHAT_SIZE_LIMITS = {
+  width: { min: 300, max: 720, step: 10 },
+  height: { min: 320, max: 900, step: 10 },
+} as const;
+
 export const VOICE_LIMITS = {
   rate: { min: 0.5, max: 2, step: 0.1 },
   pitch: { min: 0.5, max: 1.5, step: 0.1 },
@@ -380,6 +478,11 @@ export interface SendOptions {
    * breve y hablado (sin Markdown ni listas). El texto guardado y mostrado es el del usuario, sin la indicación.
    */
   voiceCall?: boolean;
+  /**
+   * Id de la burbuja en el chat. Si Lemo está trabajando, el mensaje queda en cola y le llega en su
+   * siguiente paso; main avisa con interjection_read (ya lo leyó) o interjection_dropped (se detuvo antes).
+   */
+  id?: string;
 }
 
 export interface SessionTurn {
@@ -388,6 +491,9 @@ export interface SessionTurn {
   /** Milisegundos desde epoch. */
   at: number;
 }
+
+/** El panel flotante muestra una parte del historial. El buscador usa la conversación completa. */
+export const SESSION_PREVIEW_MESSAGES = 60;
 
 /** Datos de una conversación guardada para la lista del historial. */
 export interface SessionSummary {
@@ -402,6 +508,51 @@ export interface SessionSummary {
   /** Proveedor y modelo con los que se habló por última vez. */
   provider: ProviderId;
   model: string;
+  /**
+   * Tokens gastados por proveedor en esta conversación, acumulados tras cada tarea (solo si la API
+   * reportó uso). Si una tarea usó varios proveedores, aparece uno por cada uno.
+   */
+  tokenUsage?: SessionTokenUsage[];
+}
+
+/** Gasto de tokens de un proveedor en una conversación (acumulado por tarea). */
+export interface SessionTokenUsage {
+  provider: ProviderId;
+  /** El modelo que usó este proveedor por última vez en la conversación. */
+  model: string;
+  /** Tokens leídos o escritos en la caché del proveedor. */
+  cache: number;
+  /** Tokens de entrada (sin los que vinieron de la caché). */
+  input: number;
+  /** Tokens generados en las respuestas. */
+  output: number;
+}
+
+/** Conserva solo las entradas válidas del gasto de tokens; undefined si no queda ninguna. */
+export function sanitizeTokenUsage(value: unknown): SessionTokenUsage[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: SessionTokenUsage[] = [];
+  for (const raw of value) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const o = raw as Record<string, unknown>;
+    const found = PROVIDERS.find((p) => p.id === o.provider);
+    if (!found) continue;
+    const nums = [o.cache, o.input, o.output];
+    if (!nums.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)) continue;
+    out.push({
+      provider: found.id,
+      model: typeof o.model === "string" ? o.model.slice(0, 200) : "",
+      cache: Math.round(o.cache as number),
+      input: Math.round(o.input as number),
+      output: Math.round(o.output as number),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
+/** Total de tokens gastados entre todos los proveedores (caché + entrada + salida). */
+export function tokenUsageTotal(list: readonly SessionTokenUsage[] | undefined): number {
+  return (list ?? []).reduce((sum, u) => sum + u.cache + u.input + u.output, 0);
 }
 
 /** Una conversación guardada completa. */
@@ -442,6 +593,7 @@ export const DEFAULT_SETTINGS: Settings = {
   hotkey: "CommandOrControl+Shift+Space",
   stopHotkey: "CommandOrControl+Shift+Backspace",
   idleMinutes: 5,
+  contextLimit: 0,
   voice: false,
   voiceName: "",
   voiceRate: 1,
@@ -457,9 +609,20 @@ export const DEFAULT_SETTINGS: Settings = {
   handsApprovalHost: "standard",
   screenDefault: "host",
   vncViewerPath: "",
+  quotaBackups: [],
+  hostQuotaBackups: [],
+  stepAccess: "same",
+  hostStepAccess: "same",
+  providerRouting: "cost",
+  hostProviderRouting: "cost",
+  autoModel: true,
+  hostAutoModel: true,
   webSearch: false,
   hostAlerts: true,
+  acceptHostTasks: false,
   showInCaptures: false,
+  chatWidth: 360,
+  chatHeight: 410,
 };
 
 /** Estado de acceso de un proveedor visible para la UI (nunca incluye secretos). */
@@ -477,6 +640,12 @@ export interface ProviderAuthState {
 }
 
 /** Lo que ve el renderer: nunca recibe claves ni tokens. */
+/** Límites del tope de contexto (Settings.contextLimit), en tokens. */
+export const CONTEXT_LIMIT_MIN = 8_000;
+export const CONTEXT_LIMIT_MAX = 10_000_000;
+/** Topes que se ofrecen en la interfaz (solo los menores que el máximo del modelo). */
+export const CONTEXT_LIMIT_CHOICES: readonly number[] = [16_000, 32_000, 64_000, 100_000, 128_000, 200_000, 256_000, 400_000, 500_000, 1_000_000];
+
 export type PublicSettings = Settings & {
   auth: Record<ProviderId, ProviderAuthState>;
   /** Hay una clave de Tavily guardada (nunca se envía la clave a la UI). */
@@ -491,8 +660,18 @@ export type HandsApprovalPc = "all" | "changes" | "none";
 export type ScreenTarget = "host" | "pc";
 export type HandsApprovalHost = "standard" | "outside" | "none";
 
+export interface SkillInfo {
+  name: string;
+  description: string;
+  triggers: string[];
+  manualOnly: boolean;
+  learned: boolean;
+}
+
 /** Opciones de una petición de permiso (ver AssistantEvent approval_request). */
 export interface ApprovalOptions {
+  choices?: string[];
+  select?: (index: number) => void;
   /** handoff: el usuario debe hacer algo en el host y avisar («Ya terminé»); espera más tiempo. */
   kind?: "handoff";
 }
@@ -552,10 +731,12 @@ export type SettingsPatch = Partial<Omit<Settings, "providers">> & {
 };
 
 export interface ModelInfo {
+  price?: { input: number; output: number; request: number };
   id: string;
   label: string;
   /** true/false si se sabe si acepta imágenes; undefined si no se sabe. */
   vision?: boolean;
+  reasoningEfforts?: ModelEffort[];
 }
 
 // ---------------------------------------------------------------------------
@@ -578,8 +759,10 @@ export interface ContextUsage {
   model: string;
   /** Tokens ocupados (suma de parts). */
   used: number;
-  /** Ventana de contexto del modelo. */
+  /** Ventana de contexto en uso: la del modelo, o el tope de Ajustes si es menor. */
   limit: number;
+  /** Ventana máxima del modelo (igual a limit si no hay tope). */
+  modelLimit?: number;
   /** false si la ventana es una aproximación (el proveedor no la dijo). */
   limitKnown: boolean;
   /** true si el total es una estimación (la API no devolvió el uso). */
@@ -596,6 +779,11 @@ export type AssistantEvent =
   | { type: "state"; state: CharacterState }
   /** Uso de contexto de la conversación tras cada respuesta del modelo (ver main/context/usage.ts). */
   | { type: "context_usage"; usage: ContextUsage }
+  /**
+   * Tokens gastados por una petición del modelo (ver providers/*). El grabador de sesiones los
+   * acumula por proveedor en la conversación. `input` no incluye los de `cache`.
+   */
+  | { type: "token_usage"; provider: ProviderId; model: string; cache: number; input: number; output: number }
   /** Fragmento de texto de la respuesta en curso. */
   | { type: "text_delta"; text: string }
   /** Nota breve de progreso entre acciones ("Abriendo el navegador..."). */
@@ -613,6 +801,13 @@ export type AssistantEvent =
    * por mostrar y leer). Sin `rest`, todo `text` es nuevo.
    */
   | { type: "message_done"; text: string; rest?: string }
+  /**
+   * Mensajes que el usuario escribió mientras Lemo trabajaba y que ya le llegaron al modelo (ids de
+   * SendOptions.id). `text`: lo que se guarda en la conversación.
+   */
+  | { type: "interjection_read"; ids: string[]; text: string }
+  /** Mensajes en cola que no llegaron a leerse porque se detuvo o reinició la conversación. */
+  | { type: "interjection_dropped"; ids: string[] }
   /** Lemo pide permiso para controlar mouse/teclado. Responder con respondApproval(id, ...). */
   /**
    * Lemo pide permiso (o pide que el usuario haga algo). kind "handoff": el usuario tiene que hacer
@@ -624,6 +819,7 @@ export type AssistantEvent =
       id: string;
       summary: string;
       kind?: "handoff";
+      choices?: string[];
       /**
        * Quién lo pide. "host": una conversación del cerebro del portátil (una tarea programada o el
        * móvil); la respuesta (respondApproval) se reenvía al portátil. Sin source, es este PC.
@@ -646,7 +842,9 @@ export type AssistantEvent =
   /** La conversación se reinició (botón o automáticamente). */
   | { type: "conversation_reset"; reason: string }
   /** Nota informativa dentro de la conversación, sin borrarla (p. ej. "Ahora hablas con …"). */
-  | { type: "notice"; text: string }
+  | { type: "notice"; text: string; verification?: boolean }
+  /** Mensaje que no escribió el usuario en este chat (un encargo del portátil): sale como suyo, con una etiqueta. */
+  | { type: "external_message"; text: string; tag: string }
   /** Cambiaron las expresiones propias de la cara (face_expressions): la lista completa. */
   | { type: "expressions"; list: FaceExpression[] }
   /** Mostrar ya esta expresión en la cara (face_expressions preview). */
@@ -655,6 +853,9 @@ export type AssistantEvent =
 
 /** Órdenes de main al renderer sobre la ventana. */
 export type WindowEvent =
+  /** Pulsador externo: el dictado se detiene al soltar o al perder conexión. */
+  | { type: "toggle_chat" }
+  | { type: "push_to_talk"; pressed: boolean; renew: boolean; expires: number }
   /** La ventana acaba de mostrarse. Si se invocó para escribir, enfoca también la entrada. */
   | { type: "appear"; focusInput: boolean }
   /** Reproducir animación de esconderse y luego llamar a lemo.hideDone(). */
@@ -742,11 +943,16 @@ export const LAYOUT = {
   defaultBottom: 24,
 } as const;
 
-/** Tamaño fijo de la ventana. */
-export const WINDOW_SIZE = {
-  width: LAYOUT.panelWidth + 2 * LAYOUT.margin,
-  height: LAYOUT.panelMaxHeight + LAYOUT.gap + LAYOUT.character + 2 * LAYOUT.margin,
-} as const;
+/** Tamaño de la ventana para un panel de chat de ese ancho y alto máximo. */
+export function windowSizeFor(panelWidth: number, panelHeight: number): { width: number; height: number } {
+  return {
+    width: panelWidth + 2 * LAYOUT.margin,
+    height: panelHeight + LAYOUT.gap + LAYOUT.character + 2 * LAYOUT.margin,
+  };
+}
+
+/** Tamaño de la ventana con el panel por defecto. */
+export const WINDOW_SIZE = windowSizeFor(LAYOUT.panelWidth, LAYOUT.panelMaxHeight);
 
 export interface WindowLayout {
   /** Esquina superior izquierda de la ventana en DIP de pantalla. */
@@ -759,6 +965,12 @@ export interface WindowLayout {
   below: boolean;
   /** true = el chat se extiende a la derecha (alineado con el borde izquierdo del personaje). */
   alignLeft: boolean;
+  /**
+   * Ancho y alto máximo del panel de chat: los de Ajustes, recortados para que la ventana quepa en
+   * la pantalla. La ventana mide windowSizeFor(panelWidth, panelHeight).
+   */
+  panelWidth: number;
+  panelHeight: number;
 }
 
 /** Región de la ventana en coordenadas locales. */
@@ -770,6 +982,18 @@ export interface OverlayRegion {
 }
 
 /** API expuesta en window.lemo por el preload. */
+export type FaceMode = "wifi" | "ble";
+export interface FaceDeviceStatus {
+  mode: FaceMode;
+  ip: string;
+  paired: boolean;
+  status: string;
+}
+export type FaceCommand =
+  | { action: "select"; mode: FaceMode }
+  | { action: "connect"; mode: FaceMode; ip?: string; key?: string }
+  | { action: "forget" };
+
 export interface LemoAPI {
   sendMessage(text: string, options?: SendOptions): void;
   /** Ruta en disco de un File elegido o arrastrado ("" si no tiene, p. ej. una imagen pegada). */
@@ -779,7 +1003,7 @@ export interface LemoAPI {
   cameraResult(id: string, result: CameraResult): void;
   stop(): void;
   newConversation(): void;
-  respondApproval(id: string, approved: boolean): void;
+  respondApproval(id: string, approved: boolean, choice?: number): void;
   getSettings(): Promise<PublicSettings>;
   saveSettings(patch: SettingsPatch): Promise<PublicSettings>;
   /** Guarda la clave de API de un proveedor. "" la borra. */
@@ -813,6 +1037,11 @@ export interface LemoAPI {
   /** Abre una URL https en el navegador (solo dominios de proveedores conocidos). */
   openExternal(url: string): void;
   /** Recuerdos de la memoria a largo plazo, del más antiguo al más reciente. */
+  listSkills(): Promise<{ items: SkillInfo[]; errors: string[]; learning: boolean }>;
+  setSkillLearning(enabled: boolean): Promise<void>;
+  previewSkill(name: string): Promise<string>;
+  openSkills(): Promise<void>;
+  createSkill(source: string): Promise<void>;
   listMemories(): Promise<MemoryItem[]>;
   /** Expresiones propias de la cara (las crea Lemo con face_expressions). */
   getExpressions(): Promise<FaceExpression[]>;
@@ -859,7 +1088,11 @@ export interface LemoAPI {
   /** Usa en el cerebro del host la clave de API que este PC tiene guardada para ese proveedor. */
   hostBrainUseApiKey(provider: ProviderId): Promise<BrainStatus>;
   /** Olvida las credenciales del cerebro del host (con ChatGPT, revoca su sesión). */
-  hostBrainDisconnect(): Promise<BrainStatus>;
+  hostBrainDisconnect(provider?: ProviderId): Promise<BrainStatus>;
+  /** Modelos de un proveedor conectado en el portátil, consultados desde el portátil. */
+  hostBrainModels(provider: ProviderId): Promise<BrainModel[]>;
+  /** Proveedor, modelo y razonamiento del portátil; null vuelve a seguir los ajustes del PC. */
+  hostBrainSelect(choice: { provider: ProviderId; model: string; effort: string } | null): Promise<BrainStatus>;
   /** Pide a Lemo Host un código para emparejar un móvil (caduca en 10 minutos). */
   hostPairPhone(): Promise<PairCodeResponse>;
   /** Tareas programadas del Lemo Host emparejado, con su hora actual. Rechaza si no hay host. */
@@ -942,11 +1175,18 @@ export interface LemoAPI {
    * cambia de lado). live = false al soltar o al restaurar: se recalcula la colocación completa.
    */
   moveCharacterTo(screenX: number, screenY: number, live: boolean): void;
+  /**
+   * Cambia el tamaño del chat arrastrando su esquina o sus bordes: main redimensiona la ventana al
+   * momento (sin ocultar el contenido) y, con done = true, lo guarda en Ajustes (chatWidth/chatHeight).
+   */
+  resizeChat(width: number, height: number, done: boolean): void;
   /** Respuesta a "relayout_prepare": el contenido ya se pintó oculto. */
   relayoutReady(): void;
   /** El renderer terminó la animación de esconderse: main oculta la ventana. */
   hideDone(): void;
   /** Pide a main que esconda a Lemo (con animación). */
+  faceState(state: CharacterState, tone: string | null): void;
+  faceDevice(command?: FaceCommand): Promise<FaceDeviceStatus>;
   requestHide(): void;
   quit(): void;
 }
@@ -1045,6 +1285,11 @@ export const IPC = {
   logout: "lemo:logout", // invoke(provider) -> PublicSettings
   listModels: "lemo:list-models", // invoke(provider, draft?) -> ModelInfo[]
   openExternal: "lemo:open-external", // send(url)
+  listSkills: "lemo:list-skills",
+  setSkillLearning: "lemo:skill-learning",
+  previewSkill: "lemo:preview-skill",
+  openSkills: "lemo:open-skills",
+  createSkill: "lemo:create-skill",
   listMemories: "lemo:list-memories", // invoke() -> MemoryItem[]
   getExpressions: "lemo:get-expressions", // invoke() -> FaceExpression[]
   deleteMemory: "lemo:delete-memory", // invoke(id) -> MemoryItem[]
@@ -1064,6 +1309,8 @@ export const IPC = {
   hostBrainConnectChatGPT: "lemo:host-brain-connect-chatgpt", // invoke() -> BrainStatus
   hostBrainUseApiKey: "lemo:host-brain-use-api-key", // invoke(provider) -> BrainStatus
   hostBrainDisconnect: "lemo:host-brain-disconnect", // invoke() -> BrainStatus
+  hostBrainModels: "lemo:host-brain-models", // invoke(provider) -> BrainModel[]
+  hostBrainSelect: "lemo:host-brain-select", // invoke(choice | null) -> BrainStatus
   hostPairPhone: "lemo:host-pair-phone", // invoke() -> PairCodeResponse
   tasksList: "lemo:tasks-list", // invoke() -> TasksResponse
   tasksUpdate: "lemo:tasks-update", // invoke(id, patch) -> ScheduledTask
@@ -1087,8 +1334,11 @@ export const IPC = {
   focusForKeyboard: "lemo:focus-for-keyboard", // send()
   setOverlayRegions: "lemo:set-overlay-regions", // send(OverlayRegion[])
   moveCharacterTo: "lemo:move-character-to", // send(screenX, screenY, live)
+  resizeChat: "lemo:resize-chat", // send(width, height, done)
   relayoutReady: "lemo:relayout-ready", // send()
   hideDone: "lemo:hide-done", // send()
+  faceState: "lemo:face-state",
+  faceDevice: "lemo:face-device",
   requestHide: "lemo:request-hide", // send()
   quit: "lemo:quit", // send()
   cameraRequest: "lemo:camera-request", // main -> renderer (CameraRequest)

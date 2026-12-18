@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Lemo</string>
+    <string name="accessibility_label">Lemo · Controlar el teléfono</string>
+    <string name="accessibility_description">Permite que Lemo toque, deslice, escriba, pulse Atrás/Inicio/Recientes y lea los elementos de la pantalla, solo cuando tú se lo pides desde Lemo flotante y apruebas el primer paso. Puedes detenerlo en cualquier momento con «Detener» y apagarlo aquí o en la app. Lemo no lee contraseñas ni guarda lo que ve.</string>
 </resources>

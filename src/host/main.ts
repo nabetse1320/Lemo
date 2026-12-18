@@ -34,7 +34,7 @@ function readBrainStatus(ctx: HostContext): BrainStatus {
   const settings = config.effectiveSettings();
   const provider = settings.provider;
   const configured = canAuthenticate(config, provider);
-  const account = chatGPTOf(config.snapshot().credentials)?.account;
+  const account = chatGPTOf(config.snapshot().connections[provider])?.account;
   return {
     configured,
     provider,
@@ -97,6 +97,7 @@ async function cmdServe(ctx: HostContext): Promise<void> {
   // Token interno del cerebro: solo lo conocen este proceso y el cerebro; no se guarda en disco.
   const internalToken = randomBytes(32).toString("base64url");
   const brain = new Brain({
+    linuxUI: process.platform === "linux" ? (key, signal) => screen.accessible(key, signal) : undefined,
     paths: ctx.paths,
     storage,
     hostName: ctx.config.hostName,
@@ -112,6 +113,7 @@ async function cmdServe(ctx: HostContext): Promise<void> {
   brain.attachScheduler(scheduler);
   const server = await startServer({ ctx, storage, devices, screen, browser, brain, internalToken });
   storage.startPurgeTimer();
+  try { brain.recoverPending(); } catch { log("No se pudo recuperar el trabajo pendiente."); }
   scheduler.start();
   const stopTrashPurge = startTrashPurge(ctx.paths);
   log(`Lemo Host «${ctx.config.hostName}» escuchando en https://0.0.0.0:${ctx.port}.`);

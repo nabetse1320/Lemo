@@ -1,7 +1,7 @@
 // Indicador de contexto del chat: un anillo junto a la caja de escribir que se llena según cuánto
 // contexto ocupa la conversación y, al pulsarlo, un panel con el desglose (como /context en Claude
 // Code): instrucciones, herramientas, mensajes, resultados de herramientas, imágenes… y lo libre.
-import type { ContextPartId, ContextUsage } from "../shared/types";
+import { CONTEXT_LIMIT_CHOICES, type ContextPartId, type ContextUsage } from "../shared/types";
 
 const LABELS: Record<ContextPartId, string> = {
   system: "Instrucciones del sistema",
@@ -60,9 +60,18 @@ export class ContextMeter {
   private readonly bar: HTMLElement;
   private readonly rows: HTMLElement;
   private readonly note: HTMLElement;
+  private readonly limitSelect: HTMLSelectElement;
   private usage: ContextUsage | null = null;
+  /** Settings.contextLimit (0 = el máximo del modelo). */
+  private limitSetting = 0;
 
-  constructor(private readonly onLayoutChange: () => void) {
+  /**
+   * onLimitChange guarda el nuevo tope (Settings.contextLimit) y lanza Error si no se pudo.
+   */
+  constructor(
+    private readonly onLayoutChange: () => void,
+    private readonly onLimitChange: (tokens: number) => Promise<void>,
+  ) {
     this.button = make("button", "mic-btn context-btn interactive");
     this.button.type = "button";
     this.button.hidden = true;
@@ -93,12 +102,26 @@ export class ContextMeter {
     const head = make("div", "context-head");
     head.append(make("span", "context-title", "Contexto"));
     this.summary = make("span", "context-summary");
-    head.append(this.summary);
+    // Cerrar desde el propio panel: con poco sitio el anillo de la caja de escribir puede quedar lejos.
+    const closeBtn = make("button", "context-close interactive");
+    closeBtn.type = "button";
+    closeBtn.title = "Cerrar";
+    closeBtn.setAttribute("aria-label", "Cerrar el contexto");
+    closeBtn.innerHTML =
+      '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+    closeBtn.addEventListener("click", () => this.close());
+    head.append(this.summary, closeBtn);
     this.bar = make("div", "context-bar");
     this.bar.setAttribute("aria-hidden", "true");
     this.rows = make("ul", "context-rows");
     this.note = make("p", "context-note");
-    this.panel.append(head, this.bar, this.rows, this.note);
+    const limitRow = make("label", "context-limit");
+    limitRow.append(make("span", "context-limit-label", "Tamaño del contexto"));
+    this.limitSelect = make("select", "context-limit-select interactive");
+    this.limitSelect.title = "Con un tope menor Lemo resume antes la conversación y cada mensaje gasta menos tokens. Nunca pasa del máximo del modelo.";
+    this.limitSelect.addEventListener("change", () => void this.changeLimit(Number(this.limitSelect.value)));
+    limitRow.append(this.limitSelect);
+    this.panel.append(head, this.bar, this.rows, limitRow, this.note);
 
     document.addEventListener(
       "keydown",
@@ -122,6 +145,14 @@ export class ContextMeter {
   /** Nuevo uso de contexto tras una respuesta del modelo. */
   set(usage: ContextUsage): void {
     this.usage = usage;
+    this.applyLimit();
+    if (!this.panel.hidden) this.render();
+    this.onLayoutChange();
+  }
+
+  private paintRing(): void {
+    const usage = this.usage;
+    if (!usage) return;
     const fraction = Math.min(1, usage.used / usage.limit);
     this.button.hidden = false;
     this.ring.setAttribute("stroke-dasharray", `${(fraction * RING_LEN).toFixed(2)} ${RING_LEN.toFixed(2)}`);
@@ -131,8 +162,62 @@ export class ContextMeter {
     const label = `Contexto: ${approx}${formatPercent(fraction)} usado (${formatTokens(usage.used)} de ${formatTokens(usage.limit)} tokens)`;
     this.button.title = label;
     this.button.setAttribute("aria-label", label);
+  }
+
+  /** Ajuste guardado del tope de contexto (al cargar o guardar Ajustes). */
+  setLimitSetting(tokens: number): void {
+    this.limitSetting = tokens > 0 ? tokens : 0;
+    if (this.usage) this.applyLimit();
     if (!this.panel.hidden) this.render();
-    this.onLayoutChange();
+  }
+
+  /** Ventana máxima del modelo de la última respuesta. */
+  private modelMax(u: ContextUsage): number {
+    return u.modelLimit ?? u.limit;
+  }
+
+  /** Recalcula la ventana en uso con el ajuste actual (sin esperar a la próxima respuesta). */
+  private applyLimit(): void {
+    const u = this.usage;
+    if (!u) return;
+    const max = this.modelMax(u);
+    const limit = this.limitSetting > 0 ? Math.min(this.limitSetting, max) : max;
+    const { modelLimit: _old, ...rest } = u;
+    this.usage = { ...rest, limit, ...(limit < max ? { modelLimit: max } : {}) };
+    this.paintRing();
+  }
+
+  private async changeLimit(tokens: number): Promise<void> {
+    const before = this.limitSetting;
+    this.limitSetting = tokens;
+    this.applyLimit();
+    this.render();
+    try {
+      await this.onLimitChange(tokens);
+    } catch {
+      this.limitSetting = before;
+      this.applyLimit();
+      this.render();
+      this.note.textContent = "No pude guardar el tamaño del contexto. Inténtalo de nuevo.";
+    }
+  }
+
+  private renderLimit(u: ContextUsage): void {
+    const max = this.modelMax(u);
+    const values = CONTEXT_LIMIT_CHOICES.filter((n) => n < max);
+    if (this.limitSetting > 0 && this.limitSetting < max && !values.includes(this.limitSetting)) {
+      values.push(this.limitSetting);
+      values.sort((a, b) => a - b);
+    }
+    const options = [make("option", "", `Máximo del modelo (${formatTokens(max)})`)];
+    options[0].value = "0";
+    for (const n of values) {
+      const opt = make("option", "", `${formatTokens(n)} tokens`);
+      opt.value = String(n);
+      options.push(opt);
+    }
+    this.limitSelect.replaceChildren(...options);
+    this.limitSelect.value = this.limitSetting > 0 && this.limitSetting < max ? String(this.limitSetting) : "0";
   }
 
   /** Conversación nueva o cargada: se oculta hasta la próxima respuesta. */
@@ -177,11 +262,13 @@ export class ContextMeter {
       segments.push(seg);
       rows.push(this.row(`ctx-${part.id}`, LABELS[part.id], part.tokens, part.tokens / u.limit, HINTS[part.id]));
     }
-    rows.push(this.row("ctx-free", "Libre", free, free / u.limit, "Espacio que queda antes de llenar la ventana del modelo"));
+    rows.push(this.row("ctx-free", "Libre", free, free / u.limit, "Espacio que queda antes de llenar la ventana"));
     this.bar.replaceChildren(...segments);
     this.rows.replaceChildren(...rows);
 
+    this.renderLimit(u);
     const notes = [`Modelo: ${u.model}.`];
+    if (u.modelLimit) notes.push(`Tope de ${formatTokens(u.limit)} de los ${formatTokens(u.modelLimit)} que admite el modelo: Lemo resume antes.`);
     if (!u.limitKnown) notes.push("El tamaño de la ventana es aproximado (el proveedor no lo indica).");
     notes.push(
       u.estimated

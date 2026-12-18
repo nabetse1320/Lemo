@@ -1,5 +1,5 @@
 import { createRecognizer, prepareWhisper, SttError, whisperModelStatus, type ListenOptions, type Recognizer } from "./stt";
-import { WHISPER_MODELS, type CharacterState, type PublicSettings, type WhisperModel } from "../shared/types";
+import { WHISPER_MODELS, type CharacterState, type PublicSettings } from "../shared/types";
 
 /**
  * Dictado por voz: se habla y el texto se añade al campo de mensaje, sin enviarlo. También aquí vive
@@ -78,8 +78,6 @@ export function reportSttError(err: unknown, ui: VoiceUi): void {
 export class SttHolder {
   private recognizer: Recognizer | null = null;
   private key = "";
-  /** Modelos de Whisper ya cargados en el Worker (la carga se hace una vez por modelo). */
-  private readonly prepared = new Set<WhisperModel>();
 
   private static keyOf(s: PublicSettings): string {
     return `${s.sttEngine}|${s.whisperModel}`;
@@ -112,7 +110,8 @@ export class SttHolder {
    */
   async ready(s: PublicSettings, onStatus: (text: string | null) => void): Promise<Recognizer> {
     const rec = this.get(s);
-    if (s.sttEngine === "whisper" && !this.prepared.has(s.whisperModel)) {
+    // El Worker puede haberse cerrado por inactividad. Si sigue caliente, ensureLoaded lo reutiliza.
+    if (s.sttEngine === "whisper") {
       const model = s.whisperModel;
       const label = WHISPER_MODELS[model].label;
       const { downloaded } = await whisperModelStatus(model);
@@ -130,7 +129,6 @@ export class SttHolder {
           if (p.phase === "download") onStatus(`Descargando Whisper (${label})…${percent(p.fraction)}`);
           else if (p.phase === "load") onStatus("Preparando Whisper…");
         });
-        this.prepared.add(model);
       } finally {
         if (slow !== undefined) window.clearTimeout(slow);
         onStatus(null);
@@ -160,6 +158,14 @@ export class Dictation {
   private stopping = false;
   private emptyStreak = 0;
   private recognizer: Recognizer | null = null;
+  /** Indica si la sesión fue iniciada por el pulsador externo. */
+  private pushToTalkOwned = false;
+  private holdTimeout?: number;
+  renewHold(): void {
+    if (!this.pushToTalkOwned) return;
+    window.clearTimeout(this.holdTimeout);
+    this.holdTimeout = window.setTimeout(() => this.pushToTalkStop(), 1800);
+  }
   /** Sesión vigente: cambia al parar o abortar, para descartar resultados viejos. */
   private session = 0;
 
@@ -173,6 +179,21 @@ export class Dictation {
   toggle(): void {
     if (this.active) this.requestStop();
     else void this.start();
+  }
+
+  /** Inicia el dictado solo si no hay otra sesión de dictado activa. */
+  pushToTalkStart(): void {
+    if (this.active || !this.deps.settings()) return;
+    this.pushToTalkOwned = true;
+    this.renewHold();
+    void this.start();
+  }
+
+  /** Al soltar, detiene únicamente el dictado iniciado por el pulsador. */
+  pushToTalkStop(): void {
+    if (!this.pushToTalkOwned) return;
+    this.pushToTalkOwned = false;
+    if (this.active) this.requestStop();
   }
 
   /** Cierra el dictado: la frase en curso se transcribe y se añade. */
@@ -216,7 +237,7 @@ export class Dictation {
 
   private async listenLoop(id: number, rec: Recognizer): Promise<void> {
     let busyRetries = 0;
-    while (this.session === id && this.active) {
+    while (this.session === id && this.active && !this.stopping) {
       this.deps.ui.setPlaceholder("Te escucho…");
       let text: string;
       try {
@@ -243,7 +264,7 @@ export class Dictation {
       if (this.session !== id) return;
       if (text === "") {
         // Dos silencios seguidos (o parar sin haber hablado) terminan el dictado.
-        if (this.stopping || ++this.emptyStreak >= 2) break;
+        if (this.stopping || (!this.pushToTalkOwned && ++this.emptyStreak >= 2)) break;
         continue;
       }
       this.emptyStreak = 0;
@@ -272,6 +293,8 @@ export class Dictation {
   }
 
   private end(): void {
+    window.clearTimeout(this.holdTimeout);
+    this.pushToTalkOwned = false;
     this.session++;
     this.active = false;
     this.stopping = false;

@@ -5,7 +5,11 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_SETTINGS,
+  MODEL_EFFORTS,
   VOICE_LIMITS,
+  CHAT_SIZE_LIMITS,
+  CONTEXT_LIMIT_MAX,
+  CONTEXT_LIMIT_MIN,
   STT_ENGINES,
   WHISPER_MODELS,
   type SttEngine,
@@ -55,10 +59,22 @@ function parseIdle(value: unknown): number {
   return Math.min(MAX_IDLE_MINUTES, Math.max(0, value));
 }
 
+/** Tope de contexto: 0 (automático) o entre CONTEXT_LIMIT_MIN y CONTEXT_LIMIT_MAX tokens. */
+function parseContextLimit(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new Error("Ajuste no válido: contextLimit");
+  if (value <= 0) return 0;
+  return Math.round(Math.min(CONTEXT_LIMIT_MAX, Math.max(CONTEXT_LIMIT_MIN, value)));
+}
+
 /** Número dentro de [min, max] (se ajusta al límite más cercano), redondeado a una décima. */
 function parseRange(key: string, value: unknown, limits: { min: number; max: number }): number {
   if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`Ajuste no válido: ${key}`);
   return Math.round(Math.min(limits.max, Math.max(limits.min, value)) * 10) / 10;
+}
+
+function parseInteger(key: string, value: unknown, limits: { min: number; max: number }): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`Ajuste no válido: ${key}`);
+  return Math.round(Math.min(limits.max, Math.max(limits.min, value)));
 }
 
 function parseBool(key: string, value: unknown): boolean {
@@ -95,7 +111,7 @@ function attempt(strict: boolean, fn: () => void): void {
 function cloneSettings(s: Settings): Settings {
   const providers = {} as Record<ProviderId, ProviderConfig>;
   for (const p of PROVIDERS) providers[p.id] = { ...s.providers[p.id] };
-  return { ...s, providers };
+  return { ...s, providers, quotaBackups:[...s.quotaBackups], hostQuotaBackups:[...s.hostQuotaBackups] };
 }
 
 function applyProviderFields(config: ProviderConfig, fields: Raw, strict: boolean): ProviderConfig {
@@ -114,10 +130,25 @@ function applyProviderFields(config: ProviderConfig, fields: Raw, strict: boolea
         case "vision":
           next.vision = parseBool("vision", value);
           break;
+        case "reasoningEfforts": {
+          if (!Array.isArray(value)) throw new Error("Niveles de esfuerzo no válidos.");
+          next.reasoningEfforts = MODEL_EFFORTS.filter((level) => value.includes(level));
+          break;
+        }
+        case "reasoningEffort": {
+          const level = MODEL_EFFORTS.find((item) => item === value);
+          if (value !== "auto" && !level) throw new Error("Nivel de esfuerzo no válido.");
+          next.reasoningEffort = level ?? "auto";
+          break;
+        }
         default:
           break;
       }
     });
+  }
+  if (next.model !== config.model || next.baseUrl !== config.baseUrl) {
+    if (fields.reasoningEfforts === undefined) delete next.reasoningEfforts;
+    if (fields.reasoningEffort === undefined) delete next.reasoningEffort;
   }
   return next;
 }
@@ -154,6 +185,9 @@ function applyKey(s: Settings, key: string, value: unknown, strict: boolean): vo
       break;
     case "idleMinutes":
       s.idleMinutes = parseIdle(value);
+      break;
+    case "contextLimit":
+      s.contextLimit = parseContextLimit(value);
       break;
     case "voice":
       s.voice = parseBool(key, value);
@@ -208,14 +242,42 @@ function applyKey(s: Settings, key: string, value: unknown, strict: boolean): vo
       if (value !== "local" && value !== "host") throw new Error("Ajuste no válido: storageTarget");
       s.storageTarget = value;
       break;
+    case "quotaBackups":
+    case "hostQuotaBackups":
+      if (!Array.isArray(value) || value.length > PROVIDERS.length) throw new Error("Lista de respaldos no válida.");
+      s[key] = [...new Set(value.map(parseProviderId))];
+      break;
+    case "stepAccess":
+    case "hostStepAccess":
+      if (value !== "off" && value !== "same" && value !== "all") throw new Error("Permiso de delegación no válido.");
+      s[key] = value;
+      break;
+    case "providerRouting":
+    case "hostProviderRouting":
+      if (value !== "primary" && value !== "local" && value !== "cost") throw new Error("Selección de proveedores no válida.");
+      s[key] = value;
+      break;
+    case "autoModel":
+    case "hostAutoModel":
+      s[key] = parseBool(key, value);
+      break;
     case "webSearch":
       s.webSearch = parseBool(key, value);
       break;
     case "hostAlerts":
       s.hostAlerts = parseBool(key, value);
       break;
+    case "acceptHostTasks":
+      s.acceptHostTasks = parseBool(key, value);
+      break;
     case "showInCaptures":
       s.showInCaptures = parseBool(key, value);
+      break;
+    case "chatWidth":
+      s.chatWidth = parseInteger(key, value, CHAT_SIZE_LIMITS.width);
+      break;
+    case "chatHeight":
+      s.chatHeight = parseInteger(key, value, CHAT_SIZE_LIMITS.height);
       break;
     case "vncViewerPath":
       if (typeof value !== "string" || value.length > 1024) throw new Error("Ajuste no válido: vncViewerPath");
@@ -345,6 +407,7 @@ export class SettingsStore {
       hotkey: s.hotkey,
       stopHotkey: s.stopHotkey,
       idleMinutes: s.idleMinutes,
+      contextLimit: s.contextLimit,
       voice: s.voice,
       voiceName: s.voiceName,
       voiceRate: s.voiceRate,
@@ -360,9 +423,20 @@ export class SettingsStore {
       handsApprovalPc: s.handsApprovalPc,
       handsApprovalHost: s.handsApprovalHost,
       vncViewerPath: s.vncViewerPath,
+      quotaBackups: s.quotaBackups,
+      hostQuotaBackups: s.hostQuotaBackups,
+      stepAccess: s.stepAccess,
+      hostStepAccess: s.hostStepAccess,
+      providerRouting: s.providerRouting,
+      hostProviderRouting: s.hostProviderRouting,
+      autoModel: s.autoModel,
+      hostAutoModel: s.hostAutoModel,
       webSearch: s.webSearch,
       hostAlerts: s.hostAlerts,
+      acceptHostTasks: s.acceptHostTasks,
       showInCaptures: s.showInCaptures,
+      chatWidth: s.chatWidth,
+      chatHeight: s.chatHeight,
     };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;

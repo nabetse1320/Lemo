@@ -1,18 +1,9 @@
 // Utilidades comunes para convertir una conversación guardada en historial de los motores.
 import type { SessionTurn } from "../../shared/types";
 
-/** Mensajes más recientes que se envían al modelo al reabrir una conversación. */
-export const MAX_SEED_TURNS = 40;
-/** Límite aproximado de caracteres del historial que se envía al modelo. */
-export const MAX_SEED_CHARS = 60_000;
-
 /**
- * Prepara los mensajes guardados para usarlos como historial de un motor:
- * - quita los vacíos y une los consecutivos del mismo rol (con una línea en blanco);
- * - se queda con los más recientes (MAX_SEED_TURNS y MAX_SEED_CHARS);
- * - empieza siempre por un mensaje del usuario y termina siempre en uno del asistente
- *   (un mensaje del usuario sin respuesta al final se descarta).
- * Devuelve [] si no queda ningún par usuario/asistente.
+ * Prepara el texto pendiente y los turnos conservados. El motor resume según su ventana
+ * real al recibir la siguiente petición, sin perder antes el inicio de una tarea larga.
  */
 export function normalizeTurns(turns: readonly SessionTurn[]): SessionTurn[] {
   const merged: SessionTurn[] = [];
@@ -28,18 +19,9 @@ export function normalizeTurns(turns: readonly SessionTurn[]): SessionTurn[] {
     }
   }
 
-  let kept = merged.slice(-MAX_SEED_TURNS);
-  let chars = 0;
-  let start = kept.length;
-  while (start > 0 && chars + kept[start - 1].text.length <= MAX_SEED_CHARS) {
-    start--;
-    chars += kept[start].text.length;
-  }
-  kept = kept.slice(start);
-
-  while (kept.length > 0 && kept[0].role !== "user") kept.shift();
-  while (kept.length > 0 && kept[kept.length - 1].role !== "assistant") kept.pop();
-  return kept;
+  if (merged[0]?.role === "assistant") merged.shift();
+  // Una sesión interrumpida puede terminar con la petición que aún falta resolver.
+  return merged;
 }
 
 /** Título de una conversación a partir del primer mensaje del usuario. */

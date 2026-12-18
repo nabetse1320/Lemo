@@ -12,6 +12,8 @@ export type Machine = "host" | "pc";
 
 /** Resultado de una llamada, listo para el tool_result. Nunca lleva imágenes. */
 export interface HandsCallResult {
+  version?:string;
+  reused?:boolean;
   /** Texto para el modelo (ya recortado a un tamaño razonable). */
   text: string;
   isError: boolean;
@@ -53,6 +55,7 @@ export interface HandsDeps {
  *   No cuentan para el "approved" ni el "failed" del computer use, ni ponen la ventana en modo trabajo.
  */
 export interface IHands {
+  clearResults?():void;
   /** settings.handsTools. */
   isEnabled(): boolean;
   /**

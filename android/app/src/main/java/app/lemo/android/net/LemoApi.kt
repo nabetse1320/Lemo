@@ -5,6 +5,7 @@ import app.lemo.android.protocol.AgentSendResponse
 import app.lemo.android.protocol.AgentUploadResponse
 import app.lemo.android.protocol.AgentSessionsResponse
 import app.lemo.android.protocol.BrainStatus
+import app.lemo.android.protocol.BrainModels
 import app.lemo.android.protocol.ErrorResponse
 import app.lemo.android.protocol.LemoJson
 import app.lemo.android.protocol.PairRequest
@@ -87,6 +88,32 @@ object LemoApi {
     /** IPv4 actuales del portátil (GET /v1/addresses). Los hosts antiguos responden 404. */
     suspend fun addresses(c: LemoConnection): AddressesResponse =
         decode(c, Request.Builder().get().url(c.baseUrl + "/v1/addresses"), AddressesResponse.serializer())
+
+    suspend fun brainModels(c: LemoConnection, provider: String): BrainModels {
+        val payload = buildJsonObject { put("provider", provider) }
+        return decode(c, Request.Builder().url(c.baseUrl + "/v1/brain/models")
+            .post(payload.toString().toRequestBody(jsonType)), BrainModels.serializer())
+    }
+
+    suspend fun selectBrain(c: LemoConnection, provider: String?, model: String, effort: String): BrainStatus {
+        val payload = buildJsonObject {
+            if (provider == null) put("reset", true)
+            else {
+                put("provider", provider)
+                put("model", model)
+                put("effort", effort)
+            }
+        }
+        return decode(c, Request.Builder().url(c.baseUrl + "/v1/brain/selection")
+            .put(payload.toString().toRequestBody(jsonType)), BrainStatus.serializer())
+    }
+
+    /** Tope de contexto del portátil (0 = el máximo del modelo). */
+    suspend fun setBrainContextLimit(c: LemoConnection, tokens: Long): BrainStatus {
+        val payload = buildJsonObject { put("contextLimit", tokens) }
+        return decode(c, Request.Builder().url(c.baseUrl + "/v1/brain/settings")
+            .put(payload.toString().toRequestBody(jsonType)), BrainStatus.serializer())
+    }
 
     suspend fun brainStatus(c: LemoConnection): BrainStatus =
         decode(c, Request.Builder().get().url(c.baseUrl + "/v1/brain/status"), BrainStatus.serializer())
@@ -172,12 +199,47 @@ object LemoApi {
         execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/stop").post(payload.toRequestBody(jsonType)))
     }
 
-    suspend fun respondApproval(c: LemoConnection, id: String, allow: Boolean) {
+    suspend fun respondApproval(c: LemoConnection, id: String, allow: Boolean, choice: Int? = null) {
         val payload = buildJsonObject {
             put("id", id)
             put("allow", allow)
+            if (choice != null) put("choice", choice)
         }.toString()
         execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/approval").post(payload.toRequestBody(jsonType)))
+    }
+
+    // ---------- Teléfono (herramienta phone del cerebro) ----------
+
+    /** Dice al cerebro qué ha encendido el usuario (ver/controlar) y el tamaño de las capturas. */
+    suspend fun phoneStatus(c: LemoConnection, see: Boolean, control: Boolean, width: Int, height: Int, device: String) {
+        val payload = buildJsonObject {
+            put("see", see)
+            put("control", control)
+            put("width", width)
+            put("height", height)
+            if (device.isNotBlank()) put("device", device)
+        }.toString()
+        try {
+            execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/phone/status").post(payload.toRequestBody(jsonType)))
+        } catch (e: LemoException) {
+            if (e.status == 404 || e.status == 405) throw LemoException("Actualiza Lemo Host en el portátil para que Lemo pueda usar tu teléfono.", e.status, e.code)
+            throw e
+        }
+    }
+
+    /** Resultado de una acción del teléfono. `image`: JPEG en base64 (sin prefijo). Nunca se registra. */
+    suspend fun phoneResult(c: LemoConnection, id: String, ok: Boolean, text: String, image: String?, width: Int, height: Int) {
+        val payload = buildJsonObject {
+            put("id", id)
+            put("ok", ok)
+            put("text", text)
+            if (image != null) {
+                put("image", image)
+                put("width", width)
+                put("height", height)
+            }
+        }.toString()
+        execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/phone/result").post(payload.toRequestBody(jsonType)))
     }
 
     // ---------- Pantalla del portátil ----------

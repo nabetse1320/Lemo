@@ -4,6 +4,7 @@ import { readdir, readFile, rename } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { TOMBSTONE_TTL_MS, wins, type HostCollection, type IndexEntry } from "../shared/host-protocol";
 import type { MemoryItem, Session, SessionTurn } from "../shared/types";
+import { sanitizeTokenUsage } from "../shared/types";
 import type { HostPaths } from "./setup";
 import {
   HostError,
@@ -19,7 +20,6 @@ import {
 
 export const MAX_SESSIONS = 200;
 export const MAX_MEMORIES = 200;
-const MAX_MESSAGES = 1000;
 const MAX_TURN_TEXT = 200_000;
 const MAX_TITLE = 200;
 const MAX_FIELD = 100;
@@ -94,10 +94,10 @@ function objectOf(v: unknown, what: string): Record<string, unknown> {
   return v;
 }
 
-function checkFields(o: Record<string, unknown>, fields: readonly string[], what: string): void {
-  const extra = Object.keys(o).filter((k) => !fields.includes(k));
+function checkFields(o: Record<string, unknown>, fields: readonly string[], what: string, optional: readonly string[] = []): void {
+  const extra = Object.keys(o).filter((k) => !fields.includes(k) && !optional.includes(k));
   if (extra.length > 0) throw bad(`${what} tiene campos no permitidos: ${extra.join(", ")}.`);
-  const missing = fields.filter((k) => !(k in o));
+  const missing = fields.filter((k) => !optional.includes(k) && !(k in o));
   if (missing.length > 0) throw bad(`${what} no tiene los campos: ${missing.join(", ")}.`);
 }
 
@@ -150,18 +150,20 @@ function parseTurn(raw: unknown): SessionTurn {
 /** Valida una conversación completa. `expectedId`: id de la ruta o del nombre de archivo. */
 export function parseSession(raw: unknown, expectedId?: string): Session {
   const o = objectOf(raw, "La conversación");
-  checkFields(o, SESSION_FIELDS, "La conversación");
+  // tokenUsage es opcional (gasto de tokens por proveedor); se conserva si trae entradas válidas.
+  checkFields(o, SESSION_FIELDS, "La conversación", ["tokenUsage"]);
   const id = idOf(o.id);
   if (id === RESERVED_SESSION_ID) throw bad("El id «_tombstones» está reservado.");
   if (expectedId !== undefined && id !== expectedId) {
     throw bad("El id de la conversación no coincide con el de la ruta.");
   }
   const turns = o.messages;
-  if (!Array.isArray(turns) || turns.length > MAX_MESSAGES) {
-    throw bad(`La conversación no puede tener más de ${MAX_MESSAGES} mensajes.`);
+  if (!Array.isArray(turns)) {
+    throw bad("Los mensajes de la conversación deben ser una lista.");
   }
   const messageCount = numberOf(o.messageCount, "El número de mensajes");
   if (messageCount < 0) throw bad("El número de mensajes no puede ser negativo.");
+  const tokenUsage = sanitizeTokenUsage(o.tokenUsage);
   return {
     id,
     title: textOf(o.title, "El título", MAX_TITLE),
@@ -170,6 +172,7 @@ export function parseSession(raw: unknown, expectedId?: string): Session {
     messageCount,
     provider: textOf(o.provider, "El proveedor", MAX_FIELD) as Session["provider"],
     model: textOf(o.model, "El modelo", MAX_FIELD),
+    ...(tokenUsage ? { tokenUsage } : {}),
     messages: turns.map(parseTurn),
   };
 }

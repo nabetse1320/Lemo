@@ -201,6 +201,8 @@ function toListenResult(msg: { status?: string; text?: string; message?: string;
 export class WindowsSpeech {
   private helper: Helper | null = null;
   private busy = false;
+  private stopping = false;
+  private stopTimer?: NodeJS.Timeout;
 
   /** Escucha una frase. No arranca el auxiliar hasta que se pide (y nunca fuera de Windows). */
   async listen(): Promise<WindowsListenResult> {
@@ -209,6 +211,7 @@ export class WindowsSpeech {
     }
     if (this.busy) return { status: "error", text: "", message: BUSY_MESSAGE };
     this.busy = true;
+    this.stopping = false;
     try {
       if (!this.helper || !this.helper.alive) this.helper = new Helper(scriptPath());
       const helper = this.helper;
@@ -219,17 +222,22 @@ export class WindowsSpeech {
         helper.dispose();
         return outcome.failure;
       }
+      if (this.stopping) return { status: "cancelled", text: "" };
       return await helper.listen();
     } catch {
       return { status: "error", text: "", message: "No pude iniciar el reconocedor de voz de Windows." };
     } finally {
+      clearTimeout(this.stopTimer);
       this.busy = false;
     }
   }
 
   /** Corta la escucha en curso (listen resuelve con "cancelled"). */
   stop(): void {
+    if (!this.busy || this.stopping) return;
+    this.stopping = true;
     this.helper?.stop();
+    this.stopTimer = setTimeout(() => this.dispose(), 3000);
   }
 
   /** Cierra el auxiliar al salir de Lemo. */
