@@ -14,6 +14,7 @@ import {
   AGENT_SSE_PING_MS,
   EXEC_DEFAULT_TIMEOUT_MS,
   type AgentApprovalRequest,
+  type SecureFormSubmit,
   type AgentEnvelope,
   type AgentSessionsResponse,
   HOST_DEFAULT_PORT,
@@ -86,6 +87,7 @@ const TASKS_OLD_MESSAGE = "Tu Lemo Host no tiene tareas programadas: actualízal
 const BRAIN_STATUS_PATH = "/v1/brain/status";
 const AGENT_EVENTS_PATH = "/v1/agent/events";
 const AGENT_APPROVAL_PATH = "/v1/agent/approval";
+const AGENT_SECURE_FORM_PATH = "/v1/agent/secure-form";
 const AGENT_SESSIONS_PATH = "/v1/agent/sessions";
 const PC_STATUS_PATH = "/v1/agent/pc/status";
 const PC_RESULT_PATH = "/v1/agent/pc/result";
@@ -916,6 +918,15 @@ export class HostClient {
    * Responde un permiso pendiente del cerebro del host. HostApiError con status 404 si ya no estaba
    * pendiente (lo respondieron en otro dispositivo o caducó).
    */
+  /** Valores (o cancelación) de un formulario seguro del portátil. 404 (HostApiError) si ya no está pendiente. */
+  async submitSecureForm(req: SecureFormSubmit): Promise<void> {
+    try {
+      await this.call<unknown>("POST", AGENT_SECURE_FORM_PATH, req, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw toHostError(err, this.address);
+    }
+  }
+
   async respondAgentApproval(req: AgentApprovalRequest): Promise<void> {
     try {
       await this.call<unknown>("POST", AGENT_APPROVAL_PATH, req, BRAIN_TIMEOUT_MS);

@@ -1,6 +1,7 @@
 // Navegador del Lemo Host para los motores: la herramienta "browser" (tool.ts). Firefox vive en el
 // host emparejado; aquí solo se valida la llamada, se pide permiso para las acciones que tocan la
 // página, se envía al host y se devuelve el texto para el modelo. run() nunca lanza.
+import { hasPlaceholder, type SecretVault } from "../secure-form";
 import {
   BROWSER_ACTIONS,
   BROWSER_KEYS,
@@ -41,6 +42,11 @@ export interface HostBrowserToolDeps {
   shareFile: (file: SharedFile) => void;
   /** Para emitir remote_screen (la vista previa de la página del host). */
   emit: (e: AssistantEvent) => void;
+  /**
+   * Valores de los formularios seguros de la conversación (secure_form): type sustituye sus
+   * marcadores al escribir y los resultados no los devuelven nunca.
+   */
+  vault?: SecretVault;
 }
 
 const NO_HOST_TEXT = "No hay un Lemo Host emparejado: el navegador vive en el portátil.";
@@ -71,6 +77,14 @@ const PROMPT_SECTION = [
     "nunca escribas contraseñas ni datos de pago.",
   "- Antes de enviar, comprar, publicar o borrar algo en una web, confírmalo con el usuario.",
 ].join("\n");
+
+/** Con formularios seguros (cerebro con secure_form): los inicios de sesión los rellena Lemo con los marcadores. */
+const PROMPT_SECTION_SECURE = PROMPT_SECTION.replace(
+  /- Inicios de sesión[^\n]*/,
+  "- Inicios de sesión: pide los datos con secure_form (usuario y contraseña, o el código) y escríbelos con type usando sus " +
+    "marcadores {{secret:…}}; la contraseña, en el campo de contraseña. Para captchas o lo que solo pueda hacer el usuario, " +
+    "usa handoff con text (qué debe hacer) y espera. Nunca pidas contraseñas ni códigos en el chat ni escribas datos de pago.",
+);
 
 function str(input: Record<string, unknown>, key: string): string | undefined {
   const v = input[key];
@@ -125,7 +139,7 @@ export class HostBrowserTool implements IBrowser {
   }
 
   promptSection(): string {
-    return PROMPT_SECTION;
+    return this.deps.vault ? PROMPT_SECTION_SECURE : PROMPT_SECTION;
   }
 
   describe(input: Record<string, unknown>): string {
@@ -196,6 +210,14 @@ export class HostBrowserTool implements IBrowser {
     if (input.action === "handoff") return this.handoff(input, signal);
     const req = toRequest(input);
     if (typeof req === "string") return { text: req, isError: true };
+    // Formularios seguros: el marcador se cambia por el valor justo antes de escribirlo.
+    if (req.action === "type" && hasPlaceholder(req.text)) {
+      const resolved = this.deps.vault?.resolve(req.text);
+      if (!resolved) return { text: "No hay valores de formularios en esta conversación: pídelos con secure_form.", isError: true };
+      if (!resolved.ok) return { text: resolved.error, isError: true };
+      req.text = resolved.text;
+      if (resolved.secret) req.secret = resolved.password ? "password" : "text";
+    }
     const client = this.deps.host.getClient();
     if (!client) return { text: NO_HOST_TEXT, isError: true };
     if (signal.aborted) return { text: ABORTED_TEXT, isError: true };
@@ -229,7 +251,7 @@ export class HostBrowserTool implements IBrowser {
       return `Descargué ${d.name} (${fmtSize(d.size)}) y lo compartí en el chat.`;
     });
     if (shared.length > 0) text = [text, ...shared].join("\n");
-    return { text, isError: false };
+    return { text: this.deps.vault?.scrub(text) ?? text, isError: false };
   }
 
   /**

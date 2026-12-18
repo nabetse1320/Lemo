@@ -243,6 +243,20 @@ En el PC, **Ajustes → General → Avisos → Aceptar encargos del portátil** 
 - Los permisos y las preguntas que haga el Lemo del PC durante el encargo van a la conversación del portátil (`POST /v1/agent/pc/approval`), así que te llegan al móvil y, con los avisos encendidos, también al PC.
 - **Detener**, en el portátil o en el móvil, detiene también el encargo en el PC. Si el PC no termina en 30 minutos, se detiene solo.
 
+## Formularios seguros (usuario y contraseña sin que la IA los vea)
+
+Cuando Lemo necesita datos para escribirlos en algún sitio (iniciar sesión, un código de verificación…), usa la herramienta `secure_form` y aparece una tarjeta **Formulario seguro** con los campos. Los rellenas ahí sin tener que ir al portátil y pulsas **Enviar** (o **Cancelar**). La tienen los dos cerebros:
+
+- **Cerebro del portátil** (lo que pides desde el móvil o las tareas programadas): la tarjeta sale en el chat del móvil, en Lemo flotante y, con **Avisos del portátil** encendido, también en el chat del PC («En el portátil · …»). Se rellena en cualquiera de ellos y se cierra en los demás.
+- **Cerebro del PC**: la tarjeta sale en el chat del PC. Los valores se quedan en la memoria del PC y se olvidan al cambiar de conversación.
+
+- Lo que escribes en los campos ocultos (las contraseñas y los códigos siempre lo son) **no llega nunca al modelo**. El cerebro del portátil lo guarda solo en memoria, 30 minutos como mucho, y al modelo le da un marcador como `{{secret:ID.password}}`. Cuando el modelo escribe ese marcador, Lemo lo cambia por el valor justo en ese momento. Los campos que no son ocultos (por ejemplo el correo) sí los ve.
+- **Navegador del portátil:** una contraseña solo se escribe en un campo de contraseña de la página, y en uno de contraseña solo se escribe una contraseña del formulario. Así el modelo no puede escribirla en otro campo y leerla.
+- **Teléfono:** el valor no viaja en el flujo de eventos (que ven todos los dispositivos). El móvil lo recoge una sola vez con `POST /v1/agent/phone/secret` y solo escribe una contraseña si el campo con el foco es de contraseña. Por ADB no se escriben.
+- **Pantalla (computer type):** escribe los datos ocultos que no son contraseñas. Las contraseñas no, porque no puede comprobar que el campo sea de contraseña.
+- Los resultados de las herramientas que escriben o leen la página cambian cualquier valor oculto por su marcador. Los valores no se guardan en el historial ni en los registros. Mientras la tarjeta está abierta, Android no deja hacer capturas de la app ni de Lemo flotante, y en Windows la ventana de Lemo no sale en capturas ni grabaciones (tampoco en las que toma Lemo).
+- El host lo expone con el evento `secure_form_request` (solo la definición de los campos), `POST /v1/agent/secure-form` y `secureForms` en el estado del cerebro (`src/main/secure-form.ts`, `src/host/brain/secure-form.ts`). En el PC: `src/main/secure-form-local.ts` y la tarjeta `src/renderer/secure-form.ts`; los valores van de la ventana al proceso principal por IPC (`submitSecureForm`), o al portátil. Pruebas: `node scripts/test-secure-form.mjs`.
+
 ## Tamaño del contexto
 
 Pulsa el anillo de contexto junto a la caja de escribir. En **Tamaño del contexto** eliges un tope (16k, 32k, 64k…) o **Máximo del modelo**. La lista solo ofrece topes menores que la ventana del modelo, así que nunca pasa de ella. Con un tope menor, Lemo resume la conversación antes (al 80 % del tope) y cada mensaje gasta menos tokens. El ajuste (`contextLimit`) también se aplica al cerebro del portátil. En Android se cambia en **IA del portátil → Tamaño del contexto**.
@@ -252,6 +266,10 @@ Pulsa el anillo de contexto junto a la caja de escribir. En **Tamaño del contex
 En **Ajustes → Voz** activas la lectura en voz alta de las respuestas, eliges la voz (cualquiera de las instaladas en Windows, en español o en otros idiomas) y ajustas la velocidad y el tono, con un botón para probarla antes de guardar. El enlace "Añadir voces en Windows" abre la configuración de voz del sistema para instalar más; aparecen en Lemo al volver a abrir Ajustes.
 
 Cuando Lemo escribe algo antes de ponerse a trabajar («Reviso la carpeta…») y luego sigue («Encontré 3 archivos»), cada mensaje sale en su propia burbuja y se lee en cuanto termina, sin esperar al final de la tarea; el siguiente suena cuando acaba el anterior. En una llamada pasa igual, y «Interrumpir» calla también los mensajes que faltaban de esa respuesta.
+
+El botón del altavoz en la cabecera del chat silencia a Lemo: mientras está tachado no lee ninguna respuesta (salvo en una llamada), hasta que lo vuelvas a pulsar. Es el mismo ajuste que **Ajustes → Voz**. Si la ventana es estrecha, la cabecera recorta el proveedor y el modelo (al pasar el ratón se ven completos) y los botones siguen visibles.
+
+Mientras lee aparece una barra encima de la caja de escribir con **Saltar**, que pasa al siguiente mensaje (o calla si no hay más), y **Silenciar**, que deja de leer y apaga la lectura (se vuelve a encender en Ajustes → Voz). En Android, la misma barra sale en el chat y en Lemo flotante mientras se leen las respuestas, y cada mensaje de una respuesta va en su propia burbuja.
 
 Mientras lee, Lemo mueve la boca al ritmo de cada palabra: las voces de Windows avisan cuándo empieza cada una y la boca toma la forma de sus vocales y consonantes (abierta en la "a", redonda en la "o", cerrada en la "m"...). Si una voz no da esos avisos, la boca se mueve de forma genérica.
 
@@ -332,6 +350,7 @@ resources/
 - Solo Windows (el auxiliar de entrada usa Win32) y solo la pantalla principal.
 - Los conectores MCP y la cámara funcionan en el escritorio, no en el cerebro del portátil ni en el móvil.
 - El control del teléfono solo lo usa el cerebro del portátil (no el del PC), y solo con un teléfono a la vez (el último que avisó).
+- Con los formularios seguros, el navegador de Lemo es el Firefox del portátil (también desde el PC): en el Chrome o Edge de Windows no puede escribir contraseñas, porque solo llega a ellos por la pantalla. Una contraseña escrita en el navegador o el teléfono va a parar a la página o app donde la escribe Lemo: revisa en la tarjeta para qué sitio la pide. Durante un encargo del portátil al PC, la tarjeta del PC sale solo en el PC.
 - Los encargos al PC solo los hace el cerebro del portátil, con un PC a la vez (el último que avisó) y un encargo a la vez. El PC tiene que estar encendido, con Lemo abierto. Las apps que bloquean capturas (bancos, contenido protegido) salen en negro, y algunos juegos o vídeos no tienen elementos legibles para `ui_tree`.
 - Las tareas pueden seguir usando herramientas sin un tope fijo de pasos. Para interrumpir una tarea pulsa **Detener**. Cada paso y cada resumen pueden consumir tokens del proveedor.
 - Al llegar al 80 % del contexto, Lemo pide al modelo que organice el resumen por objetivo, restricciones, decisiones, archivos, avances, errores y próximos pasos. Conserva la petición original y los pasos recientes cuando caben. Los resúmenes pueden perder detalles.

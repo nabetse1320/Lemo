@@ -76,6 +76,10 @@ export interface IBrain {
   pcResult(raw: unknown): boolean;
   /** Permiso del PC durante un encargo (PcApprovalRequest); espera la respuesta. 404 si el encargo terminó. */
   pcApproval(raw: unknown, signal: AbortSignal): Promise<import("../../shared/host-protocol").PcApprovalResponse>;
+  /** Valores (o cancelación) de un formulario seguro (SecureFormSubmit). false si ya no estaba pendiente (404). */
+  secureFormSubmit(raw: unknown): boolean;
+  /** Texto de un type de formulario seguro para el móvil (PhoneSecretRequest), una vez. null = 404. */
+  phoneSecret(raw: unknown): import("../../shared/host-protocol").PhoneSecretResponse | null;
   /**
    * Empieza a responder en segundo plano y devuelve enseguida el id de la conversación (nueva si
    * sessionId es null/ausente). 409 brain_not_configured / busy, 404 not_found, 400 bad_request.

@@ -89,11 +89,22 @@ class LemoAccessibilityService : AccessibilityService() {
     }
 
     /** Escribe en el campo con el foco (añade al texto que ya tenga). Devuelve el texto para el modelo. */
-    fun typeText(text: String, submit: Boolean): Pair<Boolean, String> {
+    /**
+     * Escribe en el campo con el foco (se añade a lo que ya tenga). password: es una contraseña de un
+     * formulario seguro, así que solo va en un campo de contraseña y sustituye su contenido.
+     */
+    fun typeText(text: String, submit: Boolean, password: Boolean = false): Pair<Boolean, String> {
         val root = rootInActiveWindow ?: return false to "No veo la ventana activa del teléfono."
         val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
             ?: return false to "No hay ningún campo de texto con el foco. Toca primero el campo donde hay que escribir."
-        val current = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && field.isShowingHintText) "" else field.text?.toString().orEmpty()
+        if (password && !field.isPassword) {
+            return false to "El campo con el foco no es de contraseña: Lemo solo escribe contraseñas en campos de contraseña."
+        }
+        val current = when {
+            password || field.isPassword -> ""
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && field.isShowingHintText -> ""
+            else -> field.text?.toString().orEmpty()
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, current + text)
         }

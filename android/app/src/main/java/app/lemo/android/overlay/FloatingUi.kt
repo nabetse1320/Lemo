@@ -57,6 +57,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.lemo.android.phone.PhoneMode
 import app.lemo.android.ui.AppViewModel
 import app.lemo.android.ui.ApprovalCard
+import app.lemo.android.ui.SecureFormCard
+import app.lemo.android.ui.SpeechBar
 import app.lemo.android.ui.ChatItem
 import app.lemo.android.ui.ChatItemView
 import app.lemo.android.ui.LemoAvatar
@@ -70,14 +72,18 @@ fun FloatingLemo(vm: AppViewModel, window: OverlayWindow, actions: FloatingActio
     val approvals by vm.approvals.collectAsStateWithLifecycle()
     val phone by PhoneMode.state.collectAsStateWithLifecycle()
     val pending = chat.sessionId?.let { id -> approvals.values.filter { it.sessionId == id } }.orEmpty()
+    val secureForms by vm.secureForms.collectAsStateWithLifecycle()
+    val forms = chat.sessionId?.let { id -> secureForms.values.filter { it.sessionId == id } }.orEmpty()
     // Último mensaje de Lemo ya leído en el chat (para la vista previa junto a la burbuja).
     var seenKey by remember { mutableStateOf<Long?>(null) }
     val lastLemo = chat.items.lastOrNull { it is ChatItem.Lemo } as? ChatItem.Lemo
 
     // Un permiso que espera respuesta abre el chat para que se vea.
-    LaunchedEffect(pending.size) {
-        if (pending.isNotEmpty()) window.expand()
+    LaunchedEffect(pending.size, forms.size) {
+        if (pending.isNotEmpty() || forms.isNotEmpty()) window.expand()
     }
+    // Con un formulario seguro abierto, Android no deja capturar la ventana flotante.
+    LaunchedEffect(forms.isNotEmpty()) { window.setSecure(forms.isNotEmpty()) }
     LaunchedEffect(window.expanded, lastLemo?.key) {
         if (window.expanded) seenKey = lastLemo?.key
     }
@@ -91,7 +97,7 @@ fun FloatingLemo(vm: AppViewModel, window: OverlayWindow, actions: FloatingActio
             working = phone.workingSession != null,
             workingLabel = phone.workingLabel,
             preview = preview,
-            hasApproval = pending.isNotEmpty(),
+            hasApproval = pending.isNotEmpty() || forms.isNotEmpty(),
             window = window,
             onOpen = {
                 vm.ensureFloatingChat()
@@ -199,6 +205,8 @@ private fun FloatingPanel(
     val chat by vm.chat.collectAsStateWithLifecycle()
     val approvals by vm.approvals.collectAsStateWithLifecycle()
     val pending = chat.sessionId?.let { id -> approvals.values.filter { it.sessionId == id } }.orEmpty()
+    val secureForms by vm.secureForms.collectAsStateWithLifecycle()
+    val forms = chat.sessionId?.let { id -> secureForms.values.filter { it.sessionId == id } }.orEmpty()
     val listState = rememberLazyListState()
     LaunchedEffect(chat.items.size, chat.items.lastOrNull()) {
         if (chat.items.isNotEmpty()) listState.scrollToItem(chat.items.lastIndex)
@@ -289,10 +297,15 @@ private fun FloatingPanel(
                 }
             }
 
-            val status = chat.status ?: if (chat.busy && pending.isEmpty()) "Lemo está pensando…" else null
+            val speaking by vm.speaking.collectAsStateWithLifecycle()
+            SpeechBar(speaking, onSkip = vm::skipSpeech, onMute = vm::muteSpeech)
+            val status = chat.status ?: if (chat.busy && pending.isEmpty() && forms.isEmpty()) "Lemo está pensando…" else null
             if (status != null) StatusLine(status)
             pending.forEach { approval ->
                 ApprovalCard(approval = approval, onAnswer = vm::respondApproval)
+            }
+            forms.forEach { form ->
+                SecureFormCard(form = form, onSubmit = { id, values -> vm.submitSecureForm(id, values) })
             }
 
             Row(

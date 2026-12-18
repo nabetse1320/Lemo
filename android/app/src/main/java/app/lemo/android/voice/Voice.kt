@@ -7,6 +7,10 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 
 /**
@@ -109,11 +113,21 @@ class SpeechInput(private val context: Context) {
     }
 }
 
-/** Lectura en voz alta de las respuestas con TextToSpeech (es-CO, o es si falta). */
+/** Lo que está leyendo Lemo: speaking = suena algo; queued = mensajes que esperan después. */
+data class SpeakState(val speaking: Boolean = false, val queued: Int = 0)
+
+/**
+ * Lectura en voz alta de las respuestas con TextToSpeech (es-CO, o es si falta). Cada mensaje espera
+ * a que termine el anterior; [skip] pasa al siguiente y [stop] calla todo.
+ */
 class Speaker(context: Context) {
     private var tts: TextToSpeech? = null
     private var ready = false
-    private var pending: String? = null
+    private val queue = ArrayDeque<String>()
+    private var current: String? = null
+    private var seq = 0
+    private val _state = MutableStateFlow(SpeakState())
+    val state: StateFlow<SpeakState> = _state.asStateFlow()
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
@@ -122,12 +136,19 @@ class Speaker(context: Context) {
             val locale = listOf(Locale.forLanguageTag("es-CO"), Locale.forLanguageTag("es"))
                 .firstOrNull { engine.isLanguageAvailable(it) >= TextToSpeech.LANG_AVAILABLE }
             if (locale != null) engine.language = locale
-            ready = true
-            pending?.let { speak(it) }
-            pending = null
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) = Unit
+                override fun onDone(utteranceId: String?) = finished(utteranceId)
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) = finished(utteranceId)
+                override fun onError(utteranceId: String?, errorCode: Int) = finished(utteranceId)
+            })
+            synchronized(this) { ready = true }
+            playNext()
         }
     }
 
+    /** Lee el texto cuando termine lo que esté sonando. */
     fun speak(text: String) {
         val clean = text
             .replace(Regex("`+"), "")
@@ -135,20 +156,61 @@ class Speaker(context: Context) {
             .replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
             .trim()
         if (clean.isEmpty()) return
-        if (!ready) {
-            pending = clean
-            return
-        }
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "lemo-reply")
+        synchronized(this) { queue.addLast(clean) }
+        if (current == null) playNext() else publish()
     }
 
-    fun stop() {
-        pending = null
+    /** Deja el mensaje que suena y pasa al siguiente (si no hay más, calla). */
+    fun skip() {
+        synchronized(this) {
+            if (current == null) return
+            current = null
+            seq += 1
+        }
         tts?.stop()
+        playNext()
+    }
+
+    /** Calla y olvida lo que esperaba. */
+    fun stop() {
+        synchronized(this) {
+            queue.clear()
+            current = null
+            seq += 1
+        }
+        tts?.stop()
+        publish()
     }
 
     fun shutdown() {
+        stop()
         tts?.shutdown()
         tts = null
+    }
+
+    private fun finished(utteranceId: String?) {
+        synchronized(this) {
+            if (utteranceId != "lemo-$seq") return
+            current = null
+        }
+        playNext()
+    }
+
+    private fun playNext() {
+        val next: Pair<String, String>? = synchronized(this) {
+            if (!ready || current != null) null
+            else queue.removeFirstOrNull()?.let { text ->
+                seq += 1
+                current = text
+                text to "lemo-$seq"
+            }
+        }
+        publish()
+        val (text, id) = next ?: return
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+    }
+
+    private fun publish() {
+        _state.value = synchronized(this) { SpeakState(current != null, queue.size) }
     }
 }

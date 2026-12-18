@@ -35,7 +35,10 @@ sealed interface AgentEvent {
     data class TextDelta(val text: String) : AgentEvent
     data class Progress(val text: String) : AgentEvent
     data class Action(val label: String) : AgentEvent
-    data class MessageDone(val text: String) : AgentEvent
+    /** rest: lo que no llegó antes como MessagePart (null en hosts antiguos: entonces todo es nuevo). */
+    data class MessageDone(val text: String, val rest: String? = null) : AgentEvent
+    /** Un mensaje terminado mientras Lemo sigue trabajando: va en su propia burbuja. */
+    data class MessagePart(val text: String) : AgentEvent
     /** kind "handoff": Lemo necesita que el usuario haga algo en el portátil (iniciar sesión, captcha…). */
     data class ApprovalRequest(val id: String, val summary: String, val kind: String = "", val choices: List<String> = emptyList()) : AgentEvent
     data class RemoteScreen(val dataUrl: String, val hostName: String, val width: Int, val height: Int) : AgentEvent
@@ -45,6 +48,9 @@ sealed interface AgentEvent {
     data class Notice(val text: String) : AgentEvent
     data class Error(val message: String) : AgentEvent
     data class ApprovalResolved(val id: String, val allow: Boolean) : AgentEvent
+    /** Formulario seguro: tarjeta de campos que rellena el usuario (Lemo no ve los ocultos). */
+    data class SecureFormRequest(val form: PendingSecureForm) : AgentEvent
+    data class SecureFormResolved(val id: String, val ok: Boolean) : AgentEvent
     data class SessionUpdated(val session: SessionSummary) : AgentEvent
 
     /** Aviso del host (p. ej. una tarea programada terminó). `taskId` es opcional. */
@@ -80,7 +86,8 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             "text_delta" -> AgentEvent.TextDelta(obj.str("text"))
             "progress" -> AgentEvent.Progress(obj.str("text"))
             "action" -> AgentEvent.Action(obj.str("label"))
-            "message_done" -> AgentEvent.MessageDone(obj.str("text"))
+            "message_done" -> AgentEvent.MessageDone(obj.str("text"), (obj["rest"] as? JsonPrimitive)?.contentOrNull)
+            "message_part" -> AgentEvent.MessagePart(obj.str("text"))
             "approval_request" -> AgentEvent.ApprovalRequest(obj.str("id"), obj.str("summary"), obj.str("kind"),
                 obj["choices"]?.let { LemoJson.decodeFromJsonElement<List<String>>(it) }.orEmpty())
             "remote_screen" -> AgentEvent.RemoteScreen(
@@ -112,6 +119,10 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
                 deadline = (obj["deadline"] as? JsonPrimitive)?.longOrNull ?: 0L,
             )
             "phone_cancel" -> AgentEvent.PhoneCancel(obj.str("id"))
+            "secure_form_request" -> AgentEvent.SecureFormRequest(
+                LemoJson.decodeFromJsonElement(PendingSecureForm.serializer(), obj),
+            )
+            "secure_form_resolved" -> AgentEvent.SecureFormResolved(obj.str("id"), obj.bool("ok"))
             "tasks_changed" -> AgentEvent.TasksChanged
             "resync" -> AgentEvent.Resync
             else -> AgentEvent.Unknown(type)

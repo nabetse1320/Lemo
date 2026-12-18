@@ -26,6 +26,8 @@ data class PhoneRequest(
     val key: String = "",
     val app: String = "",
     val seconds: Double = 1.0,
+    /** type de un formulario seguro: "text" o "password". El texto se recoge aparte (no viene en el evento). */
+    val secret: String = "",
 ) {
     /** Acciones que solo miran (el resto cambia algo y el host ya pidió permiso). */
     val readOnly: Boolean get() = action in READ_ONLY
@@ -54,11 +56,12 @@ data class PhoneRequest(
                 key = obj.s("key").orEmpty(),
                 app = obj.s("app").orEmpty(),
                 seconds = (obj.d("seconds") ?: 1.0).coerceIn(0.5, 10.0),
+                secret = obj.s("secret")?.takeIf { it == "text" || it == "password" }.orEmpty(),
             )
             return when (action) {
                 "tap", "long_press" -> r.takeIf { it.x != null && it.y != null }
                 "swipe" -> r.takeIf { it.x != null && it.y != null && it.x2 != null && it.y2 != null }
-                "type" -> r.takeIf { it.text.isNotEmpty() }
+                "type" -> r.takeIf { it.text.isNotEmpty() || it.secret.isNotEmpty() }
                 "key" -> r.takeIf { it.key in KEYS }
                 "open_app" -> r.takeIf { it.app.isNotBlank() }
                 else -> r

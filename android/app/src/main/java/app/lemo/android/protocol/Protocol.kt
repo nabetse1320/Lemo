@@ -94,6 +94,33 @@ data class AddressesResponse(val addresses: List<String> = emptyList(), val port
 @Serializable
 data class ErrorResponse(val error: String = "", val message: String = "")
 
+/** Campo de un formulario seguro (herramienta secure_form). kind: text, email, password o code. */
+@Serializable
+data class SecureFormField(
+    val name: String = "",
+    val label: String = "",
+    val kind: String = "text",
+    /** Lemo no ve el valor: solo un marcador que sustituye al escribir. */
+    val secret: Boolean = false,
+)
+
+/** Formulario seguro pendiente (evento secure_form_request o BrainStatus.secureForms). Nunca lleva valores. */
+@Serializable
+data class PendingSecureForm(
+    val id: String = "",
+    val sessionId: String = "",
+    val title: String = "",
+    val reason: String = "",
+    val site: String = "",
+    val fields: List<SecureFormField> = emptyList(),
+    val at: Long = 0L,
+    val deadline: Long = 0L,
+)
+
+/** Respuesta de POST /v1/agent/phone/secret: el texto de un type de formulario seguro. */
+@Serializable
+data class PhoneSecretResponse(val text: String = "", val password: Boolean = false)
+
 /** Permiso pendiente de BrainStatus.approvals. */
 @Serializable
 data class PendingApproval(
@@ -146,6 +173,8 @@ data class BrainStatus(
     val reason: String? = null,
     val busy: List<String> = emptyList(),
     val approvals: List<PendingApproval> = emptyList(),
+    /** Formularios seguros pendientes; null en hosts antiguos. */
+    val secureForms: List<PendingSecureForm>? = null,
     /** Clases de adjunto que admite el modelo ("image", "pdf", "audio", "video", "text"); null en hosts antiguos. */
     val attachments: List<String>? = null,
 )

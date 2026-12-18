@@ -291,6 +291,11 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     suspend fun respondApproval(id: String, allow: Boolean, choice: Int? = null) = authed { LemoApi.respondApproval(it, id, allow, choice) }
 
+    suspend fun phoneSecret(id: String) = authed { LemoApi.phoneSecret(it, id) }
+
+    /** values = null: cancelar el formulario. */
+    suspend fun submitSecureForm(id: String, values: Map<String, String>?) = authed { LemoApi.submitSecureForm(it, id, values) }
+
     /** Acción en la pantalla del portátil (captura, clic, escribir…). Ver LemoApi.screenAction. */
     suspend fun screenAction(name: String, input: JsonObject = JsonObject(emptyMap())): ScreenActionResponse =
         authed { LemoApi.screenAction(it, name, input) }

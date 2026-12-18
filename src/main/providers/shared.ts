@@ -16,6 +16,7 @@ import { EXPRESSIONS_TOOL_NAME } from "../expressions";
 import { CAMERA_TOOL_NAME } from "../camera";
 import { PHONE_TOOL_NAME } from "../phone";
 import { PC_TOOL_NAME } from "../pc";
+import { SECURE_FORM_TOOL_NAME } from "../secure-form";
 import { MEMORY_TOOL_NAME, parseMemoryArgs, runMemoryCall } from "../memory/tool";
 import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
 import { SCREEN_TOOL_NAME } from "../screen";
@@ -609,6 +610,19 @@ export async function runComputerCalls(
       } else {
         results.push({ id: call.id, text: phoneResult.text, isError: phoneResult.isError });
       }
+      continue;
+    }
+    // Formulario seguro: el usuario rellena la tarjeta; el modelo solo recibe marcadores de lo oculto.
+    if (call.name === SECURE_FORM_TOOL_NAME) {
+      const form = deps.secureForm;
+      const input = parseObjectArgs(call.argumentsJson || "{}");
+      if (!form || input === null) {
+        results.push({ id: call.id, text: form ? INVALID_ARGS : UNKNOWN_TOOL, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: form.describe(input) });
+      const formResult = await form.request(input, signal);
+      results.push({ id: call.id, text: formResult.text, isError: formResult.isError });
       continue;
     }
     // Lemo del PC: su propio permiso, sin contar como fallo. La captura final (si se pidió) va como imagen.

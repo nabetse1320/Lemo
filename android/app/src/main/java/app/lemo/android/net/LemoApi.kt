@@ -10,6 +10,7 @@ import app.lemo.android.protocol.ErrorResponse
 import app.lemo.android.protocol.LemoJson
 import app.lemo.android.protocol.PairRequest
 import app.lemo.android.protocol.PairResponse
+import app.lemo.android.protocol.PhoneSecretResponse
 import app.lemo.android.protocol.PingResponse
 import app.lemo.android.protocol.ScreenActionResponse
 import app.lemo.android.protocol.SessionDetail
@@ -39,6 +40,7 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody
@@ -240,6 +242,25 @@ object LemoApi {
             }
         }.toString()
         execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/phone/result").post(payload.toRequestBody(jsonType)))
+    }
+
+    /** Recoge (una vez) el texto de un type de formulario seguro. 404 si ya no está. */
+    suspend fun phoneSecret(c: LemoConnection, id: String): PhoneSecretResponse {
+        val payload = buildJsonObject { put("id", id) }.toString()
+        val request = Request.Builder().url(c.baseUrl + "/v1/agent/phone/secret").post(payload.toRequestBody(jsonType))
+        return decode(c, request, PhoneSecretResponse.serializer())
+    }
+
+    // ---------- Formularios seguros (herramienta secure_form) ----------
+
+    /** Manda lo que escribió el usuario (values) o cancela (values = null). Nunca se registra. */
+    suspend fun submitSecureForm(c: LemoConnection, id: String, values: Map<String, String>?) {
+        val payload = buildJsonObject {
+            put("id", id)
+            if (values == null) put("cancel", true)
+            else putJsonObject("values") { values.forEach { (k, v) -> put(k, v) } }
+        }.toString()
+        execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/secure-form").post(payload.toRequestBody(jsonType)))
     }
 
     // ---------- Pantalla del portátil ----------

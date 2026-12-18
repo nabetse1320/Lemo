@@ -63,6 +63,8 @@ import { ATTACHMENTS_ONLY_TEXT, turnTextWithAttachments } from "../shared/attach
 import { Hands } from "./hands/hands";
 import { downloadToPc } from "./hands";
 import { HostBrowserTool } from "./browser/browser";
+import { guardComputer } from "./secure-form";
+import { LocalSecureForms } from "./secure-form-local";
 import { HostTasks, type TasksBackend } from "./tasks/tasks";
 import type { Credentials } from "./providers/types";
 import { SecretStore } from "./auth/secrets";
@@ -147,6 +149,10 @@ let recorder: SessionRecorder;
 let hostManager: HostManager;
 /** Avisos de Windows y permisos de las conversaciones del portátil (una conexión SSE con el host). */
 let hostAlerts: HostAlerts;
+/** Formularios seguros de este PC (herramienta secure_form) y su bóveda en memoria. */
+let secureForms: LocalSecureForms;
+/** Formularios del portátil abiertos en el chat (HostAlerts). */
+let hostFormsOpen = 0;
 /** Encargos del portátil para este PC (herramienta ask_pc del cerebro). */
 let pcTasks: PcTasks | undefined;
 /** Mientras se hace un encargo del portátil: su respuesta final o el último error. */
@@ -298,6 +304,10 @@ async function start(): Promise<void> {
       sendWindowEvent({ type: "open_session", sessionId });
     },
     iconPath: appIconPath(),
+    onFormsChange: (open) => {
+      hostFormsOpen = open;
+      refreshFormProtection();
+    },
   });
 
   screenViewer = new ScreenViewer({
@@ -368,6 +378,22 @@ async function start(): Promise<void> {
     },
   });
 
+  // Formularios seguros: la tarjeta sale en el chat y los valores se quedan en memoria (el modelo ve
+  // marcadores que el navegador y la pantalla sustituyen al escribir).
+  secureForms = new LocalSecureForms({
+    // Directo a la ventana: no pasa por el historial de conversaciones.
+    emit: (e) => sendToRenderer(IPC.assistantEvent, e),
+    onChange: (open) => {
+      if (open > 0) {
+        // Hay que poder escribir en la tarjeta: aunque Lemo acabe de usar el mouse, vuelve a aceptar clics.
+        endComputerAction();
+        if (!visible) showLemo();
+      }
+      refreshFormProtection();
+    },
+    log: (msg) => console.log(msg),
+  });
+
   // Navegador del host (herramienta browser): Firefox propio del Lemo Host emparejado. Como las manos,
   // se consulta al usarse (el host puede emparejarse después).
   const browser = new HostBrowserTool({
@@ -382,6 +408,7 @@ async function start(): Promise<void> {
       emit({ type: "file_shared", file });
     },
     emit,
+    vault: secureForms.vault,
   });
 
   // Pantalla: este PC (computer) o el host emparejado, según settings.screenDefault y cambios con use_screen.
@@ -442,7 +469,7 @@ async function start(): Promise<void> {
     getSummary: () => recorder.lastCheckpoint()?.summary,
     saveCheckpoint: (summary, previous) => recorder.saveCheckpoint(summary, previous),
     getSettings: () => store.get(),
-    computer: screenRouter,
+    computer: guardComputer(screenRouter, secureForms.vault),
     windowsUI: process.platform === "win32" ? windowsUI : undefined,
     emit,
     requestApproval,
@@ -454,6 +481,7 @@ async function start(): Promise<void> {
     mcp,
     expressions,
     camera,
+    secureForm: secureForms.secureForm,
     getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
     onWorkingChange: (working: boolean) => {
       if (!working) endComputerAction();
@@ -1319,14 +1347,22 @@ function requestLocalApproval(summary: string, opts?: ApprovalOptions): Promise<
   });
 }
 
+/** Con un formulario seguro abierto, la ventana de Lemo no sale en capturas de pantalla ni grabaciones. */
+function refreshFormProtection(): void {
+  if (!win || win.isDestroyed()) return;
+  win.setContentProtection((secureForms?.open ?? 0) + hostFormsOpen > 0);
+}
+
 function stopAll(): void {
   assistant.stop();
+  secureForms.stop();
   for (const abort of [...hostApprovalAborts]) abort();
   for (const finish of [...pendingApprovals.values()]) finish(false);
 }
 
 function newConversation(): void {
   bumpActivity();
+  secureForms.reset();
   assistant.reset("Nueva conversación.");
 }
 
@@ -1590,6 +1626,23 @@ function registerIpc(): void {
     pendingApprovals.get(id)?.(approved === true, choice);
   });
 
+  // Los valores no se registran: solo se validan y van a la bóveda (o al portátil).
+  handleIpc(IPC.submitSecureForm, async (id, values) => {
+    if (typeof id !== "string") return false;
+    bumpActivity();
+    if (values !== null && (typeof values !== "object" || Array.isArray(values))) return false;
+    const clean = values === null ? null : Object.fromEntries(
+      Object.entries(values as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string"),
+    );
+    if (id.startsWith(HOST_APPROVAL_PREFIX)) return hostAlerts.submitForm(id, clean);
+    try {
+      return secureForms.submit(id, clean);
+    } catch (err) {
+      emitError(errorMessage(err));
+      return false;
+    }
+  });
+
   handleIpc(IPC.getSettings, () => toPublic());
 
   handleIpc(IPC.saveSettings, (patch) => {
@@ -1717,6 +1770,7 @@ function registerIpc(): void {
   handleIpc(IPC.openSession, async (id) => {
     const sid = parseSessionId(id);
     stopAll();
+    secureForms.reset();
     await sessions.flush();
     const s = recorder.open(sid);
     assistant.resume();

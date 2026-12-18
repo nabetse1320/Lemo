@@ -1,3 +1,4 @@
+import { SecureFormPanel, type SecureFormCard } from "./secure-form";
 import { streamingText } from "../shared/widgets";
 import { renderMarkdown } from "./markdown";
 import { ATTACH_ICON, AttachmentTray, sentAttachmentsRow } from "./attachments";
@@ -33,6 +34,12 @@ export interface ChatHooks {
   onCallHangUp(): void;
   /** Escape con el dictado o la llamada activos. */
   onVoiceCancel(): void;
+  /** Lectura en voz alta: «Saltar» pasa al siguiente mensaje (o calla si no hay más). */
+  onSkipSpeech(): void;
+  /** «Silenciar»: deja de leer y apaga la lectura de respuestas. */
+  onMuteSpeech(): void;
+  /** Botón de la cabecera: silencia a Lemo (no lee las respuestas) o vuelve a activar la lectura. */
+  onToggleVoice(on: boolean): void;
   /** La ventana de chat se cierra o se esconde. */
   onClosed(): void;
   /** Se abren ajustes o conversaciones guardadas: el dictado y la llamada se detienen. */
@@ -59,6 +66,8 @@ const MIC_ICON =
 const PHONE_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5.2 4h3.1l1.6 4.3-2.1 1.4a11 11 0 0 0 6.5 6.5l1.4-2.1 4.3 1.6v3.1a2 2 0 0 1-2.2 2A16.5 16.5 0 0 1 3.2 6.2 2 2 0 0 1 5.2 4z"/></svg>';
 // Iconos de la cabecera: trazo de 2 px en 24×24, del mismo estilo que el monitor y el teléfono.
+const VOICE_ON_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18.3 6.5a7.5 7.5 0 0 1 0 11"/></svg>';
+const VOICE_OFF_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>';
 const LIST_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="0.6" fill="currentColor"/><circle cx="4.5" cy="12" r="0.6" fill="currentColor"/><circle cx="4.5" cy="18" r="0.6" fill="currentColor"/></svg>';
 const NEW_CHAT_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M17.6 3.4a2 2 0 0 1 2.9 2.9L12 14.8l-3.6.8.8-3.6z"/></svg>';
 const SETTINGS_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>';
@@ -172,6 +181,8 @@ export class ChatPanel implements VoiceUi, CallUi {
   private readonly statusText: HTMLElement;
   private readonly choicesEl = make("div", "decision-options interactive");
   private readonly approvalEl: HTMLElement;
+  /** Formularios seguros abiertos (los valores no salen de sus campos salvo al enviar). */
+  private readonly secureForms: SecureFormPanel;
   private readonly approvalControlBtn: HTMLButtonElement;
   private readonly approvalSource: HTMLElement;
   private readonly approvalSourceText: HTMLElement;
@@ -201,10 +212,16 @@ export class ChatPanel implements VoiceUi, CallUi {
   /** Solo visible cuando hay una versión nueva de Lemo. */
   private readonly updateBtn: HTMLButtonElement;
   private readonly callBar: HTMLElement;
+  /** Barra mientras Lemo lee una respuesta en voz alta (fuera de las llamadas). */
+  private readonly speechBar: HTMLElement;
+  private readonly speechText: HTMLElement;
   private readonly callStatusEl: HTMLElement;
   private readonly callMeterFill: HTMLElement;
   private readonly callInterruptBtn: HTMLButtonElement;
   private readonly subtitle: HTMLElement;
+  /** Silenciar / activar la lectura de respuestas (siempre visible en la cabecera). */
+  private readonly voiceBtn: HTMLButtonElement;
+  private voiceOn = false;
   /** Vista previa fijada encima de la conversación (fuera del historial). */
   private readonly screenPreview: HTMLElement;
   private readonly screenCaption: HTMLElement;
@@ -258,6 +275,11 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.subtitle = make("span", "chat-sub");
     const heading = make("div", "chat-heading");
     heading.append(make("span", "chat-name", "Lemo"), this.subtitle);
+    // Si el proveedor y el modelo no caben, al pasar el ratón se ven completos en una etiqueta.
+    this.subtitle.addEventListener("mouseenter", () => {
+      heading.classList.toggle("show-full", this.subtitle.scrollWidth > this.subtitle.clientWidth + 1);
+    });
+    this.subtitle.addEventListener("mouseleave", () => heading.classList.remove("show-full"));
     title.append(make("span", "status-dot"), heading);
     const actions = make("div", "chat-actions");
     const sessionsBtn = iconButton(LIST_ICON, "Conversaciones");
@@ -270,9 +292,12 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.updateBtn = iconButton(UPDATE_ICON, "Actualizar Lemo");
     this.updateBtn.classList.add("update-btn");
     this.updateBtn.hidden = true;
+    this.voiceBtn = iconButton(VOICE_OFF_ICON, "Activar la lectura en voz alta");
+    this.voiceBtn.classList.add("voice-btn");
+    this.voiceBtn.addEventListener("click", () => this.hooks.onToggleVoice(!this.voiceOn));
     const settingsBtn = iconButton(SETTINGS_ICON, "Ajustes");
     const hideBtn = iconButton(HIDE_ICON, "Esconder a Lemo");
-    actions.append(this.updateBtn, sessionsBtn, resetBtn, this.callBtn, this.desktopBtn, settingsBtn, hideBtn);
+    actions.append(this.updateBtn, sessionsBtn, resetBtn, this.voiceBtn, this.callBtn, this.desktopBtn, settingsBtn, hideBtn);
     header.append(title, actions);
 
     // Vista principal de chat
@@ -304,6 +329,20 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.desktopBtn.addEventListener("click", () => void this.openHostDesktop());
     this.updateBtn.addEventListener("click", () => void this.installUpdate());
 
+    this.speechBar = make("div", "speech-bar interactive");
+    this.speechBar.setAttribute("role", "status");
+    this.speechBar.hidden = true;
+    this.speechText = make("span", "speech-text", "Lemo está leyendo");
+    const skipBtn = make("button", "btn interactive speech-btn", "Saltar");
+    skipBtn.type = "button";
+    skipBtn.title = "Pasar al siguiente mensaje";
+    const muteBtn = make("button", "btn interactive speech-btn", "Silenciar");
+    muteBtn.type = "button";
+    muteBtn.title = "Dejar de leer en voz alta (se vuelve a activar en Ajustes)";
+    this.speechBar.append(this.speechText, skipBtn, muteBtn);
+    skipBtn.addEventListener("click", () => this.hooks.onSkipSpeech());
+    muteBtn.addEventListener("click", () => this.hooks.onMuteSpeech());
+
     this.statusEl = make("div", "status-line");
     this.spinner = make("span", "spinner");
     this.spinner.setAttribute("aria-hidden", "true");
@@ -312,6 +351,15 @@ export class ChatPanel implements VoiceUi, CallUi {
     // Oculta desde el inicio: solo se muestra mientras Lemo trabaja o hay un mensaje de estado.
     this.statusEl.hidden = true;
     this.spinner.hidden = true;
+
+    this.secureForms = new SecureFormPanel({
+      submit: (id, values) => window.lemo.submitSecureForm(id, values),
+      onShow: () => {
+        this.closeOverlays();
+        this.ensureOpen(false);
+        this.scrollToEnd();
+      },
+    });
 
     this.approvalEl = make("div", "approval");
     this.approvalEl.hidden = true;
@@ -478,8 +526,10 @@ export class ChatPanel implements VoiceUi, CallUi {
       this.screenPreview,
       this.list,
       this.camera.el,
+      this.speechBar,
       this.statusEl,
       this.approvalEl,
+      this.secureForms.el,
       this.context.panel,
     );
     this.mainView.append(this.content, this.tray.el, this.attachMenu, row);
@@ -802,6 +852,12 @@ export class ChatPanel implements VoiceUi, CallUi {
   }
 
   /** Texto de la línea de estado (null = limpiar). */
+  /** Muestra u oculta la barra de lectura. queued: mensajes que esperan después del actual. */
+  setSpeaking(on: boolean, queued = 0): void {
+    this.speechBar.hidden = !on;
+    this.speechText.textContent = queued > 0 ? `Lemo está leyendo (${queued} más después)` : "Lemo está leyendo";
+  }
+
   setStatus(text: string | null): void {
     this.statusMessage = text ?? "";
     this.statusText.textContent = this.statusMessage;
@@ -964,7 +1020,15 @@ export class ChatPanel implements VoiceUi, CallUi {
     const name = shortProviderLabel(info);
     const text = model ? `${name} · ${model}` : name;
     this.subtitle.textContent = text;
-    this.subtitle.title = text;
+    this.subtitle.removeAttribute("title");
+    this.subtitle.parentElement?.setAttribute("data-full", text);
+    this.voiceOn = s.voice;
+    this.voiceBtn.innerHTML = s.voice ? VOICE_ON_ICON : VOICE_OFF_ICON;
+    const label = s.voice ? "Silenciar a Lemo (no leerá las respuestas)" : "Activar la lectura en voz alta";
+    this.voiceBtn.title = label;
+    this.voiceBtn.setAttribute("aria-label", label);
+    this.voiceBtn.setAttribute("aria-pressed", String(!s.voice));
+    this.voiceBtn.classList.toggle("is-muted", !s.voice);
   }
 
   showWelcome(s: PublicSettings): void {
@@ -1003,6 +1067,15 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.paintApproval(card);
     this.ensureOpen(false);
     this.scrollToEnd();
+  }
+
+  /** Tarjeta de formulario seguro (de este PC o del portátil). */
+  showSecureForm(card: SecureFormCard): void {
+    this.secureForms.show(card);
+  }
+
+  cancelSecureForm(id: string): void {
+    this.secureForms.close(id);
   }
 
   /** Lo respondieron en otro dispositivo o caducó. */
@@ -1060,6 +1133,7 @@ export class ChatPanel implements VoiceUi, CallUi {
    * portátil siguen pendientes allí, así que se quedan.
    */
   private dropLocalApprovals(): void {
+    this.secureForms.dropLocal();
     this.approvalQueue = this.approvalQueue.filter((c) => c.source === "host");
     this.showNextApproval();
   }

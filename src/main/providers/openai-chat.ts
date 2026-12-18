@@ -7,6 +7,7 @@ import { doneEvent, emitPart } from "./visible";
 import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
 import { PHONE_TOOL_DESCRIPTION, PHONE_TOOL_NAME, PHONE_TOOL_PARAMETERS } from "../phone";
 import { PC_TOOL_DESCRIPTION, PC_TOOL_NAME, PC_TOOL_PARAMETERS, PC_TOOL_PARAMETERS_TEXT } from "../pc";
+import { SECURE_FORM_TOOL_DESCRIPTION, SECURE_FORM_TOOL_NAME, SECURE_FORM_TOOL_PARAMETERS } from "../secure-form";
 import OpenAI from "openai";
 import type { CharacterState, ProviderId, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
@@ -525,6 +526,13 @@ export class ChatAssistant implements IAssistant {
       chatTools.push({
         type: "function",
         function: { name: PHONE_TOOL_NAME, description: PHONE_TOOL_DESCRIPTION, parameters: PHONE_TOOL_PARAMETERS },
+      });
+    }
+    // Formularios seguros: texto, así que con o sin visión.
+    if (this.deps.secureForm) {
+      chatTools.push({
+        type: "function",
+        function: { name: SECURE_FORM_TOOL_NAME, description: SECURE_FORM_TOOL_DESCRIPTION, parameters: SECURE_FORM_TOOL_PARAMETERS },
       });
     }
     // Lemo del PC (cerebro del host): la captura final solo con visión.

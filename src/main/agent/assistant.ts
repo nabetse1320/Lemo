@@ -48,6 +48,7 @@ import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_P
 import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
 import { PHONE_TOOL_DESCRIPTION, PHONE_TOOL_NAME, PHONE_TOOL_PARAMETERS } from "../phone";
 import { PC_TOOL_DESCRIPTION, PC_TOOL_NAME, PC_TOOL_PARAMETERS } from "../pc";
+import { SECURE_FORM_TOOL_DESCRIPTION, SECURE_FORM_TOOL_NAME, SECURE_FORM_TOOL_PARAMETERS } from "../secure-form";
 import { computeContextUsage, type ToolSpec } from "../context/usage";
 import { capWindow, contextWindow, rememberWindow } from "../context/window";
 import { HISTORY_TOOL, searchHistory } from "../context/history";
@@ -516,6 +517,9 @@ export class Assistant implements IAssistant {
       tools.push({ name: PHONE_TOOL_NAME, description: PHONE_TOOL_DESCRIPTION, input_schema: PHONE_TOOL_PARAMETERS });
     }
     // Lemo del PC (cerebro del host, solo mientras el PC acepta encargos).
+    if (this.deps.secureForm) {
+      tools.push({ name: SECURE_FORM_TOOL_NAME, description: SECURE_FORM_TOOL_DESCRIPTION, input_schema: SECURE_FORM_TOOL_PARAMETERS });
+    }
     if (this.deps.pc) {
       tools.push({ name: PC_TOOL_NAME, description: PC_TOOL_DESCRIPTION, input_schema: PC_TOOL_PARAMETERS });
     }
@@ -697,6 +701,7 @@ export class Assistant implements IAssistant {
       const cameraCall = block.name === CAMERA_TOOL_NAME && !block.toolset_name;
       const phoneCall = block.name === PHONE_TOOL_NAME && !block.toolset_name;
       const pcCall = block.name === PC_TOOL_NAME && !block.toolset_name;
+      const formCall = block.name === SECURE_FORM_TOOL_NAME && !block.toolset_name;
       const decision = !block.toolset_name && block.name === ASK_USER.name;
       const planning = !block.toolset_name && (block.name === PLAN.name || block.name === work.toolName);
       const prior = this.deps.progress?.()?.priorResult(block.toolset_name === "computer" ? "computer" : block.name,
@@ -705,7 +710,7 @@ export class Assistant implements IAssistant {
       const blocked = !prior && !mixed && !signal.aborted && work.before(isComputer ? "computer" : block.name,
         isComputer ? {...input,action:block.name} : input);
       const custom = planning || decision ||
-        historyCall || handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || cameraCall || phoneCall || pcCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+        historyCall || handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || cameraCall || phoneCall || pcCall || formCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let version:string | undefined;
       let content: ToolOutput;
       let isError = false;
@@ -812,6 +817,18 @@ export class Assistant implements IAssistant {
                 { type: "image", source: { type: "base64", media_type: result.image.mediaType, data: result.image.data } },
               ]
             : result.text;
+        }
+      } else if (formCall) {
+        // Formulario seguro: sin aprobación ni contar como fallo; el modelo solo recibe marcadores.
+        const form = this.deps.secureForm;
+        if (!form) {
+          content = UNKNOWN_TOOL;
+          isError = true;
+        } else {
+          this.deps.emit({ type: "action", label: form.describe(input) });
+          const result = await form.request(input, signal);
+          content = result.text;
+          isError = result.isError;
         }
       } else if (pcCall) {
         // Lemo del PC: su propio permiso (pc.run), sin contar como fallo; la captura final va en el resultado.

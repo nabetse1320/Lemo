@@ -24,6 +24,11 @@ export interface Credentials {
 }
 
 export interface EngineDeps {
+  /**
+   * Formularios seguros (herramienta secure_form, ver secure-form.ts). Los motores la ofrecen con o
+   * sin visión y ejecutan sus llamadas con secureForm.request (sin aprobación ni contar como fallo).
+   */
+  secureForm?: import("../secure-form").ISecureForm;
   progress?: () => import("./quota").TurnProgress | undefined;
   quotaFailure?: (error:unknown) => void;
   configuredProvider?: (id: ProviderId) => boolean;

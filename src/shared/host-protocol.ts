@@ -423,6 +423,8 @@ export interface BrainStatus {
   attachments?: string[];
   /** Permisos pendientes (para mostrarlos al abrir la app). kind handoff: el usuario tiene que hacer algo en el host. */
   approvals: Array<{ id: string; sessionId: string; summary: string; at: number; kind?: "handoff"; choices?: string[] }>;
+  /** Formularios seguros pendientes (solo la definición de los campos). */
+  secureForms?: Array<SecureFormSpec & { id: string; sessionId: string; at: number; deadline: number }>;
 }
 
 export interface PairCodeResponse {
@@ -574,7 +576,63 @@ export type AgentHostEvent =
    */
   | { type: "pc_request"; id: string; task: string; screenshot: boolean; deadline: number }
   /** El encargo se canceló (Detener en el portátil o el móvil, o caducó): el PC deja de trabajar en él. */
-  | { type: "pc_cancel"; id: string };
+  | { type: "pc_cancel"; id: string }
+  /**
+   * Formulario seguro (herramienta secure_form): mostrar la tarjeta de campos. El cliente responde con
+   * POST /v1/agent/secure-form. Lleva solo la definición de los campos, nunca valores.
+   */
+  | ({ type: "secure_form_request"; id: string; deadline: number } & SecureFormSpec)
+  /** El formulario se envió, se canceló o caducó (aquí o en otro dispositivo): cerrar la tarjeta. */
+  | { type: "secure_form_resolved"; id: string; ok: boolean };
+
+// ======================================================================================
+// Formularios seguros (herramienta secure_form del cerebro)
+//
+//   POST /v1/agent/secure-form   SecureFormSubmit → { ok: true } (404 si ya no está pendiente)
+//       values: lo que escribió el usuario (solo los campos del formulario); cancel: true para no
+//       mandar nada. Los valores se quedan en la memoria del cerebro: el modelo solo recibe un
+//       marcador {{secret:ID.campo}} por cada campo oculto, y Lemo lo sustituye al escribir.
+//   POST /v1/agent/phone/secret  PhoneSecretRequest → PhoneSecretResponse (404 si no hay)
+//       El móvil recoge, una sola vez, el texto de un phone_request con `secret`: así el valor no
+//       viaja en el flujo de eventos (que ven todos los dispositivos).
+// ======================================================================================
+
+/** Lo que espera el cerebro a que el usuario rellene un formulario. */
+export const SECURE_FORM_TIMEOUT_MS = 10 * 60_000;
+
+export type SecureFormKind = "text" | "email" | "password" | "code";
+
+export interface SecureFormField {
+  name: string;
+  label: string;
+  kind: SecureFormKind;
+  /** El modelo no ve el valor (password y code siempre). */
+  secret: boolean;
+}
+
+export interface SecureFormSpec {
+  title: string;
+  reason?: string;
+  /** Dónde se va a escribir (web, app o programa). */
+  site?: string;
+  fields: SecureFormField[];
+}
+
+export interface SecureFormSubmit {
+  id: string;
+  values?: Record<string, string>;
+  cancel?: boolean;
+}
+
+export interface PhoneSecretRequest {
+  id: string;
+}
+
+export interface PhoneSecretResponse {
+  text: string;
+  /** Es una contraseña: el móvil solo la escribe en un campo de contraseña. */
+  password: boolean;
+}
 
 // ======================================================================================
 // PC (herramienta ask_pc del cerebro: el Lemo de Windows hace encargos del portátil)
@@ -659,6 +717,11 @@ export interface PhoneAction {
   key?: "back" | "home" | "recents" | "notifications";
   app?: string;
   seconds?: number;
+  /**
+   * type con un valor de formulario seguro: `text` va vacío y el móvil lo recoge con
+   * POST /v1/agent/phone/secret. "password": solo en un campo de contraseña.
+   */
+  secret?: "text" | "password";
 }
 
 export interface PhoneStatusRequest {
@@ -832,6 +895,11 @@ export interface BrowserActionRequest {
   ref?: number;
   /** type: texto que REEMPLAZA el contenido del campo (máx. 5000 caracteres). */
   text?: string;
+  /**
+   * type: el texto es un valor de un formulario seguro. "password" solo se escribe en un campo de
+   * contraseña (y solo así se escribe en uno); los dos hacen que el host no repita el texto.
+   */
+  secret?: "text" | "password";
   /** type: pulsar Enter al terminar de escribir. */
   submit?: boolean;
   /** key: una de BROWSER_KEYS. */

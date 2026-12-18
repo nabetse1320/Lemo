@@ -26,6 +26,7 @@ import {
   type BrainSettingsPatch,
   type BrainStatus,
   type PcApprovalResponse,
+  type PhoneSecretResponse,
   type PhoneAdbStatus,
   type ScheduledTask,
   type TaskRunsResponse,
@@ -78,6 +79,8 @@ import { AgentEvents } from "./events";
 import { HostMemory } from "./memory";
 import { HostMcp } from "./mcp";
 import { HostPhone } from "./phone";
+import { HostSecureForms } from "./secure-form";
+import { SecretVault, guardComputer } from "../../main/secure-form";
 import { AdbBridge } from "../adb";
 import { HostPc } from "./pc";
 import { BrainError, type IBrain } from "./types";
@@ -216,6 +219,8 @@ export class Brain implements IBrain, TaskRunner {
   private readonly adb = new AdbBridge();
   /** Lemo del PC (herramienta ask_pc): si acepta encargos y los que están en curso. */
   private readonly pc: HostPc;
+  /** Formularios seguros pendientes (herramienta secure_form). */
+  private readonly secureForms: HostSecureForms;
   private scheduler: TaskScheduler | null = null;
   private readonly log: (msg: string) => void;
   private readonly approvalTimeoutMs: number;
@@ -242,6 +247,10 @@ export class Brain implements IBrain, TaskRunner {
       publish: (sessionId, event) => this.events.publish(sessionId, event),
       requireApproval: () => this.config.effectiveSettings().requireApproval,
       requestApproval: (sessionId, summary, o, signal) => this.requestApproval(sessionId, summary, o, signal),
+      log: this.log,
+    });
+    this.secureForms = new HostSecureForms({
+      publish: (sessionId, event) => this.events.publish(sessionId, event),
       log: this.log,
     });
     const key = opts.key ?? readFileSync(opts.paths.key);
@@ -302,6 +311,7 @@ export class Brain implements IBrain, TaskRunner {
         choices: p.choices,
         ...(p.kind ? { kind: p.kind } : {}),
       })),
+      secureForms: this.secureForms.list(),
     };
   }
 
@@ -439,6 +449,16 @@ export class Brain implements IBrain, TaskRunner {
     return this.pc.approval(raw, signal);
   }
 
+  /** POST /v1/agent/secure-form: lo que rellenó el usuario (o cancelar). false si ya no esperaba. */
+  secureFormSubmit(raw: unknown): boolean {
+    return this.secureForms.submit(raw);
+  }
+
+  /** POST /v1/agent/phone/secret: el móvil recoge el texto de un type de formulario seguro. */
+  phoneSecret(raw: unknown): PhoneSecretResponse | null {
+    return this.phone.takeSecret(raw);
+  }
+
   sessions(): AgentSessionsResponse {
     const col = this.opts.storage.collection("sessions");
     const items: AgentSessionsResponse["items"] = [];
@@ -528,6 +548,7 @@ export class Brain implements IBrain, TaskRunner {
     this.conversations.get(sessionId)?.router.stop();
     this.phone.stop(sessionId);
     this.pc.stop(sessionId);
+    this.secureForms.stop(sessionId);
     for (const p of [...this.pending.values()]) {
       if (p.sessionId === sessionId) this.settle(p.id, false);
     }
@@ -547,6 +568,7 @@ export class Brain implements IBrain, TaskRunner {
     void this.mcp.closeAll();
     this.phone.dispose();
     this.pc.dispose();
+    this.secureForms.dispose();
     for (const id of [...this.pending.keys()]) this.settle(id, false);
     for (const conv of [...this.conversations.values()]) {
       conv.router.stop(true);
@@ -739,12 +761,15 @@ export class Brain implements IBrain, TaskRunner {
       shareFile: (file: SharedFile) => emit({ type: "file_shared", file }),
       pcAvailable: false,
     });
+    // Valores de los formularios seguros de esta conversación: solo en memoria.
+    const vault = new SecretVault();
     const browser = new HostBrowserTool({
       getSettings: () => this.config.effectiveSettings(),
       host,
       requestApproval: (summary, opts) => this.requestApproval(sessionId, summary, opts),
       shareFile: (file: SharedFile) => emit({ type: "file_shared", file }),
       emit,
+      vault,
     });
     // Aviso al móvil desde la herramienta notify_user: marca la ejecución de la tarea (si la hay).
     const notify = (title: string, text: string): void => {
@@ -755,7 +780,7 @@ export class Brain implements IBrain, TaskRunner {
       skills: this.skills,
       history: () => state.dropped ? [] : state.messages,
       getSettings: () => this.config.effectiveSettings(),
-      computer: screen,
+      computer: guardComputer(screen, vault),
       configuredProvider: id => id === "chatgpt"
         ? !!this.config.secrets().get().chatgpt?.scope.split(/\s+/).includes("chatgpt.tokens.use.direct")
         : canAuthenticate(this.config, id),
@@ -774,7 +799,9 @@ export class Brain implements IBrain, TaskRunner {
       mcp: { toolset: () => this.mcp.toolset((summary, opts) => this.requestApproval(sessionId, summary, opts)) },
       notify,
       // Teléfono emparejado: los permisos se piden en esta conversación.
-      phone: this.phone.forSession(sessionId, (summary, opts) => this.requestApproval(sessionId, summary, opts)),
+      phone: this.phone.forSession(sessionId, (summary, opts) => this.requestApproval(sessionId, summary, opts), vault),
+      // Formularios seguros: la tarjeta sale en esta conversación (móvil o PC); los valores van a la bóveda.
+      secureForm: this.secureForms.forSession(sessionId, vault),
     };
     // Lemo del PC: la herramienta solo se ofrece mientras el PC está conectado y acepta encargos.
     const pc = this.pc.forSession(sessionId, (summary, opts) => this.requestApproval(sessionId, summary, opts));

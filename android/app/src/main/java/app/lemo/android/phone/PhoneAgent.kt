@@ -114,7 +114,7 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
                     // Lemo deja la pantalla libre: la burbuja no tapa ni roba el foco a la app que usa.
                     if (request.action != "wait") withContext(Dispatchers.Main) { PhoneMode.overlay?.minimize() }
                     try {
-                        execute(request)
+                        execute(id, request)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: RuntimeException) {
@@ -132,7 +132,7 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
 
     private class Result(val ok: Boolean, val text: String, val shot: PhoneShot? = null)
 
-    private suspend fun execute(r: PhoneRequest): Result {
+    private suspend fun execute(id: String, r: PhoneRequest): Result {
         val scale = currentScale(app)
         val hands = LemoAccessibilityService.instance
         return when (r.action) {
@@ -171,6 +171,18 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
             }
             "type" -> {
                 hands ?: return Result(false, NO_HANDS)
+                if (r.secret.isNotEmpty()) {
+                    // Dato de un formulario seguro: se recoge aparte (no viene en el evento) y nunca se guarda.
+                    val secret = try {
+                        repo.phoneSecret(id)
+                    } catch (e: LemoException) {
+                        return Result(false, "No pude recoger el dato del formulario seguro. Vuelve a intentarlo.")
+                    }
+                    val (ok, text) = withContext(Dispatchers.Main) {
+                        hands.typeText(secret.text, r.submit, password = secret.password || r.secret == "password")
+                    }
+                    return if (!ok) Result(false, text) else after(text)
+                }
                 val (ok, text) = withContext(Dispatchers.Main) { hands.typeText(r.text, r.submit) }
                 if (!ok) Result(false, text) else after(text)
             }

@@ -6,7 +6,7 @@ import { SettingsPanel } from "./settings";
 import { Dictation, SttHolder } from "./dictation";
 import { setLayout } from "./layout";
 import { trackOverlayRegions } from "./overlay";
-import { cancelSpeech, setSpeechListener, speak, speakQueued } from "./voice";
+import { cancelSpeech, isSpeaking, queuedSpeech, setSpeechListener, skipSpeech, speak, speakQueued } from "./voice";
 
 /** Entrada del renderer: conecta el personaje, el chat, la voz (lectura, dictado y llamadas) y los eventos de main. */
 
@@ -41,13 +41,23 @@ function speakReply(text: string, s: PublicSettings): void {
 }
 
 // Toda lectura (respuestas y pruebas de voz en Ajustes) hace hablar al personaje, palabra a palabra.
+/** Barra «Saltar / Silenciar» mientras se lee una respuesta (en las llamadas manda la barra de la llamada). */
+function refreshSpeechBar(): void {
+  chat.setSpeaking(isSpeaking() && !call.isActive(), queuedSpeech());
+}
+
 setSpeechListener({
-  onStart: () => setCharState("talking"),
+  onStart: () => {
+    setCharState("talking");
+    refreshSpeechBar();
+  },
   onWord: (word, rate) => character.sayWord(word, rate),
   // Los emojis cambian la cara cuando la voz llega a ellos.
   onText: (text) => character.cueSpeech(text),
   onEnd: () => {
     if (charState === "talking") setCharState("idle");
+    // La siguiente lectura en espera empieza justo después: se mira cuando ya ha arrancado.
+    setTimeout(refreshSpeechBar, 50);
   },
 });
 
@@ -87,6 +97,25 @@ const chat = new ChatPanel(stage, {
   },
   onCallInterrupt: () => call.interrupt(),
   onCallHangUp: () => call.hangUp(),
+  onSkipSpeech: () => skipSpeech(),
+  onToggleVoice: (on) => {
+    if (!on) {
+      cancelSpeech();
+      chat.setSpeaking(false);
+    }
+    void window.lemo.saveSettings({ voice: on }).then((s) => {
+      settings = s;
+      chat.updateActive(s);
+    });
+  },
+  onMuteSpeech: () => {
+    cancelSpeech();
+    chat.setSpeaking(false);
+    void window.lemo.saveSettings({ voice: false }).then((s) => {
+      settings = s;
+      chat.updateActive(s);
+    });
+  },
   onVoiceCancel: () => {
     dictation.abort();
     call.hangUp();
@@ -253,6 +282,22 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       break;
     case "approval_cancelled":
       chat.cancelApproval(e.id);
+      break;
+    case "secure_form_request":
+      chat.showSecureForm({
+        id: e.id,
+        title: e.title,
+        reason: e.reason,
+        site: e.site,
+        fields: e.fields,
+        deadline: e.deadline,
+        source: e.source,
+        sessionTitle: e.sessionTitle,
+      });
+      call.onApprovalRequested();
+      break;
+    case "secure_form_cancelled":
+      chat.cancelSecureForm(e.id);
       break;
     case "file_shared":
       chat.showSharedFile(e.file);

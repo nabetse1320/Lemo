@@ -472,12 +472,16 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 10px 10px 6px 16px;
 }
 
+/* Si no cabe todo, se recorta el proveedor y el modelo, nunca los botones. */
 .chat-title {
   display: flex;
   align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
   gap: 8px;
   font-weight: 600;
   font-size: 15px;
@@ -497,7 +501,12 @@ select {
 
 .chat-actions {
   display: flex;
+  flex: none;
   gap: 2px;
+}
+
+.voice-btn.is-muted {
+  color: var(--muted);
 }
 
 .icon-btn {
@@ -698,6 +707,109 @@ select {
   border-radius: 12px;
   background: rgba(167, 123, 255, 0.16);
   border: 1px solid rgba(122, 69, 240, 0.35);
+}
+
+/* Formulario seguro: los valores ocultos no los ve Lemo. */
+.secure-forms {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 12px 8px;
+}
+
+.secure-form {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(167, 123, 255, 0.16);
+  border: 1px solid rgba(122, 69, 240, 0.35);
+}
+
+.secure-form-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+
+.secure-form-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.secure-form-source {
+  min-width: 0;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.secure-form-source,
+.secure-form-site,
+.secure-field-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.secure-form-title {
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+
+.secure-form-reason,
+.secure-form-site {
+  margin: 0 0 6px;
+  line-height: 1.35;
+}
+
+.secure-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 8px 0;
+}
+
+.secure-field-label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.secure-field-input {
+  display: flex;
+  gap: 6px;
+}
+
+.secure-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(122, 69, 240, 0.35);
+  background: rgba(0, 0, 0, 0.18);
+  color: inherit;
+  font: inherit;
+}
+
+.secure-input:focus {
+  outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: 0;
+}
+
+.secure-toggle {
+  flex: none;
+  padding: 4px 10px;
+}
+
+.secure-form-error {
+  margin: 4px 0;
+  color: #ff8a8a;
+  font-size: 12.5px;
 }
 
 .approval-text {
@@ -1804,10 +1916,34 @@ select {
 /* Cabecera: nombre y proveedor/modelo activos */
 
 .chat-heading {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   line-height: 1.25;
+}
+
+/* Etiqueta con el proveedor y el modelo completos, al pasar el ratón cuando están recortados. */
+.chat-heading.show-full::after {
+  content: attr(data-full);
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 50;
+  width: max-content;
+  max-width: 260px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--text, #fff);
+  background: rgba(24, 20, 36, 0.96);
+  border: 1px solid rgba(122, 69, 240, 0.4);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
 }
 
 .chat-name {
@@ -1816,7 +1952,7 @@ select {
 }
 
 .chat-sub {
-  max-width: 240px;
+  max-width: 100%;
   font-size: 11.5px;
   font-weight: 400;
   color: var(--muted);
@@ -2254,6 +2390,34 @@ select {
   white-space: nowrap;
 }
 
+/* Lectura en voz alta de una respuesta: «Saltar» y «Silenciar». */
+.speech-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px 6px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid rgba(122, 69, 240, 0.25);
+}
+
+.speech-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.speech-btn {
+  flex: none;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
 .call-bar .level-meter {
   flex: 1;
   min-width: 24px;
@@ -2614,6 +2778,8 @@ select {
 /* Lo que va alrededor de la conversación no se encoge: si falta sitio, solo se acorta la lista. */
 .chat-content > .call-bar,
 .chat-content > .status-line,
+.chat-content > .speech-bar,
+.chat-content > .secure-forms,
 .chat-content > .approval,
 .chat-main > .input-row {
   flex: none;
@@ -3382,7 +3548,7 @@ select {
   background: var(--accent);
 }
 
-.chat-main:not(.is-camera):has(> .input-row.liquid):not(:has(> .attach-tray:not([hidden]))) > .chat-content:not(:has(> :is(.status-line, .approval, .context-panel):not([hidden]))) {
+.chat-main:not(.is-camera):has(> .input-row.liquid):not(:has(> .attach-tray:not([hidden]))) > .chat-content:not(:has(> :is(.status-line, .speech-bar, .approval, .secure-forms, .context-panel):not([hidden]))) {
   margin-bottom: -52px;
 
   & > .messages {

@@ -278,6 +278,7 @@ export function parseBrowserRequest(raw: unknown): BrowserActionRequest {
       }
       req.text = raw.text;
       if (raw.submit !== undefined) req.submit = parseBool(raw.submit, "submit");
+      if (raw.secret === "text" || raw.secret === "password") req.secret = raw.secret;
       break;
     case "key":
       if (!isBrowserKey(raw.key)) throw badRequest(`Tecla no soportada. Usa una de: ${BROWSER_KEYS.join(", ")}.`);
@@ -1160,22 +1161,27 @@ async function typeInto(t: Target, req: BrowserActionRequest): Promise<BrowserAc
   const text = req.text ?? "";
   const sharedId = await locate(t, ref);
   const probe = parseProbe(await evaluate(t, INSPECT_FN, [{ sharedId }, { type: "string", value: text }]));
-  if (probe.kind === "password") {
+  if (probe.kind === "password" && req.secret !== "password") {
     throw new BrowserError(
       "password_field",
       409,
-      "Es un campo de contraseña: Lemo no escribe contraseñas. Usa la acción handoff para que el usuario inicie sesión él.",
+      "Es un campo de contraseña: Lemo no escribe aquí contraseñas que conozca el modelo. Pide los datos al usuario con " +
+        "secure_form y escribe aquí el marcador de la contraseña, o usa handoff para que inicie sesión él.",
     );
+  }
+  if (req.secret === "password" && probe.kind !== "password") {
+    throw badRequest(`Ese marcador es una contraseña y [${ref}] no es un campo de contraseña: busca el campo de contraseña de la página.`);
   }
   if (probe.kind === "select") {
     if (probe.chosen === undefined) {
       const list = probe.options.length > 0 ? probe.options.join(" | ") : "(ninguna)";
-      throw badRequest(`No hay ninguna opción que contenga «${clip(text, 80)}». Opciones: ${list}.`);
+      const what = req.secret ? "ese valor" : `«${clip(text, 80)}»`;
+      throw badRequest(`No hay ninguna opción que contenga ${what}. Opciones: ${list}.`);
     }
     return finish(t, `Elegí «${probe.chosen}» en [${ref}].`, req.preview);
   }
   await clickElement(t, sharedId);
-  await replaceText(t, text, probe.multiline);
+  await replaceText(t, text, probe.kind === "other" && probe.multiline);
   if (!req.submit) return finish(t, `Escrito en [${ref}].`, req.preview);
   const b = await before(t);
   await pressKeys(t, keyPress(KEY_VALUES.Enter));

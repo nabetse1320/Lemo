@@ -6,6 +6,7 @@ import { doneEvent, emitPart } from "./visible";
 import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
 import { PHONE_TOOL_DESCRIPTION, PHONE_TOOL_NAME, PHONE_TOOL_PARAMETERS } from "../phone";
 import { PC_TOOL_DESCRIPTION, PC_TOOL_NAME, PC_TOOL_PARAMETERS, PC_TOOL_PARAMETERS_TEXT } from "../pc";
+import { SECURE_FORM_TOOL_DESCRIPTION, SECURE_FORM_TOOL_NAME, SECURE_FORM_TOOL_PARAMETERS } from "../secure-form";
 import OpenAI from "openai";
 import type { CharacterState, SessionTurn, Settings } from "../../shared/types";
 import { getProvider, webSearchMode } from "../../shared/types";
@@ -490,6 +491,16 @@ export class ResponsesAssistant implements IAssistant {
         name: PHONE_TOOL_NAME,
         description: PHONE_TOOL_DESCRIPTION,
         parameters: PHONE_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    // Formularios seguros: texto, así que con o sin visión.
+    if (this.deps.secureForm) {
+      tools.push({
+        type: "function",
+        name: SECURE_FORM_TOOL_NAME,
+        description: SECURE_FORM_TOOL_DESCRIPTION,
+        parameters: SECURE_FORM_TOOL_PARAMETERS,
         strict: false,
       });
     }

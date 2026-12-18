@@ -19,6 +19,7 @@ const api: LemoAPI = {
   stop: () => ipcRenderer.send(IPC.stop),
   newConversation: () => ipcRenderer.send(IPC.newConversation),
   respondApproval: (id, approved, choice) => ipcRenderer.send(IPC.respondApproval, id, approved, choice),
+  submitSecureForm: (id, values) => ipcRenderer.invoke(IPC.submitSecureForm, id, values),
   getSettings: () => ipcRenderer.invoke(IPC.getSettings),
   saveSettings: (patch) => ipcRenderer.invoke(IPC.saveSettings, patch),
   setApiKey: (provider, key) => ipcRenderer.invoke(IPC.setApiKey, provider, key),

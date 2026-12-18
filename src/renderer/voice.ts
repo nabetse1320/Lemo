@@ -256,6 +256,26 @@ export function cancelSpeech(): void {
   if (stopped) listener?.onEnd?.();
 }
 
+/**
+ * Salta la lectura en curso y sigue con la siguiente en espera (si hay). Dispara el onEnd de la que
+ * se salta.
+ */
+export function skipSpeech(): void {
+  if (!hasSpeech()) return;
+  const stopped = playback;
+  if (!stopped) return;
+  playback = null;
+  speechSynthesis.cancel();
+  stopped.events?.onEnd?.();
+  listener?.onEnd?.();
+  playNext();
+}
+
+/** Lecturas que esperan después de la actual. */
+export function queuedSpeech(): number {
+  return queue.length;
+}
+
 /** ¿Hay una lectura en curso? */
 export function isSpeaking(): boolean {
   return playback !== null;

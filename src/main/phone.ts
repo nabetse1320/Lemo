@@ -167,6 +167,7 @@ export function phoneApprovalSummary(a: PhoneAction): string {
     case "swipe":
       return "Lemo quiere deslizar en la pantalla de tu teléfono.";
     case "type": {
+      if (a.secret) return "Lemo quiere escribir en tu teléfono un dato del formulario seguro (sin verlo).";
       const text = a.text ?? "";
       const preview = text.length > 60 ? `${text.slice(0, 59)}…` : text;
       return `Lemo quiere escribir en tu teléfono: «${preview}».`;

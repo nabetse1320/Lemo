@@ -26,6 +26,7 @@ import app.lemo.android.service.BackgroundAlerts
 import app.lemo.android.protocol.PAIR_CODE_LENGTH
 import app.lemo.android.protocol.PairLink
 import app.lemo.android.protocol.PendingApproval
+import app.lemo.android.protocol.PendingSecureForm
 import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.SessionSummary
@@ -34,6 +35,7 @@ import app.lemo.android.protocol.TasksResponse
 import app.lemo.android.protocol.normalizePairCode
 import app.lemo.android.protocol.parseHostAddress
 import app.lemo.android.protocol.parsePairLink
+import app.lemo.android.voice.SpeakState
 import app.lemo.android.voice.Speaker
 import app.lemo.android.voice.SpeechInput
 import java.text.SimpleDateFormat
@@ -104,6 +106,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Permisos pendientes de todas las conversaciones (clave: id del permiso). */
     private val _approvals = MutableStateFlow<Map<String, PendingApproval>>(emptyMap())
     val approvals: StateFlow<Map<String, PendingApproval>> = _approvals.asStateFlow()
+
+    /** Formularios seguros pendientes (solo la definición de los campos; los valores no se guardan). */
+    private val _secureForms = MutableStateFlow<Map<String, PendingSecureForm>>(emptyMap())
+    val secureForms: StateFlow<Map<String, PendingSecureForm>> = _secureForms.asStateFlow()
 
     private val _speakReplies = MutableStateFlow(prefs.getBoolean(KEY_SPEAK, false))
     val speakReplies: StateFlow<Boolean> = _speakReplies.asStateFlow()
@@ -245,6 +251,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _sessions.value = SessionsUi()
             _chat.value = ChatUi()
             _approvals.value = emptyMap()
+            _secureForms.value = emptyMap()
             resetTasks()
         } else if (config.hostId != pairedHostId) {
             // Emparejado con otro portátil (o el primero): se descarta todo lo del anterior.
@@ -256,6 +263,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _sessions.value = SessionsUi()
             _chat.value = ChatUi()
             _approvals.value = emptyMap()
+            _secureForms.value = emptyMap()
             resetTasks()
             _screen.value = Screen.Sessions
             refreshAll()
@@ -307,6 +315,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val status = repo.brainStatus()
                 _approvals.value = status.approvals.associateBy { it.id }
+                status.secureForms?.let { forms -> _secureForms.value = forms.associateBy { it.id } }
                 _sessions.update { it.copy(brain = status) }
                 val open = _chat.value.sessionId
                 if (open != null && open in status.busy) _chat.update { it.copy(busy = true) }
@@ -536,6 +545,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (e.status != 404) {
                     if (previous != null) _approvals.update { it + (id to previous) }
                     toast(e.message)
+                }
+            }
+        }
+    }
+
+    /**
+     * Manda lo que escribió el usuario en un formulario seguro (values = null: cancelar). Los valores
+     * solo pasan por aquí hacia el portátil: no se guardan ni se registran.
+     */
+    fun submitSecureForm(id: String, values: Map<String, String>?, onFail: () -> Unit = {}) {
+        val previous = _secureForms.value[id]
+        _secureForms.update { it - id }
+        viewModelScope.launch {
+            try {
+                repo.submitSecureForm(id, values)
+            } catch (e: LemoException) {
+                if (e.status != 404) {
+                    if (previous != null) _secureForms.update { it + (id to previous) }
+                    onFail()
+                    toast(e.message)
+                } else if (values != null) {
+                    toast("Ese formulario ya no estaba pendiente.")
                 }
             }
         }
@@ -969,6 +1000,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 it + (event.id to PendingApproval(event.id, live.sessionId, event.summary, System.currentTimeMillis(), event.kind, event.choices))
             }
             is AgentEvent.ApprovalResolved -> _approvals.update { it - event.id }
+            is AgentEvent.SecureFormRequest -> _secureForms.update {
+                it + (event.form.id to event.form.copy(sessionId = live.sessionId, at = System.currentTimeMillis()))
+            }
+            is AgentEvent.SecureFormResolved -> _secureForms.update { it - event.id }
             // Los avisos no van al chat (los muestra el sistema).
             is AgentEvent.Notification -> Unit
             AgentEvent.TasksChanged -> onTasksChanged()
@@ -1011,7 +1046,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             is AgentEvent.TextDelta -> appendDelta(event.text)
             is AgentEvent.Progress -> _chat.update { it.copy(status = event.text) }
             is AgentEvent.Action -> _chat.update { it.copy(status = "⚙ ${event.label}") }
-            is AgentEvent.MessageDone -> finishMessage(event.text)
+            is AgentEvent.MessageDone -> finishMessage(event.rest ?: event.text)
+            is AgentEvent.MessagePart -> finishMessage(event.text, done = false)
             is AgentEvent.RemoteScreen -> showRemoteScreen(sid, event)
             is AgentEvent.ScreenTarget -> changeScreenTarget(event.target, event.label)
             is AgentEvent.FileShared -> addFile(event.file)
@@ -1040,7 +1076,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return key
     }
 
-    private fun finishMessage(text: String) {
+    /** Cierra la burbuja en curso con su texto. done = false: Lemo sigue trabajando (MessagePart). */
+    private fun finishMessage(text: String, done: Boolean = true) {
         val key = streamKey
         streamKey = null
         if (key != null) {
@@ -1052,10 +1089,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else if (text.isNotBlank()) {
             addItem(ChatItem.Lemo(nextKey(), text, streaming = false, files = emptyList()))
         }
-        _chat.update { it.copy(busy = false, status = null) }
-        sendingNew = false
+        if (done) {
+            _chat.update { it.copy(busy = false, status = null) }
+            sendingNew = false
+        }
         if (_speakReplies.value) speaker.speak(spokenReply(text))
     }
+
+    /** Lo que está leyendo Lemo en voz alta (para «Saltar» y «Silenciar»). */
+    val speaking: StateFlow<SpeakState> get() = speaker.state
+
+    /** Pasa al siguiente mensaje de la lectura. */
+    fun skipSpeech() = speaker.skip()
+
+    /** Deja de leer y apaga la lectura de respuestas. */
+    fun muteSpeech() = setSpeakReplies(false)
 
     private fun addFile(file: SharedFile) {
         val key = streamKey ?: startStream()

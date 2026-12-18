@@ -4,10 +4,12 @@
 //   - approval_request (permiso o petición de ayuda de una conversación del portátil): tarjeta en el chat y,
 //     si Lemo no está delante, aviso de Windows. La respuesta vuelve al portátil (id con prefijo "host:").
 //   - approval_resolved: se cierran la tarjeta y su aviso.
+//   - secure_form_request / secure_form_resolved: igual, con la tarjeta de formulario seguro. Los valores
+//     se mandan al portátil (submitSecureForm) y no se guardan aquí.
 //   - pc_request / pc_cancel: encargos del portátil para este PC (van a PcTasks, ver pc-tasks.ts).
 // Empieza «desde ahora»: no reproduce el historial. Tras una caída reconecta con el cursor (after + epoch).
 import { Notification, nativeImage } from "electron";
-import type { AgentEnvelope, BrainStatus } from "../../shared/host-protocol";
+import type { AgentEnvelope, BrainStatus, SecureFormField, SecureFormSpec } from "../../shared/host-protocol";
 import type { AssistantEvent } from "../../shared/types";
 import { HostAbortedError, HostApiError, HostError, type HostClient } from "./client";
 import {
@@ -55,6 +57,49 @@ export interface HostAlertsDeps {
   openSession: (sessionId: string) => void;
   /** Icono de la app para los avisos. */
   iconPath: string;
+  /** Cambió el número de formularios seguros del portátil en el chat. */
+  onFormsChange?: (open: number) => void;
+}
+
+/** Formulario seguro del portátil que está en el chat y sin cerrar. */
+interface PendingForm {
+  spec: SecureFormSpec;
+  deadline: number;
+  sessionTitle?: string;
+}
+
+/** Lee la definición de un formulario de un evento o del estado del host (nunca trae valores). */
+function formSpec(raw: Record<string, unknown>): SecureFormSpec | null {
+  const title = str(raw.title);
+  if (!title || !Array.isArray(raw.fields)) return null;
+  const fields: SecureFormField[] = [];
+  for (const f of raw.fields) {
+    if (typeof f !== "object" || f === null) continue;
+    const r = f as Record<string, unknown>;
+    const name = str(r.name);
+    const label = str(r.label);
+    const kind = r.kind === "email" || r.kind === "password" || r.kind === "code" ? r.kind : "text";
+    if (!name || !label) continue;
+    fields.push({ name, label, kind, secret: r.secret === true });
+  }
+  if (fields.length === 0) return null;
+  return {
+    title,
+    ...(str(raw.reason) ? { reason: str(raw.reason) } : {}),
+    ...(str(raw.site) ? { site: str(raw.site) } : {}),
+    fields,
+  };
+}
+
+function formEvent(hostId: string, form: PendingForm): AssistantEvent {
+  return {
+    type: "secure_form_request",
+    id: HOST_APPROVAL_PREFIX + hostId,
+    deadline: form.deadline,
+    source: "host",
+    ...(form.sessionTitle ? { sessionTitle: form.sessionTitle } : {}),
+    ...form.spec,
+  };
 }
 
 /** Permiso del portátil que está en el chat y sin cerrar. */
@@ -122,6 +167,8 @@ export class HostAlerts {
   private readonly closed = new RecentIds(REMEMBERED_IDS);
   /** Tarjetas de permiso en el chat y sin cerrar, por id del host. */
   private readonly cards = new Map<string, PendingCard>();
+  /** Formularios seguros en el chat y sin cerrar, por id del host. */
+  private readonly forms = new Map<string, PendingForm>();
   /**
    * Avisos de Windows abiertos, por clave. Hay que guardar la referencia: si no, Electron los recoge y
    * dejan de llegar sus clics.
@@ -170,6 +217,32 @@ export class HostAlerts {
     }
   }
 
+  /**
+   * Valores (o, con null, cancelación) de un formulario del portátil (id "host:<id>"). true si llegó o ya
+   * no estaba pendiente (404: se cierra). false si falló: la tarjeta sigue y se puede reintentar.
+   */
+  async submitForm(id: string, values: Record<string, string> | null): Promise<boolean> {
+    if (!id.startsWith(HOST_APPROVAL_PREFIX)) return false;
+    const hostId = id.slice(HOST_APPROVAL_PREFIX.length);
+    const client = this.deps.getClient();
+    if (!client) {
+      this.closeForm(hostId);
+      return true;
+    }
+    try {
+      await client.submitSecureForm(values === null ? { id: hostId, cancel: true } : { id: hostId, values });
+      this.closeForm(hostId);
+      return true;
+    } catch (err) {
+      if (err instanceof HostApiError && err.status === 404) {
+        this.closeForm(hostId);
+        return true;
+      }
+      this.deps.emit({ type: "error", message: "No pude enviar el formulario al portátil. Sigue pendiente: vuelve a intentarlo." });
+      return false;
+    }
+  }
+
   /** Apaga la conexión y cierra los avisos (al salir de la app). */
   dispose(): void {
     this.disposed = true;
@@ -177,7 +250,7 @@ export class HostAlerts {
     this.client = null;
     // Los avisos (recordatorios, resultados) se quedan en el centro de notificaciones de Windows;
     // los permisos se quitan porque ya no se pueden responder desde aquí.
-    for (const key of [...this.toasts.keys()]) if (key.startsWith("a:")) this.closeToast(key);
+    for (const key of [...this.toasts.keys()]) if (key.startsWith("a:") || key.startsWith("f:")) this.closeToast(key);
     this.toasts.clear();
   }
 
@@ -272,6 +345,19 @@ export class HostAlerts {
         if (id !== undefined) this.closeApproval(id);
         break;
       }
+      case "secure_form_request": {
+        const id = str(event.id);
+        const spec = formSpec(event);
+        if (id === undefined || !spec) break;
+        const deadline = typeof event.deadline === "number" ? event.deadline : this.hostNow() + 10 * 60_000;
+        void this.showForm(client, id, envelope.sessionId, spec, deadline, true, signal);
+        break;
+      }
+      case "secure_form_resolved": {
+        const id = str(event.id);
+        if (id !== undefined) this.closeForm(id);
+        break;
+      }
       case "resync":
         void this.syncPending(client, signal);
         break;
@@ -326,6 +412,37 @@ export class HostAlerts {
     }
   }
 
+  /** Muestra la tarjeta de un formulario del portátil y, si Lemo no está delante y `notify`, un aviso. */
+  private async showForm(
+    client: HostClient,
+    hostId: string,
+    sessionId: string,
+    spec: SecureFormSpec,
+    deadline: number,
+    notify: boolean,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.closed.has(hostId) || !this.seen.add(`f:${hostId}`)) return;
+    const sessionTitle = await this.titleOf(client, sessionId);
+    if (signal.aborted || this.closed.has(hostId)) return;
+    // El plazo llega con el reloj del host: se pasa al de este equipo.
+    const form: PendingForm = { spec, deadline: deadline - this.clockOffsetMs, ...(sessionTitle ? { sessionTitle } : {}) };
+    this.forms.set(hostId, form);
+    this.deps.onFormsChange?.(this.forms.size);
+    this.deps.emit(formEvent(hostId, form));
+    if (notify && !this.deps.lemoInFront()) {
+      this.toast(`f:${hostId}`, "Lemo te pide datos", clipText(spec.title, APPROVAL_BODY_MAX), () => this.deps.showLemo());
+    }
+  }
+
+  private closeForm(hostId: string): void {
+    this.closed.add(hostId);
+    const had = this.forms.delete(hostId);
+    this.closeToast(`f:${hostId}`);
+    this.deps.emit({ type: "secure_form_cancelled", id: HOST_APPROVAL_PREFIX + hostId });
+    if (had) this.deps.onFormsChange?.(this.forms.size);
+  }
+
   /** Permisos pendientes del host (GET /v1/brain/status) que aún no se mostraron. */
   private async syncPending(client: HostClient, signal: AbortSignal): Promise<void> {
     if (!this.deps.alerts()) return;
@@ -353,6 +470,11 @@ export class HostAlerts {
         pending.kind === "handoff",
         signal,
       );
+    }
+    for (const form of status.secureForms ?? []) {
+      if (now >= form.deadline) continue;
+      const spec = formSpec(form as unknown as Record<string, unknown>);
+      if (spec) await this.showForm(client, form.id, form.sessionId, spec, form.deadline, false, signal);
     }
   }
 

@@ -64,6 +64,12 @@ class LemoNotifier(context: Context, private val repo: LemoRepository) {
                 if (!repo.isForeground) showApproval(live.sessionId, event.id, event.summary, event.kind == "handoff", event.choices.isNotEmpty())
             // Resuelto en cualquier sitio (también en la app): el aviso ya no hace falta.
             is AgentEvent.ApprovalResolved -> cancelApproval(app, event.id)
+            // Formulario seguro: el aviso solo dice qué pide; los campos se rellenan en la app.
+            is AgentEvent.SecureFormRequest ->
+                if (!repo.isForeground) {
+                    showApproval(live.sessionId, event.form.id, "Lemo te pide datos: ${event.form.title}. Toca para rellenarlos en Lemo.", question = true)
+                }
+            is AgentEvent.SecureFormResolved -> cancelApproval(app, event.id)
             else -> Unit
         }
     }

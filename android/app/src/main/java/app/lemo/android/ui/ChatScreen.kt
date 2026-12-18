@@ -134,6 +134,17 @@ fun ChatScreen(vm: AppViewModel) {
 
     val hostName = config?.hostName?.takeIf { it.isNotBlank() } ?: "el portátil"
     val sessionApprovals = chat.sessionId?.let { id -> approvals.values.filter { it.sessionId == id } }.orEmpty()
+    val secureForms by vm.secureForms.collectAsStateWithLifecycle()
+    val sessionForms = chat.sessionId?.let { id -> secureForms.values.filter { it.sessionId == id } }.orEmpty()
+    // Con un formulario seguro abierto, Android no deja capturar la pantalla de la app.
+    val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
+    androidx.compose.runtime.DisposableEffect(activity, sessionForms.isNotEmpty()) {
+        val secure = sessionForms.isNotEmpty()
+        if (secure) activity?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            if (secure) activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
 
     // El historial ocupa toda la pantalla y pasa por debajo de la cabecera y de la caja de escribir,
     // que son de cristal líquido: se graba (listSource) para que ellas lo vean y lo doblen.
@@ -236,7 +247,9 @@ fun ChatScreen(vm: AppViewModel) {
                 .imePadding()
                 .navigationBarsPadding(),
         ) {
-            val status = chat.status ?: if (chat.busy && sessionApprovals.isEmpty()) "Lemo está pensando…" else null
+            val speaking by vm.speaking.collectAsStateWithLifecycle()
+            SpeechBar(speaking, onSkip = vm::skipSpeech, onMute = vm::muteSpeech)
+            val status = chat.status ?: if (chat.busy && sessionApprovals.isEmpty() && sessionForms.isEmpty()) "Lemo está pensando…" else null
             if (status != null) StatusLine(status)
 
             sessionApprovals.forEach { approval ->
@@ -245,6 +258,10 @@ fun ChatScreen(vm: AppViewModel) {
                     onAnswer = vm::respondApproval,
                     onOpenScreen = { vm.openRemoteScreen(approval.sessionId) },
                 )
+            }
+
+            sessionForms.forEach { form ->
+                SecureFormCard(form = form, onSubmit = { id, values -> vm.submitSecureForm(id, values) })
             }
 
             if (chat.attachments.isNotEmpty()) {

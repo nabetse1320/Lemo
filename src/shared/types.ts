@@ -1,6 +1,6 @@
 // Contrato compartido entre main, preload y renderer. No importar electron aquí.
 
-import type { BrainModel, BrainStatus, PairCodeResponse, ScheduledTask, TaskPatch, TaskRunsResponse, TasksResponse } from "./host-protocol";
+import type { BrainModel, BrainStatus, PairCodeResponse, ScheduledTask, SecureFormSpec, TaskPatch, TaskRunsResponse, TasksResponse } from "./host-protocol";
 import type { FaceExpression } from "./expressions";
 
 export type CharacterState =
@@ -831,6 +831,14 @@ export type AssistantEvent =
   /** Un permiso pendiente dejó de estarlo (lo respondieron en otro dispositivo o caducó): ocultarlo. */
   | { type: "approval_cancelled"; id: string }
   /**
+   * Lemo pide datos con un formulario seguro (herramienta secure_form): solo la definición de los
+   * campos, nunca valores. Responder con submitSecureForm(id, valores | null). source "host": lo pide
+   * una conversación del portátil (id con prefijo "host:").
+   */
+  | ({ type: "secure_form_request"; id: string; deadline: number; source?: "host"; sessionTitle?: string } & SecureFormSpec)
+  /** El formulario se envió, se canceló o caducó (aquí o en otro dispositivo): cerrar la tarjeta. */
+  | { type: "secure_form_cancelled"; id: string }
+  /**
    * Nueva captura de la pantalla del HOST tomada por Lemo (no se emite para este PC): el chat
    * muestra una miniatura en vivo mientras trabaja. dataUrl = "data:image/jpeg;base64,…".
    */
@@ -1004,6 +1012,11 @@ export interface LemoAPI {
   stop(): void;
   newConversation(): void;
   respondApproval(id: string, approved: boolean, choice?: number): void;
+  /**
+   * Envía (o, con null, cancela) un formulario seguro. Los valores van solo al proceso principal (o al
+   * portátil): no pasan por el modelo ni se guardan. false si no se pudo enviar (la tarjeta sigue).
+   */
+  submitSecureForm(id: string, values: Record<string, string> | null): Promise<boolean>;
   getSettings(): Promise<PublicSettings>;
   saveSettings(patch: SettingsPatch): Promise<PublicSettings>;
   /** Guarda la clave de API de un proveedor. "" la borra. */
@@ -1271,6 +1284,7 @@ export const IPC = {
   stop: "lemo:stop", // send()
   newConversation: "lemo:new-conversation", // send()
   respondApproval: "lemo:respond-approval", // send(id, approved)
+  submitSecureForm: "lemo:submit-secure-form", // invoke(id, values | null) -> boolean
   getSettings: "lemo:get-settings", // invoke() -> PublicSettings
   saveSettings: "lemo:save-settings", // invoke(patch) -> PublicSettings
   setApiKey: "lemo:set-api-key", // invoke(provider, key) -> PublicSettings

@@ -20,6 +20,7 @@ import {
   type PhoneRunResult,
 } from "../../main/phone";
 import type { AdbBridge, AdbResult } from "../adb";
+import { hasPlaceholder, type SecretVault } from "../../main/secure-form";
 import type { AgentEventPayload } from "./events";
 import { BrainError } from "./types";
 
@@ -45,6 +46,8 @@ interface Waiting {
   sessionId: string;
   timer: ReturnType<typeof setTimeout>;
   done: (r: PhoneResultRequest) => void;
+  /** type de un formulario seguro: el móvil lo recoge una vez con POST /v1/agent/phone/secret. */
+  secret?: { text: string; password: boolean };
 }
 
 export interface HostPhoneDeps {
@@ -138,11 +141,27 @@ export class HostPhone {
   forSession(
     sessionId: string,
     requestApproval: (summary: string, opts?: ApprovalOptions) => Promise<boolean>,
+    vault?: SecretVault,
   ): IPhone {
     return {
       describe: (input) => phoneLabel(input),
-      run: (input, signal) => this.run(sessionId, requestApproval, input, signal),
+      run: async (input, signal) => {
+        const result = await this.run(sessionId, requestApproval, input, signal, vault);
+        return vault ? { ...result, text: vault.scrub(result.text) } : result;
+      },
     };
+  }
+
+  /** POST /v1/agent/phone/secret: el texto de un type de formulario seguro, una sola vez. null si no hay. */
+  takeSecret(raw: unknown): { text: string; password: boolean } | null {
+    if (typeof raw !== "object" || raw === null) throw bad("El cuerpo debe ser un objeto JSON.");
+    const id = (raw as Record<string, unknown>).id;
+    if (typeof id !== "string" || !ID_RE.test(id)) throw bad("Id no válido.");
+    const w = this.waiting.get(id);
+    const secret = w?.secret;
+    if (!w || !secret) return null;
+    delete w.secret;
+    return secret;
   }
 
   private async run(
@@ -150,15 +169,31 @@ export class HostPhone {
     requestApproval: (summary: string, opts?: ApprovalOptions) => Promise<boolean>,
     input: Record<string, unknown>,
     signal: AbortSignal,
+    vault?: SecretVault,
   ): Promise<PhoneRunResult> {
     const label = phoneLabel(input);
     const fail = (text: string): PhoneRunResult => ({ label, text, isError: true });
     if (signal.aborted) return fail(STOPPED);
-    const action = parsePhoneAction(input);
-    if (typeof action === "string") return fail(action);
+    const parsed = parsePhoneAction(input);
+    if (typeof parsed === "string") return fail(parsed);
+    let action: PhoneAction = parsed;
+    // Formularios seguros: el valor no va en el evento; el móvil lo recoge aparte (takeSecret).
+    let secret: { text: string; password: boolean } | undefined;
+    if (action.action === "type" && hasPlaceholder(action.text)) {
+      const resolved = vault?.resolve(action.text);
+      if (!resolved) return fail("No hay valores de formularios en esta conversación: pídelos con secure_form.");
+      if (!resolved.ok) return fail(resolved.error);
+      if (resolved.secret) {
+        secret = { text: resolved.text, password: resolved.password };
+        action = { ...action, text: "", secret: resolved.password ? "password" : "text" };
+      } else {
+        action = { ...action, text: resolved.text };
+      }
+    }
     const state = this.current();
     const appOn = !!state && (state.see || state.control);
-    const serial = this.deps.adb && this.deps.adbEnabled?.() ? await this.deps.adb.ready() : null;
+    // Los valores de formularios seguros solo los escribe la app (ADB los dejaría en la línea de órdenes).
+    const serial = !secret && this.deps.adb && this.deps.adbEnabled?.() ? await this.deps.adb.ready() : null;
     if (!appOn && !serial) return fail(OFF);
     const readOnly = PHONE_READ_ONLY.has(action.action);
     // La app escribe con tildes y encuentra las apps por su nombre: si su control está encendido, esas dos van por ella.
@@ -192,7 +227,7 @@ export class HostPhone {
       result = adbResult;
       if (adbResult.image?.startsWith("iVBOR")) mediaType = "image/png";
     } else {
-      result = await this.send(sessionId, action, signal);
+      result = await this.send(sessionId, action, signal, secret);
     }
     if (!result.ok) return fail(result.text || "El teléfono no pudo hacerlo.");
     const out: PhoneRunResult = { label, text: result.text || "Hecho.", isError: false };
@@ -202,7 +237,12 @@ export class HostPhone {
     return out;
   }
 
-  private send(sessionId: string, request: PhoneAction, signal: AbortSignal): Promise<PhoneResultRequest> {
+  private send(
+    sessionId: string,
+    request: PhoneAction,
+    signal: AbortSignal,
+    secret?: { text: string; password: boolean },
+  ): Promise<PhoneResultRequest> {
     const id = randomBytes(9).toString("base64url");
     const timeout = this.deps.timeoutMs ?? PHONE_RESULT_TIMEOUT_MS;
     const extra = request.action === "wait" ? (request.seconds ?? 1) * 1000 : 0;
@@ -221,7 +261,7 @@ export class HostPhone {
         timeout + extra,
       );
       signal.addEventListener("abort", onAbort, { once: true });
-      this.waiting.set(id, { sessionId, timer, done });
+      this.waiting.set(id, { sessionId, timer, done, ...(secret ? { secret } : {}) });
       this.deps.publish(sessionId, { type: "phone_request", id, request, deadline: this.now() + timeout + extra });
     });
   }

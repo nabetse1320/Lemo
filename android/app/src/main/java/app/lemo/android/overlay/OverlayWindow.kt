@@ -234,8 +234,23 @@ class OverlayWindow(
         update()
     }
 
+    /** Con un formulario seguro abierto, Android no deja capturar la ventana (ni «Ver la pantalla» de Lemo). */
+    private var secure = false
+
+    /** Lo llama el chat flotante mientras muestra un formulario seguro. */
+    fun setSecure(on: Boolean) = onMain {
+        if (secure == on) return@onMain
+        secure = on
+        update()
+    }
+
     private fun update() {
         if (!added) return
+        params.flags = if (secure) {
+            params.flags or WindowManager.LayoutParams.FLAG_SECURE
+        } else {
+            params.flags and WindowManager.LayoutParams.FLAG_SECURE.inv()
+        }
         try {
             wm.updateViewLayout(view, params)
         } catch (e: IllegalArgumentException) {

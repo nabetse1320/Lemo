@@ -165,6 +165,8 @@ type RouteName =
   | "agent_events"
   | "agent_phone_status"
   | "agent_phone_result"
+  | "agent_phone_secret"
+  | "agent_secure_form"
   | "agent_phone_adb"
   | "agent_pc_status"
   | "agent_pc_result"
@@ -288,6 +290,7 @@ function resolveRoute(path: string): Route | null {
       if (rest[2] === "status") return { name: "agent_phone_status", pattern: "/v1/agent/phone/status", methods: ["POST"] };
       if (rest[2] === "result") return { name: "agent_phone_result", pattern: "/v1/agent/phone/result", methods: ["POST"] };
       if (rest[2] === "adb") return { name: "agent_phone_adb", pattern: "/v1/agent/phone/adb", methods: ["GET", "POST"] };
+      if (rest[2] === "secret") return { name: "agent_phone_secret", pattern: "/v1/agent/phone/secret", methods: ["POST"] };
     }
     if (rest.length === 3 && rest[1] === "pc") {
       if (rest[2] === "status") return { name: "agent_pc_status", pattern: "/v1/agent/pc/status", methods: ["POST"] };
@@ -307,6 +310,8 @@ function resolveRoute(path: string): Route | null {
         return { name: "agent_stop", pattern: "/v1/agent/stop", methods: ["POST"] };
       case "approval":
         return { name: "agent_approval", pattern: "/v1/agent/approval", methods: ["POST"] };
+      case "secure-form":
+        return { name: "agent_secure_form", pattern: "/v1/agent/secure-form", methods: ["POST"] };
       case "events":
         return { name: "agent_events", pattern: "/v1/agent/events", methods: ["GET"] };
       default:
@@ -851,6 +856,20 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         authenticate(deps, req);
         deps.brain.pcStatus(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
         return { ok: true };
+      }
+      case "agent_secure_form": {
+        authenticate(deps, req);
+        // Nunca se registra el contenido: son los datos que el usuario escribió en el formulario.
+        if (!deps.brain.secureFormSubmit(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)))) {
+          throw new HostError(404, "not_found", "Ese formulario ya no está pendiente.");
+        }
+        return { ok: true };
+      }
+      case "agent_phone_secret": {
+        authenticate(deps, req);
+        const secret = deps.brain.phoneSecret(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+        if (!secret) throw new HostError(404, "not_found", "Ese dato ya no está disponible.");
+        return secret;
       }
       case "agent_pc_result": {
         authenticate(deps, req);
