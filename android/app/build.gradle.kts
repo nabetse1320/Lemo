@@ -12,8 +12,8 @@ android {
         applicationId = "app.lemo.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.8.13"
+        versionCode = 23
+        versionName = "0.8.14"
     }
 
     buildTypes {
