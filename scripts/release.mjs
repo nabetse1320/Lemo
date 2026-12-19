@@ -5,10 +5,13 @@
 // Uso:  npm run release                    sube el parche (0.1.0 → 0.1.1) y construye
 //       npm run release -- --same          construye sin cambiar la versión
 //       npm run release -- --sin-nativo    sin lemo-input.exe (computer use vuelve a PowerShell)
+//       npm run release -- --sin-whisper   sin lemo-whisper.exe (Whisper vuelve a transformers.js)
 //
 // Antes de tocar la versión compila el helper nativo de computer use (native/input-host, Rust) y
 // comprueba que responde. Si no hay cargo o la compilación falla, se detiene: así nunca sale un
 // instalador que, sin avisar, haga computer use con PowerShell.
+//
+// También compila whisper.cpp con Vulkan (scripts/build-whisper.mjs) y comprueba que el exe arranca.
 //
 // Lemo instalado busca las versiones nuevas en esta misma carpeta release/ (queda grabada en su
 // package.json como lemoUpdateDir), así que tras cada cambio basta con ejecutar este script.
@@ -18,6 +21,7 @@ import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildWhisper, whisperExe } from "./build-whisper.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const releaseDir = path.join(root, "release");
@@ -83,6 +87,32 @@ if (NATIVE) {
   console.warn("\nAviso: --sin-nativo, el instalador hará computer use con PowerShell.");
 }
 
+// 0b. Whisper nativo (lemo-whisper.exe)
+const WHISPER = !process.argv.includes("--sin-whisper");
+if (WHISPER) {
+  console.log("\nWhisper nativo: whisper.cpp con Vulkan");
+  try {
+    buildWhisper();
+  } catch (err) {
+    fail(`${err instanceof Error ? err.message : err}\nO usa --sin-whisper para un instalador con Whisper en la página.`);
+  }
+  // Prueba de humo: sin --model contesta un "fatal" (así se sabe que arranca y encuentra sus DLL).
+  let reply;
+  try {
+    execFileSync(whisperExe, [], { encoding: "utf8", timeout: 10_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+  } catch (err) {
+    try {
+      reply = JSON.parse(String(err.stdout ?? "").split("\n")[0]);
+    } catch {
+      reply = undefined;
+    }
+  }
+  if (reply?.type !== "fatal") fail(`lemo-whisper.exe no arranca bien: ${JSON.stringify(reply)}`);
+  console.log("Whisper nativo listo.");
+} else {
+  console.warn("\nAviso: --sin-whisper, el dictado con Whisper usará transformers.js.");
+}
+
 // 1. Versión
 const pkgPath = path.join(root, "package.json");
 const pkg = readJson(pkgPath);
@@ -130,6 +160,7 @@ await build({
       { from: "resources", to: ".", filter: ["icon.png", "*.ps1"] },
       // Helper nativo de computer use, compilado en el paso 0; sin él Lemo usa los .ps1.
       ...(NATIVE ? [{ from: "native/input-host/target/release", to: ".", filter: ["lemo-input.exe"] }] : []),
+      ...(WHISPER ? [{ from: "native/whisper/build", to: ".", filter: ["lemo-whisper.exe"] }] : []),
     ],
     // Electron ya descargado por npm: no se vuelve a bajar.
     electronDist: path.join(root, "node_modules", "electron", "dist"),
@@ -154,6 +185,9 @@ await build({
 });
 
 // El helper tiene que haber entrado en la app empaquetada; si no, no se publica el manifiesto.
+if (WHISPER && !existsSync(path.join(releaseDir, "win-unpacked", "resources", "lemo-whisper.exe"))) {
+  fail("El instalador se generó sin lemo-whisper.exe (release/win-unpacked/resources). No se publica el manifiesto.");
+}
 if (NATIVE && !existsSync(path.join(releaseDir, "win-unpacked", "resources", "lemo-input.exe"))) {
   fail("El instalador se generó sin lemo-input.exe (release/win-unpacked/resources). No se publica el manifiesto.");
 }

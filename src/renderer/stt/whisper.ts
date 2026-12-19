@@ -32,6 +32,26 @@ const WHISPER_ARTIFACTS: readonly string[] = [
 ];
 const ARTIFACT_KEYS = new Set(WHISPER_ARTIFACTS.map(normalizeForCompare));
 
+/**
+ * Whisper nativo (whisper.cpp con Vulkan en el proceso principal, src/main/stt/whisper-native.ts): mucho más
+ * rápido. Se usa si está disponible; si falla una vez, el resto de la sesión se usa transformers.js.
+ */
+let nativeOff = false;
+
+async function nativeStatus(model: WhisperModel): Promise<{ available: boolean; downloaded: boolean }> {
+  if (nativeOff || !window.lemo?.whisperNativeStatus) return { available: false, downloaded: false };
+  try {
+    return await window.lemo.whisperNativeStatus(model);
+  } catch {
+    return { available: false, downloaded: false };
+  }
+}
+
+function disableNative(err: unknown): void {
+  nativeOff = true;
+  console.warn("[whisper] whisper.cpp falló, uso transformers.js:", err);
+}
+
 /** Un único Worker para toda la app, creado la primera vez que hace falta. */
 let worker: Worker | null = null;
 let nextRequestId = 1;
@@ -117,6 +137,8 @@ export class WhisperRecognizer implements Recognizer {
 
 /** ¿Está el modelo descargado en la caché del navegador? */
 export async function whisperModelStatus(model: WhisperModel): Promise<WhisperModelStatus> {
+  const native = await nativeStatus(model);
+  if (native.available) return { downloaded: native.downloaded };
   if (typeof caches === "undefined") return { downloaded: false };
   const modelId = WHISPER_MODELS[model].id;
   try {
@@ -134,6 +156,17 @@ export async function prepareWhisper(
   model: WhisperModel,
   onProgress?: (progress: WhisperProgress) => void,
 ): Promise<void> {
+  if ((await nativeStatus(model)).available) {
+    const off = window.lemo.onWhisperNativeProgress((p) => onProgress?.(p));
+    try {
+      await window.lemo.whisperNativePrepare(model);
+      return;
+    } catch (err) {
+      disableNative(err);
+    } finally {
+      off();
+    }
+  }
   try {
     await call({ type: "load", id: newRequestId(), model }, onProgress);
   } catch (err) {
@@ -158,6 +191,14 @@ interface GpuLike {
 }
 
 async function transcribe(model: WhisperModel, audio: Float32Array): Promise<string> {
+  if ((await nativeStatus(model)).available) {
+    try {
+      const text = await window.lemo.whisperNativeTranscribe(model, audio.slice().buffer);
+      return text.trim();
+    } catch (err) {
+      disableNative(err);
+    }
+  }
   const reply = await call({ type: "transcribe", id: newRequestId(), model, audio });
   if (reply.type !== "result" || reply.op !== "transcribe") {
     throw new SttError("other", "Respuesta inesperada de Whisper.");

@@ -52,6 +52,8 @@ import {
   type WindowLayout,
   type WindowsSettingsPage,
   type ModelListDraft,
+  WHISPER_MODELS,
+  type WhisperModel,
 } from "../shared/types";
 import { Computer } from "./computer/computer";
 import { ScreenRouter } from "./screen";
@@ -99,6 +101,7 @@ import { Updater } from "./updates";
 import { windowsUI } from "./computer/windows-ui";
 import { ScreenViewer } from "./screen-viewer";
 import { WindowsSpeech } from "./stt/windows";
+import { WhisperNative, whisperNativeAvailable, whisperNativeDownloaded } from "./stt/whisper-native";
 import { transcribeWithOpenAI } from "./stt/openai";
 import { McpManager } from "./mcp/manager";
 import { McpHostSync } from "./mcp/host-sync";
@@ -137,6 +140,7 @@ const VOICE_CALL_HINT =
 
 /** Reconocimiento de voz de Windows: el auxiliar de PowerShell se arranca solo cuando hace falta. */
 const windowsSpeech = new WindowsSpeech();
+const whisperNative = new WhisperNative();
 
 app.setAppUserModelId("co.lemo.app");
 
@@ -1511,6 +1515,10 @@ function onIpc(channel: string, listener: (...args: unknown[]) => void): void {
 }
 
 /** Registra un canal invoke() aceptando solo llamadas de la ventana de Lemo. */
+function isWhisperModel(value: unknown): value is WhisperModel {
+  return typeof value === "string" && Object.hasOwn(WHISPER_MODELS, value);
+}
+
 function handleIpc(channel: string, listener: (...args: unknown[]) => unknown): void {
   ipcMain.handle(channel, (event, ...args: unknown[]) => {
     if (!isLemoSender(event.sender)) throw new Error("Origen no permitido.");
@@ -1602,6 +1610,25 @@ function registerIpc(): void {
     return transcribeWithOpenAI(apiKey, wav);
   });
 
+  handleIpc(IPC.whisperNativeStatus, async (model) => {
+    if (!isWhisperModel(model)) throw new Error("Modelo de Whisper no válido.");
+    const available = whisperNativeAvailable();
+    return { available, downloaded: available && (await whisperNativeDownloaded(model)) };
+  });
+  ipcMain.handle(IPC.whisperNativePrepare, (event, model: unknown) => {
+    if (!isLemoSender(event.sender)) throw new Error("Origen no permitido.");
+    if (!isWhisperModel(model)) throw new Error("Modelo de Whisper no válido.");
+    const sender = event.sender;
+    return whisperNative.prepare(model, (p) => { if (!sender.isDestroyed()) sender.send(IPC.whisperNativeProgress, p); });
+  });
+  handleIpc(IPC.whisperNativeTranscribe, (model, audio) => {
+    if (!isWhisperModel(model)) throw new Error("Modelo de Whisper no válido.");
+    if (!(audio instanceof ArrayBuffer) && !ArrayBuffer.isView(audio)) throw new Error("Audio no válido.");
+    const bytes = audio instanceof ArrayBuffer ? new Uint8Array(audio) : new Uint8Array(audio.buffer, audio.byteOffset, audio.byteLength);
+    const copy = new Float32Array(Math.floor(bytes.byteLength / 4));
+    new Uint8Array(copy.buffer).set(bytes.subarray(0, copy.byteLength));
+    return whisperNative.transcribe(model, copy);
+  });
   handleIpc(IPC.windowsListen, () => windowsSpeech.listen());
   onIpc(IPC.windowsStopListening, () => windowsSpeech.stop());
 
@@ -2145,6 +2172,7 @@ function quitApp(): void {
   // El router libera también el Computer local (computer) que le pasamos.
   screenRouter.dispose();
   windowsSpeech.dispose();
+  whisperNative.dispose();
   // Cierra las conexiones MCP y los programas de los servidores locales.
   void mcp.closeAll();
   void sessions.flush().then(() => app.quit());

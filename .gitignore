@@ -6,3 +6,5 @@ out/
 .env.*
 release/
 native/*/target/
+native/whisper/build/
+native/whisper/whisper.cpp/

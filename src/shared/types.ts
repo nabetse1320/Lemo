@@ -431,6 +431,14 @@ export const WHISPER_MODELS: Readonly<Record<WhisperModel, { id: string; label: 
   "large-v3-turbo": { id: "onnx-community/whisper-large-v3-turbo", label: "Preciso", approxSize: "unos 1,6 GB" },
 };
 
+/** Progreso de la descarga o carga del modelo de Whisper nativo (misma forma que WhisperProgress del renderer). */
+export interface WhisperNativeProgress {
+  phase: "download" | "load" | "ready";
+  fraction?: number;
+  loaded?: number;
+  total?: number;
+}
+
 export const OPENAI_TRANSCRIBE_MODEL = "gpt-transcribe";
 
 /** Resultado de escuchar una frase con el reconocedor de Windows. */
@@ -1030,6 +1038,13 @@ export interface LemoAPI {
    * había voz). Rechaza con un Error en español (sin clave de OpenAI, red, cuota...).
    */
   transcribeOpenAI(wav: ArrayBuffer): Promise<string>;
+  /** Whisper nativo (whisper.cpp con Vulkan): ¿disponible aquí? y ¿modelo descargado? */
+  whisperNativeStatus(model: WhisperModel): Promise<{ available: boolean; downloaded: boolean }>;
+  /** Descarga (si hace falta) y carga el modelo nativo; el progreso llega por onWhisperNativeProgress. */
+  whisperNativePrepare(model: WhisperModel): Promise<{ device: string; gpu: boolean }>;
+  /** Transcribe audio Float32 mono a 16 kHz (el buffer del Float32Array) con Whisper nativo. */
+  whisperNativeTranscribe(model: WhisperModel, audio: ArrayBuffer): Promise<string>;
+  onWhisperNativeProgress(cb: (progress: WhisperNativeProgress) => void): () => void;
   /** Escucha una frase con el reconocedor de Windows (arranca el proceso auxiliar si hace falta). */
   windowsListen(): Promise<WindowsListenResult>;
   /** Corta la escucha de Windows en curso: windowsListen resuelve con "cancelled". */
@@ -1292,6 +1307,10 @@ export const IPC = {
   openVoiceSettings: "lemo:open-voice-settings", // send()
   openWindowsSettings: "lemo:open-windows-settings", // send(page)
   transcribeOpenAI: "lemo:transcribe-openai", // invoke(wav: ArrayBuffer) -> string
+  whisperNativeStatus: "lemo:whisper-native-status", // invoke(model) -> { available, downloaded }
+  whisperNativePrepare: "lemo:whisper-native-prepare", // invoke(model) -> { device, gpu }
+  whisperNativeTranscribe: "lemo:whisper-native-transcribe", // invoke(model, audio) -> string
+  whisperNativeProgress: "lemo:whisper-native-progress", // main -> renderer: WhisperNativeProgress
   windowsListen: "lemo:windows-listen", // invoke() -> WindowsListenResult
   windowsStopListening: "lemo:windows-stop-listening", // send()
   startOAuth: "lemo:start-oauth", // invoke(provider) -> PublicSettings

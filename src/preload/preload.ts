@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
-import { IPC, type AssistantEvent, type CameraRequest, type HostStatus, type LemoAPI, type McpServerView, type WindowEvent } from "../shared/types";
+import { IPC, type AssistantEvent, type CameraRequest, type HostStatus, type LemoAPI, type McpServerView, type WhisperNativeProgress, type WindowEvent } from "../shared/types";
 
 const api: LemoAPI = {
   sendMessage: (text, options) => ipcRenderer.send(IPC.sendMessage, text, options),
@@ -41,6 +41,14 @@ const api: LemoAPI = {
   openVoiceSettings: () => ipcRenderer.send(IPC.openVoiceSettings),
   openWindowsSettings: (page) => ipcRenderer.send(IPC.openWindowsSettings, page),
   transcribeOpenAI: (wav) => ipcRenderer.invoke(IPC.transcribeOpenAI, wav),
+  whisperNativeStatus: (model) => ipcRenderer.invoke(IPC.whisperNativeStatus, model),
+  whisperNativePrepare: (model) => ipcRenderer.invoke(IPC.whisperNativePrepare, model),
+  whisperNativeTranscribe: (model, audio) => ipcRenderer.invoke(IPC.whisperNativeTranscribe, model, audio),
+  onWhisperNativeProgress: (cb) => {
+    const h = (_e: IpcRendererEvent, p: WhisperNativeProgress) => cb(p);
+    ipcRenderer.on(IPC.whisperNativeProgress, h);
+    return () => ipcRenderer.removeListener(IPC.whisperNativeProgress, h);
+  },
   windowsListen: () => ipcRenderer.invoke(IPC.windowsListen),
   windowsStopListening: () => ipcRenderer.send(IPC.windowsStopListening),
   listSessions: () => ipcRenderer.invoke(IPC.listSessions),
