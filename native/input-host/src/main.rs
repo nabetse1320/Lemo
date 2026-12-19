@@ -10,6 +10,7 @@
 //! Extensión respecto al .ps1: `frame` acepta una región opcional `x, y, rw, rh` (píxeles físicos)
 //! para recortar antes de escalar, lo que sirve para `zoom` sin capturar la pantalla entera en Electron.
 
+mod capture;
 mod paste;
 mod settle;
 mod stt;
@@ -95,6 +96,7 @@ fn run(req: &Value, dpi: &str, reply: &mut Map<String, Value>) -> CmdResult {
         "ping" => {
             reply.insert("dpi".into(), dpi.into());
             reply.insert("native".into(), true.into());
+            reply.insert("capture".into(), capture::method().into());
         }
         "frame" => {
             let jpeg = frame(req)?;
@@ -272,7 +274,7 @@ fn type_text(s: &str) -> CmdResult {
 
 // ---------- Captura ----------
 
-/// Captura la pantalla principal (o una región), la escala con GDI (HALFTONE) a width x height
+/// Captura la pantalla principal (o una región), la escala a width x height
 /// y la devuelve como JPEG en base64.
 fn frame(req: &Value) -> Result<String, String> {
     let (w, h) = (int(req, "w")?, int(req, "h")?);
@@ -305,7 +307,16 @@ fn encode_jpeg(bgra: &[u8], width: i32, height: i32) -> Result<String, String> {
 }
 
 /// Copia la región (x, y, rw, rh) del escritorio a un bitmap de out_w x out_h y devuelve sus píxeles BGRA.
+/// Captura escalada en BGRA: Windows.Graphics.Capture si está disponible (capture.rs), si no GDI.
 fn capture_scaled(x: i32, y: i32, rw: i32, rh: i32, out_w: i32, out_h: i32) -> Result<Vec<u8>, String> {
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if let Some(px) = capture::capture_scaled(sw, sh, x, y, rw, rh, out_w, out_h) {
+        return Ok(px);
+    }
+    gdi_capture_scaled(x, y, rw, rh, out_w, out_h)
+}
+
+fn gdi_capture_scaled(x: i32, y: i32, rw: i32, rh: i32, out_w: i32, out_h: i32) -> Result<Vec<u8>, String> {
     unsafe {
         let screen = GetDC(None);
         if screen.is_invalid() {
