@@ -1,4 +1,4 @@
-import { afterInput } from "../computer/types";
+import { afterInput, shotNote } from "../computer/types";
 import Anthropic from "@anthropic-ai/sdk";
 import type { AssistantEvent, CharacterState, SessionTurn, Settings } from "../../shared/types";
 import { modelEffortChoice, modelEffortLevels, webSearchMode } from "../../shared/types";
@@ -930,6 +930,7 @@ export class Assistant implements IAssistant {
     if (ranAction && !failed && !signal.aborted && lastExecuted !== null && !SCREENSHOT_ACTIONS.has(lastExecuted)) {
       try {
         const shot = await afterInput(computer, signal);
+        const note = shotNote(shot);
         const last = lastComputerResult ?? results[results.length - 1];
         const prev = last.content;
         const before: Array<{ type: "text"; text: string }> =
@@ -942,6 +943,7 @@ export class Assistant implements IAssistant {
             type: "image" as const,
             source: { type: "base64" as const, media_type: shot.mediaType, data: shot.data },
           },shot.data,shot.mediaType),
+          ...(note ? [{ type: "text" as const, text: note }] : []),
         ];
       } catch {
         if (lastComputerResult) {

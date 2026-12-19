@@ -6,10 +6,11 @@
 //!
 //! Con `--ui` hace otra cosa: lista o activa controles de la ventana en primer plano (ver ui.rs).
 //!
-//! Comandos: ping, frame, move, button, wheel, key, vkscan, type, cursor.
+//! Comandos: ping, frame, mark, settle (ver settle.rs), move, button, wheel, key, vkscan, type, cursor.
 //! Extensión respecto al .ps1: `frame` acepta una región opcional `x, y, rw, rh` (píxeles físicos)
 //! para recortar antes de escalar, lo que sirve para `zoom` sin capturar la pantalla entera en Electron.
 
+mod settle;
 mod ui;
 
 use std::io::{self, BufRead, Write};
@@ -94,6 +95,8 @@ fn run(req: &Value, dpi: &str, reply: &mut Map<String, Value>) -> CmdResult {
             let jpeg = frame(req)?;
             reply.insert("jpeg".into(), jpeg.into());
         }
+        "mark" => settle::mark(req, reply)?,
+        "settle" => settle::settle(req, reply)?,
         "move" => {
             let (x, y) = (int(req, "x")?, int(req, "y")?);
             unsafe { SetCursorPos(x, y) }.map_err(|e| format!("SetCursorPos falló: {e}"))?;
@@ -268,19 +271,29 @@ fn type_text(s: &str) -> CmdResult {
 fn frame(req: &Value) -> Result<String, String> {
     let (w, h) = (int(req, "w")?, int(req, "h")?);
     let (width, height) = (int(req, "width")?, int(req, "height")?);
-    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    if w != sw || h != sh || width < 1 || height < 1 || width > MAX_OUT_SIDE || height > MAX_OUT_SIDE {
-        return Err("Display changed".into());
-    }
+    check_display(w, h, width, height)?;
     let (x, y) = (int_or(req, "x", 0), int_or(req, "y", 0));
     let (rw, rh) = (int_or(req, "rw", w), int_or(req, "rh", h));
     if x < 0 || y < 0 || rw < 1 || rh < 1 || x + rw > w || y + rh > h {
         return Err("Región fuera de la pantalla".into());
     }
     let bgra = capture_scaled(x, y, rw, rh, width, height)?;
+    encode_jpeg(&bgra, width, height)
+}
+
+/// Comprueba que (w, h) es la pantalla principal y que la salida cabe en MAX_OUT_SIDE.
+fn check_display(w: i32, h: i32, width: i32, height: i32) -> CmdResult {
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if w != sw || h != sh || width < 1 || height < 1 || width > MAX_OUT_SIDE || height > MAX_OUT_SIDE {
+        return Err("Display changed".into());
+    }
+    Ok(())
+}
+
+fn encode_jpeg(bgra: &[u8], width: i32, height: i32) -> Result<String, String> {
     let mut jpeg = Vec::with_capacity((width * height / 4) as usize);
     jpeg_encoder::Encoder::new(&mut jpeg, JPEG_QUALITY)
-        .encode(&bgra, width as u16, height as u16, jpeg_encoder::ColorType::Bgra)
+        .encode(bgra, width as u16, height as u16, jpeg_encoder::ColorType::Bgra)
         .map_err(|e| format!("No se pudo codificar el JPEG: {e}"))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(jpeg))
 }

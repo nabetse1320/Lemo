@@ -21,7 +21,28 @@ export interface ComputerHooks {
   afterAction?: () => Promise<void> | void;
 }
 
-export async function afterInput(computer: IComputer, signal: AbortSignal) {
+/**
+ * Captura tras una acción. still = la pantalla seguía cambiando al tomarla (animación en curso);
+ * unchanged = no se vio ningún cambio respecto a justo antes de la acción.
+ */
+export type AfterInputShot = Awaited<ReturnType<IComputer["screenshot"]>> & { still?: boolean; unchanged?: boolean };
+
+/** Texto para el modelo cuando la captura tras actuar se tomó con la pantalla aún cambiando. */
+export const STILL_MOVING =
+  "La pantalla seguía cambiando al tomar esta captura (puede haber una animación o carga en curso). " +
+  "Si el resultado no es el esperado, espera un momento y vuelve a capturar antes de dar la acción por fallida.";
+
+/** Texto para el modelo cuando la pantalla no cambió tras actuar. */
+export const NO_VISIBLE_CHANGE =
+  "No se detectaron cambios en la pantalla tras la acción. Puede que no surtiera efecto, que el cambio sea " +
+  "muy pequeño o que la app tarde más en responder: compruébalo en la captura antes de repetirla.";
+
+/** Nota para el modelo sobre cómo se tomó la captura tras actuar, o undefined si no hace falta. */
+export function shotNote(shot: AfterInputShot): string | undefined {
+  return shot.still ? STILL_MOVING : shot.unchanged ? NO_VISIBLE_CHANGE : undefined;
+}
+
+export async function afterInput(computer: IComputer, signal: AbortSignal): Promise<AfterInputShot> {
   signal.throwIfAborted();
   if (computer.afterInput) return computer.afterInput(signal);
   await new Promise(resolve => setTimeout(resolve, 600));
@@ -30,7 +51,7 @@ export async function afterInput(computer: IComputer, signal: AbortSignal) {
 }
 
 export interface IComputer {
-  afterInput?(signal: AbortSignal): ReturnType<IComputer["screenshot"]>;
+  afterInput?(signal: AbortSignal): Promise<AfterInputShot>;
   /** Captura la pantalla principal escalada (lado largo <= 1366 px), JPEG base64. */
   screenshot(): Promise<{ data: string; mediaType: "image/jpeg" | "image/png"; width: number; height: number }>;
   /**

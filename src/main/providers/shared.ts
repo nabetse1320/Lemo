@@ -1,6 +1,6 @@
 import { WIDGET_PROMPT } from "../../shared/widgets";
 import { Work, PLAN } from "../agent/work";
-import { afterInput } from "../computer/types";
+import { afterInput, shotNote } from "../computer/types";
 import { AGENT_RULES, ASK_USER, askUser, MISSING_SHOT, SEPARATE_DECISION } from "../agent/decision";
 // Helpers compartidos por los motores OpenAI-compatibles (Chat Completions y Responses).
 import OpenAI from "openai";
@@ -713,6 +713,8 @@ export async function runComputerCalls(
     try {
       const shot = await afterInput(computer, signal);
       images.push({ data: shot.data, mediaType: shot.mediaType, width: shot.width, height: shot.height });
+      const note = shotNote(shot);
+      if (note && lastComputerResult) lastComputerResult.text += "\n" + note;
     } catch {
       if (lastComputerResult) lastComputerResult.text += "\n" + MISSING_SHOT;
     }

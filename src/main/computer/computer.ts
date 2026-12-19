@@ -10,6 +10,7 @@ import { app, desktopCapturer, nativeImage, screen, type NativeImage } from "ele
 import { parseCombo, type KeyCode } from "./keys";
 import {
   READ_ONLY_ACTIONS,
+  type AfterInputShot,
   type ComputerHooks,
   type IComputer,
   type ToolOutput,
@@ -22,6 +23,12 @@ const JPEG_QUALITY = 80;
 const HOST_TIMEOUT_MS = 15_000;
 /** Pause after each input action so the UI can settle. */
 const SETTLE_MS = 120;
+/**
+ * Espera nativa tras una acción (después de SETTLE_MS): al menos SETTLE_MIN_MS, por si la app tarda en
+ * reaccionar, y como mucho SETTLE_MAX_MS si la pantalla sigue cambiando (animaciones, juegos).
+ */
+const SETTLE_MIN_MS = 150;
+const SETTLE_MAX_MS = 1500;
 const CLICK_GAP_MS = 60;
 const KEY_REPEAT_GAP_MS = 30;
 const DRAG_STEPS = 12;
@@ -350,9 +357,29 @@ export class Computer implements IComputer {
     this.host = new InputHost(resolveHostCommand());
   }
 
-  async afterInput(signal: AbortSignal) {
+  async afterInput(signal: AbortSignal): Promise<AfterInputShot> {
     const g = currentGeometry();
     const display = screen.getPrimaryDisplay().id;
+    if (this.host.native) {
+      // El helper compara huellas pequeñas hasta que la pantalla se queda quieta y solo codifica la captura final.
+      try {
+        const reply = await this.host.request({
+          cmd: "settle", w: g.physW, h: g.physH, width: g.shotW, height: g.shotH,
+          min_ms: SETTLE_MIN_MS, max_ms: SETTLE_MAX_MS,
+        });
+        signal.throwIfAborted();
+        if (typeof reply.jpeg === "string" && screen.getPrimaryDisplay().id === display) {
+          this.geom = g;
+          return {
+            data: reply.jpeg, mediaType: "image/jpeg", width: g.shotW, height: g.shotH,
+            still: reply.stable === false, unchanged: reply.unchanged === true,
+          };
+        }
+      } catch (err) {
+        signal.throwIfAborted();
+        console.error("[computer] settle nativo falló, uso la espera anterior:", err);
+      }
+    }
     let data = "";
     try {
       await stableFrame(async () => {
@@ -406,6 +433,7 @@ export class Computer implements IComputer {
     }
     await this.hooks.beforeAction?.();
     try {
+      await this.markBefore(name);
       const output = await this.dispatch(name, input);
       await sleep(SETTLE_MS);
       return output;
@@ -469,6 +497,21 @@ export class Computer implements IComputer {
 
   dispose(): void {
     this.host.dispose();
+  }
+
+  /**
+   * Huella de la pantalla antes de una acción, para que afterInput sepa si la acción cambió algo y cuánto
+   * se mueve la pantalla sola. Mover el mouse no tiene por qué cambiar nada: borra la huella.
+   */
+  private async markBefore(name: string): Promise<void> {
+    if (!this.host.native) {
+      return;
+    }
+    try {
+      await this.host.request(name === "mouse_move" ? { cmd: "mark", clear: true } : { cmd: "mark" });
+    } catch (err) {
+      console.error("[computer] no se pudo marcar la pantalla antes de actuar:", err);
+    }
   }
 
   private async dispatch(name: string, input: Record<string, unknown>): Promise<ToolOutput> {
