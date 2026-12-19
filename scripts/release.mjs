@@ -70,7 +70,13 @@ await build({
     // Todo va dentro de dist/ (esbuild): no hacen falta node_modules ni los .map.
     files: ["dist/**/*", "!dist/**/*.map", "!dist/host/**", "package.json", "!node_modules/**"],
     extraMetadata: { main: "dist/main.js", lemoUpdateDir: releaseDir },
-    extraResources: [{ from: "resources", to: ".", filter: ["icon.png", "*.ps1"] }],
+    extraResources: [
+      { from: "resources", to: ".", filter: ["icon.png", "*.ps1"] },
+      // Helper nativo de computer use (cargo build --release en native/input-host); sin él se usa input-host.ps1.
+      ...(existsSync(path.join(root, "native", "input-host", "target", "release", "lemo-input.exe"))
+        ? [{ from: "native/input-host/target/release", to: ".", filter: ["lemo-input.exe"] }]
+        : []),
+    ],
     // Electron ya descargado por npm: no se vuelve a bajar.
     electronDist: path.join(root, "node_modules", "electron", "dist"),
     electronVersion,

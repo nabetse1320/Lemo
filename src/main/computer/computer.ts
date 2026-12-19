@@ -1,8 +1,10 @@
 import { stableFrame } from "./live";
-// Computer use: screen capture and mouse/keyboard input. Input is delegated to
-// resources/input-host.ps1 (PowerShell + SendInput), which speaks a line-based JSON protocol.
+// Computer use: screen capture and mouse/keyboard input. Input is delegated to a helper that
+// speaks a line-based JSON protocol: native/input-host (Rust, lemo-input.exe) when it is built,
+// otherwise resources/input-host.ps1 (PowerShell + SendInput).
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { app, desktopCapturer, nativeImage, screen, type NativeImage } from "electron";
 import { parseCombo, type KeyCode } from "./keys";
@@ -188,20 +190,45 @@ function truncateLabel(text: string): string {
   return text.length > LABEL_MAX_CHARS ? `${text.slice(0, LABEL_MAX_CHARS)}…` : text;
 }
 
-function resolveScriptPath(): string {
-  return app.isPackaged
-    ? path.join(process.resourcesPath, "input-host.ps1")
-    : path.join(app.getAppPath(), "resources", "input-host.ps1");
+interface HostCommand {
+  file: string;
+  args: string[];
+  /** true = lemo-input.exe (Rust), que además acepta `frame` con región para el zoom. */
+  native: boolean;
 }
 
-/** Owns the PowerShell helper process: lazy start, JSON line protocol, per-request timeout. */
+/**
+ * Helper de entrada: el nativo en Rust (lemo-input.exe) si está, si no input-host.ps1.
+ * Mismo protocolo en ambos. LEMO_INPUT_HOST=ps fuerza PowerShell.
+ */
+function resolveHostCommand(): HostCommand {
+  const base = app.isPackaged ? process.resourcesPath : app.getAppPath();
+  const exe = app.isPackaged
+    ? path.join(base, "lemo-input.exe")
+    : path.join(base, "native", "input-host", "target", "release", "lemo-input.exe");
+  if (process.env.LEMO_INPUT_HOST !== "ps" && existsSync(exe)) {
+    return { file: exe, args: [], native: true };
+  }
+  const script = app.isPackaged ? path.join(base, "input-host.ps1") : path.join(base, "resources", "input-host.ps1");
+  return {
+    file: "powershell.exe",
+    args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
+    native: false,
+  };
+}
+
+/** Owns the input helper process: lazy start, JSON line protocol, per-request timeout. */
 class InputHost {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
   private buffer = "";
   private readonly pending = new Map<number, PendingRequest>();
 
-  constructor(private readonly scriptPath: string) {}
+  constructor(private readonly command: HostCommand) {}
+
+  get native(): boolean {
+    return this.command.native;
+  }
 
   request(cmd: Record<string, unknown>): Promise<HostReply> {
     const proc = this.ensureStarted();
@@ -234,11 +261,7 @@ class InputHost {
     if (this.proc) {
       return this.proc;
     }
-    const proc = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", this.scriptPath],
-      { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
-    );
+    const proc = spawn(this.command.file, this.command.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     this.proc = proc;
     this.buffer = "";
 
@@ -324,7 +347,7 @@ export class Computer implements IComputer {
 
   constructor(hooks: ComputerHooks = {}) {
     this.hooks = hooks;
-    this.host = new InputHost(resolveScriptPath());
+    this.host = new InputHost(resolveHostCommand());
   }
 
   async afterInput(signal: AbortSignal) {
@@ -535,13 +558,26 @@ export class Computer implements IComputer {
     const px1 = Math.round((sx1 * g.physW) / g.shotW);
     const py1 = Math.round((sy1 * g.physH) / g.shotH);
 
+    const rw = Math.max(1, Math.min(px1 - px0, g.physW - px0));
+    const rh = Math.max(1, Math.min(py1 - py0, g.physH - py0));
+
+    if (this.host.native) {
+      // El helper nativo recorta y escala en GDI: no hace falta capturar la pantalla entera a resolución física.
+      const fit = Math.min(g.shotW / rw, g.shotH / rh);
+      const width = Math.max(1, Math.round(rw * fit));
+      const height = Math.max(1, Math.round(rh * fit));
+      try {
+        const reply = await this.host.request({ cmd: "frame", w: g.physW, h: g.physH, width, height, x: px0, y: py0, rw, rh });
+        if (typeof reply.jpeg === "string") {
+          return imageBlock(reply.jpeg);
+        }
+      } catch (err) {
+        console.error("[computer] zoom nativo falló, uso desktopCapturer:", err);
+      }
+    }
+
     const full = await this.capture(g.physW, g.physH);
-    const cropped = full.crop({
-      x: px0,
-      y: py0,
-      width: Math.max(1, Math.min(px1 - px0, g.physW - px0)),
-      height: Math.max(1, Math.min(py1 - py0, g.physH - py0)),
-    });
+    const cropped = full.crop({ x: px0, y: py0, width: rw, height: rh });
 
     // Fit within the current screenshot size, keeping the aspect ratio.
     const size = cropped.getSize();
