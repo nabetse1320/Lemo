@@ -121,7 +121,7 @@ La prueba opcional `node scripts/test-live.mjs` observa la pantalla principal y 
 
 ## Escribirle mientras trabaja
 
-No hace falta esperar a que Lemo termine: mientras trabaja puedes seguir escribiendo («mejor en azul», «para, eso no»). El mensaje aparece al final del chat como **En cola** y le llega en su siguiente paso, junto al resultado de lo que acaba de hacer, así que cambia de rumbo sin empezar de cero. Si ya estaba dando su respuesta final, lo lee justo al terminar, como un mensaje nuevo. Al pulsar detener, lo que estaba en cola no se envía y el texto vuelve a la caja de escribir. Por ahora funciona en el escritorio, no en las llamadas ni en las conversaciones del portátil y del móvil.
+No hace falta esperar a que Lemo termine: mientras trabaja puedes seguir escribiendo («mejor en azul», «para, eso no»). El mensaje aparece al final del chat como **En cola** y le llega en su siguiente paso, junto al resultado de lo que acaba de hacer, así que cambia de rumbo sin empezar de cero. Si ya estaba dando su respuesta final, lo lee justo al terminar, como un mensaje nuevo. Al pulsar detener, lo que estaba en cola no se envía y el texto vuelve a la caja de escribir. Por ahora funciona en el escritorio (también hablando en una llamada), no en las conversaciones del portátil y del móvil.
 
 ## Skills
 
@@ -276,7 +276,7 @@ Mientras lee, Lemo mueve la boca al ritmo de cada palabra: las voces de Windows 
 ## Dictado y llamadas
 
 - **Dictado:** el botón del micrófono, junto a enviar, escribe en el cuadro lo que dices. Para al pulsarlo otra vez, al enviar, con Escape o tras unos segundos de silencio. No envía el mensaje por su cuenta.
-- **Llamada:** el botón del teléfono, en la cabecera, abre una conversación hablada. Lemo te escucha y envía lo que dices. Responde en voz alta con frases breves y vuelve a escucharte. Mientras habla no te oye, para no escucharse a sí misma; con "Interrumpir" la callas y vuelve a escucharte. "Colgar", Escape o el atajo de detener terminan la llamada, y también termina tras un minuto de silencio.
+- **Llamada:** el botón del teléfono, en la cabecera, abre una conversación hablada. Lemo te escucha y envía lo que dices. Responde en voz alta con frases breves y vuelve a escucharte. Mientras piensa o trabaja también te escucha: lo que digas le llega en su siguiente paso, como un mensaje escrito **En cola**. Con Whisper u OpenAI puedes interrumpirla mientras habla (distingue su propia voz por los altavoces); con el reconocedor de Windows no te oye mientras habla, y "Interrumpir" la calla. Si le pides colgar («cuelga», «ya está, adiós»), se despide y cuelga ella. "Colgar", Escape o el atajo de detener también terminan la llamada, y termina tras un minuto de silencio sin que esté trabajando.
 
 En **Ajustes → Voz** eliges el motor que entiende tu voz:
 

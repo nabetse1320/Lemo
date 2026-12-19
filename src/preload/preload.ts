@@ -50,6 +50,7 @@ const api: LemoAPI = {
     return () => ipcRenderer.removeListener(IPC.whisperNativeProgress, h);
   },
   windowsListen: () => ipcRenderer.invoke(IPC.windowsListen),
+  setCallState: (active) => ipcRenderer.send(IPC.callState, active),
   windowsStopListening: () => ipcRenderer.send(IPC.windowsStopListening),
   listSessions: () => ipcRenderer.invoke(IPC.listSessions),
   openSession: (id) => ipcRenderer.invoke(IPC.openSession, id),

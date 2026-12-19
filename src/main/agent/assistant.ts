@@ -45,6 +45,7 @@ import { claudeContent, prepareAttachments, type EngineAttachment } from "../pro
 import { interjectionPrompt, joinInterjections } from "../providers/interject";
 import { IMAGE_OMITTED, imagesToOmit } from "../providers/shared";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
+import { END_CALL_TOOL_DESCRIPTION, END_CALL_TOOL_NAME, END_CALL_TOOL_PARAMETERS, runEndCall } from "../voice-call";
 import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
 import { PHONE_TOOL_DESCRIPTION, PHONE_TOOL_NAME, PHONE_TOOL_PARAMETERS } from "../phone";
 import { PC_TOOL_DESCRIPTION, PC_TOOL_NAME, PC_TOOL_PARAMETERS } from "../pc";
@@ -508,6 +509,10 @@ export class Assistant implements IAssistant {
     if (this.deps.expressions) {
       tools.push({ name: EXPRESSIONS_TOOL_NAME, description: EXPRESSIONS_TOOL_DESCRIPTION, input_schema: EXPRESSIONS_TOOL_PARAMETERS });
     }
+    // Colgar la llamada de voz: texto, así que con o sin visión.
+    if (this.deps.voiceCall) {
+      tools.push({ name: END_CALL_TOOL_NAME, description: END_CALL_TOOL_DESCRIPTION, input_schema: END_CALL_TOOL_PARAMETERS as unknown as BetaTool["input_schema"] });
+    }
     // Cámara del PC: Claude siempre tiene visión.
     if (this.deps.camera) {
       tools.push({ name: CAMERA_TOOL_NAME, description: CAMERA_TOOL_DESCRIPTION, input_schema: CAMERA_TOOL_PARAMETERS });
@@ -698,6 +703,7 @@ export class Assistant implements IAssistant {
       const tasksCall = isTasksToolName(block.name) && !block.toolset_name;
       const mcpCall = !block.toolset_name && (this.mcp?.has(block.name) ?? false);
       const faceCall = block.name === EXPRESSIONS_TOOL_NAME && !block.toolset_name;
+      const endCall = block.name === END_CALL_TOOL_NAME && !block.toolset_name && !!this.deps.voiceCall;
       const cameraCall = block.name === CAMERA_TOOL_NAME && !block.toolset_name;
       const phoneCall = block.name === PHONE_TOOL_NAME && !block.toolset_name;
       const pcCall = block.name === PC_TOOL_NAME && !block.toolset_name;
@@ -710,7 +716,7 @@ export class Assistant implements IAssistant {
       const blocked = !prior && !mixed && !signal.aborted && work.before(isComputer ? "computer" : block.name,
         isComputer ? {...input,action:block.name} : input);
       const custom = planning || decision ||
-        historyCall || handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || cameraCall || phoneCall || pcCall || formCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+        historyCall || handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || endCall || cameraCall || phoneCall || pcCall || formCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let version:string | undefined;
       let content: ToolOutput;
       let isError = false;
@@ -848,6 +854,12 @@ export class Assistant implements IAssistant {
               ]
             : result.text;
         }
+      } else if (endCall) {
+        // Colgar la llamada: sin aprobación, sin captura y sin contar como fallo.
+        const result = runEndCall(this.deps.voiceCall, this.deps.emit);
+        if (result.label) this.deps.emit({ type: "action", label: result.label });
+        content = result.text;
+        isError = result.isError;
       } else if (faceCall) {
         // Expresiones de la cara: sin aprobación, sin captura y sin contar como fallo.
         const result = this.deps.expressions?.run(input) ?? { label: "", text: UNKNOWN_TOOL, isError: true };

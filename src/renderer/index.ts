@@ -256,6 +256,10 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       if (call.isActive()) call.onMessagePart(e.text);
       else if (settings?.voice) speakReply(e.text, settings);
       break;
+    case "end_call":
+      // Lemo cuelga cuando el usuario se lo pide: al terminar de leer la despedida.
+      call.requestEnd();
+      break;
     case "message_done": {
       // Solo lo que no llegó antes como message_part (rest); el resto ya está en su burbuja.
       const rest = e.rest ?? e.text;

@@ -42,6 +42,7 @@ const MAX_EMPTY_LISTENS = 4;
 const APOLOGY = "Perdona, hubo un problema.";
 const ENDED = "Llamada terminada.";
 const INACTIVE = "Llamada terminada por inactividad.";
+const ENDED_BY_LEMO = "Lemo colgó la llamada.";
 /** Escucha mientras Lemo habla: dura lo que dure la lectura (se corta al acabar). */
 const BARGE_TIMEOUT_MS = 10 * 60_000;
 /** Parte de las palabras oídas que deben estar en lo que Lemo dice para tomarlas por su propio eco. */
@@ -66,6 +67,8 @@ export class CallController {
   private bargeHeard = false;
   /** Lo que Lemo ha leído desde el último mensaje del usuario (para reconocer su eco). */
   private spokenText = "";
+  /** Lemo usó end_call: se cuelga en cuanto termine de leer la respuesta (la despedida). */
+  private endRequested = false;
   private emptyStreak = 0;
   /** El usuario pulsó "Nueva conversación" mientras Lemo respondía: su respuesta cortada no cuelga la llamada. */
   private expectStopped = false;
@@ -103,6 +106,7 @@ export class CallController {
     this.listening = false;
     this.transcribing = false;
     this.expectStopped = false;
+    this.endRequested = false;
     this.emptyStreak = 0;
     this.deps.ui.setCallActive(true);
     this.render();
@@ -137,6 +141,7 @@ export class CallController {
     this.paused = false;
     this.awaitingReply = false;
     this.expectStopped = false;
+    this.endRequested = false;
     this.cancelListen();
     this.cancelBarge();
     this.spokenText = "";
@@ -148,6 +153,16 @@ export class CallController {
     this.deps.ui.setCallLevel(0);
     if (!wasAwaiting) this.deps.setCharacter("idle");
     this.deps.ui.notice(message);
+  }
+
+  /**
+   * Lemo usó end_call (el usuario pidió colgar): se cuelga cuando la llamada vuelva a quedar libre, es
+   * decir, al terminar de leer la respuesta con la despedida (o enseguida si no hay nada que leer).
+   */
+  requestEnd(): void {
+    if (!this.active) return;
+    this.endRequested = true;
+    this.goListen();
   }
 
   /** Botón "Interrumpir": calla a Lemo y vuelve a escuchar. */
@@ -197,6 +212,7 @@ export class CallController {
     const s = this.deps.settings();
     if (!s) return false;
     const id = this.speechId;
+    this.beforeSpeaking();
     this.speaking = true;
     this.spokenText += " " + stripMarkdown(text);
     this.render();
@@ -256,7 +272,17 @@ export class CallController {
   private goListen(): void {
     if (this.barging && !this.speaking) this.cancelBarge();
     const rec = this.recognizer;
-    if (!this.active || !rec || this.preparing || this.listening || this.paused || this.awaitingReply || this.speaking) {
+    // Mientras Lemo piensa también se escucha: lo que diga el usuario le llega en su siguiente paso.
+    if (!this.active || !rec || this.preparing || this.paused || this.speaking) {
+      this.render();
+      return;
+    }
+    // Lemo ya se despidió (end_call) y no queda nada por leer: se cuelga en vez de volver a escuchar.
+    if (this.endRequested && !this.awaitingReply) {
+      this.hangUp(ENDED_BY_LEMO);
+      return;
+    }
+    if (this.listening) {
       this.render();
       return;
     }
@@ -287,20 +313,48 @@ export class CallController {
     this.listening = false;
     this.transcribing = false;
     if (!this.active) return;
-    if (text === "") {
-      if (++this.emptyStreak >= MAX_EMPTY_LISTENS) {
+    // Si Lemo empezó a hablar mientras el usuario terminaba la frase, lo que sea su propia voz no cuenta.
+    if (text === "" || (this.speaking && this.isEcho(text))) {
+      // Mientras Lemo piensa, el silencio no cuenta para colgar por inactividad (puede tardar minutos).
+      if (!this.awaitingReply && ++this.emptyStreak >= MAX_EMPTY_LISTENS) {
         this.hangUp(INACTIVE);
         return;
       }
-      this.goListen();
+      this.listenAgain();
       return;
     }
     this.emptyStreak = 0;
+    if (this.awaitingReply) {
+      // Lemo sigue trabajando: va en cola, como un mensaje escrito durante una tarea.
+      this.render();
+      this.deps.ui.queueVoiceMessage(text);
+      this.listenAgain();
+      return;
+    }
     this.awaitingReply = true;
     this.silenced = false;
     this.spokenText = "";
     this.render();
     this.deps.ui.sendVoiceMessage(text);
+    this.listenAgain();
+  }
+
+  /** Tras una escucha: si Lemo está hablando se vigila su lectura (barge-in); si no, se escucha normal. */
+  private listenAgain(): void {
+    if (this.speaking) {
+      this.startBarge();
+      this.render();
+    } else {
+      this.goListen();
+    }
+  }
+
+  /**
+   * Lemo empieza a hablar: la escucha normal (la de mientras piensa) se cambia por la vigilancia de la
+   * lectura, que distingue su eco. Si el usuario ya estaba terminando una frase, se deja acabar.
+   */
+  private beforeSpeaking(): void {
+    if (this.listening && !this.transcribing) this.cancelListen();
   }
 
   /** Empieza a escuchar mientras Lemo habla, si el motor tiene micrófono propio y no hay otra escucha. */
@@ -351,7 +405,9 @@ export class CallController {
       else this.goListen();
       return;
     }
-    // El usuario interrumpe: se corta la lectura (su fin ya no cuenta) y se envía lo que dijo.
+    // El usuario interrumpe: se corta la lectura (su fin ya no cuenta) y se envía lo que dijo. Si Lemo se
+    // estaba despidiendo (end_call), la llamada sigue: el usuario quiere decir algo más.
+    this.endRequested = false;
     const working = this.awaitingReply;
     this.speechId++;
     this.speaking = false;
@@ -361,12 +417,14 @@ export class CallController {
     if (working) {
       this.render();
       this.deps.ui.queueVoiceMessage(text);
+      this.goListen();
       return;
     }
     this.awaitingReply = true;
     this.silenced = false;
     this.render();
     this.deps.ui.sendVoiceMessage(text);
+    this.goListen();
   }
 
   private cancelBarge(): void {
@@ -411,6 +469,7 @@ export class CallController {
     const s = this.deps.settings();
     if (!s) return false;
     const id = ++this.speechId;
+    this.beforeSpeaking();
     this.speaking = true;
     this.spokenText += " " + stripMarkdown(text);
     this.render();
@@ -447,6 +506,9 @@ export class CallController {
         : { text: "Te escucho…", character: "listening" };
     }
     if (this.speaking) return { text: "Hablando…", character: "talking" };
+    if (this.listening && this.awaitingReply && !this.transcribing) {
+      return { text: "Pensando… puedes hablarme", character: "thinking" };
+    }
     if (this.listening) {
       return this.transcribing
         ? { text: "Transcribiendo…", character: "thinking" }

@@ -118,6 +118,12 @@ export interface EngineDeps {
    */
   expressions?: IExpressions;
   /**
+   * Llamada de voz de la ventana (herramienta end_call, ver voice-call.ts). Los motores la ofrecen
+   * siempre que exista; sin llamada en curso, la herramienta responde con un error. Sin aprobación ni
+   * captura. Opcional: sin él (cerebro del host), no se ofrece.
+   */
+  voiceCall?: import("../voice-call").IVoiceCall;
+  /**
    * Cámara del PC (herramienta camera, ver camera.ts). Los motores la ofrecen solo con visión y
    * ejecutan sus llamadas con camera.run, sin la aprobación de computer use ni contar como fallo; la
    * foto vuelve al modelo como imagen. Opcional: sin él (cerebro del host), no se ofrece.

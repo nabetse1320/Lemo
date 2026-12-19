@@ -106,6 +106,7 @@ import { transcribeWithOpenAI } from "./stt/openai";
 import { McpManager } from "./mcp/manager";
 import { McpHostSync } from "./mcp/host-sync";
 import { ExpressionStore } from "./expressions";
+
 import { RendererCamera } from "./camera";
 
 /** Dominios (y sus subdominios) a los que Lemo puede abrir enlaces. */
@@ -140,6 +141,8 @@ const VOICE_CALL_HINT =
 
 /** Reconocimiento de voz de Windows: el auxiliar de PowerShell se arranca solo cuando hace falta. */
 const windowsSpeech = new WindowsSpeech();
+/** ¿Hay una llamada de voz en curso en la ventana? (para end_call). */
+let voiceCallActive = false;
 const whisperNative = new WhisperNative();
 
 app.setAppUserModelId("co.lemo.app");
@@ -484,6 +487,7 @@ async function start(): Promise<void> {
     tasks,
     mcp,
     expressions,
+    voiceCall: { active: () => voiceCallActive },
     camera,
     secureForm: secureForms.secureForm,
     getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
@@ -1584,14 +1588,15 @@ function registerIpc(): void {
       }
       const base = text.trim() === "" ? ATTACHMENTS_ONLY_TEXT : text;
       const record = turnTextWithAttachments(text, files);
-      // Lemo está trabajando: el mensaje va en cola y le llega en su siguiente paso (el recorder lo
-      // guarda entonces, con interjection_read, para que quede en orden).
-      if (opts.voiceCall !== true && assistant.interject({ id: typeof opts.id === "string" ? opts.id : "", text: base, record, attachments: files })) {
+      // En una llamada el modelo recibe además la indicación de llamada (el historial guarda solo lo dicho).
+      const outgoing = opts.voiceCall === true ? `${base}\n\n${VOICE_CALL_HINT}` : base;
+      // Lemo está trabajando: el mensaje (escrito o dicho en una llamada) va en cola y le llega en su
+      // siguiente paso (el recorder lo guarda entonces, con interjection_read, para que quede en orden).
+      if (assistant.interject({ id: typeof opts.id === "string" ? opts.id : "", text: outgoing, record, attachments: files })) {
         return;
       }
-      // El historial guarda el texto del usuario y sus adjuntos (recorder); el modelo recibe la indicación de llamada.
+      // El historial guarda el texto del usuario y sus adjuntos (recorder).
       recorder.onUserMessage(record);
-      const outgoing = opts.voiceCall === true ? `${base}\n\n${VOICE_CALL_HINT}` : base;
       await assistant.send(outgoing, files);
     })().catch((err: unknown) => emitError(errorMessage(err)));
   });
@@ -1630,6 +1635,9 @@ function registerIpc(): void {
     return whisperNative.transcribe(model, copy);
   });
   handleIpc(IPC.windowsListen, () => windowsSpeech.listen());
+  onIpc(IPC.callState, (active) => {
+    voiceCallActive = active === true;
+  });
   onIpc(IPC.windowsStopListening, () => windowsSpeech.stop());
 
   onIpc(IPC.openWindowsSettings, (page) => {

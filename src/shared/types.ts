@@ -809,6 +809,8 @@ export type AssistantEvent =
    * por mostrar y leer). Sin `rest`, todo `text` es nuevo.
    */
   | { type: "message_done"; text: string; rest?: string }
+  /** Lemo usó end_call: la ventana cuelga la llamada de voz al terminar de leer la respuesta. */
+  | { type: "end_call" }
   /**
    * Mensajes que el usuario escribió mientras Lemo trabajaba y que ya le llegaron al modelo (ids de
    * SendOptions.id). `text`: lo que se guarda en la conversación.
@@ -1047,6 +1049,8 @@ export interface LemoAPI {
   onWhisperNativeProgress(cb: (progress: WhisperNativeProgress) => void): () => void;
   /** Escucha una frase con el reconocedor de Windows (arranca el proceso auxiliar si hace falta). */
   windowsListen(): Promise<WindowsListenResult>;
+  /** La ventana avisa de si hay una llamada de voz en curso (para la herramienta end_call). */
+  setCallState(active: boolean): void;
   /** Corta la escucha de Windows en curso: windowsListen resuelve con "cancelled". */
   windowsStopListening(): void;
   /** Guarda (cifrada) la clave de Tavily para buscar en internet. "" la borra. */
@@ -1312,6 +1316,7 @@ export const IPC = {
   whisperNativeTranscribe: "lemo:whisper-native-transcribe", // invoke(model, audio) -> string
   whisperNativeProgress: "lemo:whisper-native-progress", // main -> renderer: WhisperNativeProgress
   windowsListen: "lemo:windows-listen", // invoke() -> WindowsListenResult
+  callState: "lemo:call-state", // send(active: boolean)
   windowsStopListening: "lemo:windows-stop-listening", // send()
   startOAuth: "lemo:start-oauth", // invoke(provider) -> PublicSettings
   cancelOAuth: "lemo:cancel-oauth", // send()

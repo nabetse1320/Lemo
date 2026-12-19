@@ -2,6 +2,7 @@
 import { prepareAttachments, responsesContent, type EngineAttachment } from "./attachments";
 import { interjectionPrompt, joinInterjections } from "./interject";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
+import { END_CALL_TOOL_DESCRIPTION, END_CALL_TOOL_NAME, END_CALL_TOOL_PARAMETERS } from "../voice-call";
 import { doneEvent, emitPart } from "./visible";
 import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
 import { PHONE_TOOL_DESCRIPTION, PHONE_TOOL_NAME, PHONE_TOOL_PARAMETERS } from "../phone";
@@ -521,6 +522,16 @@ export class ResponsesAssistant implements IAssistant {
         name: EXPRESSIONS_TOOL_NAME,
         description: EXPRESSIONS_TOOL_DESCRIPTION,
         parameters: EXPRESSIONS_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    // Colgar la llamada de voz: texto, así que con o sin visión.
+    if (this.deps.voiceCall) {
+      tools.push({
+        type: "function",
+        name: END_CALL_TOOL_NAME,
+        description: END_CALL_TOOL_DESCRIPTION,
+        parameters: END_CALL_TOOL_PARAMETERS,
         strict: false,
       });
     }

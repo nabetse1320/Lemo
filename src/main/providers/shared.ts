@@ -13,6 +13,7 @@ import { HANDS_TOOL_NAMES } from "../hands/types";
 import { BROWSER_TOOL_NAME } from "../browser/tool";
 import { isTasksToolName, runTasksTool } from "../tasks/tool";
 import { EXPRESSIONS_TOOL_NAME } from "../expressions";
+import { END_CALL_TOOL_NAME, runEndCall } from "../voice-call";
 import { CAMERA_TOOL_NAME } from "../camera";
 import { PHONE_TOOL_NAME } from "../phone";
 import { PC_TOOL_NAME } from "../pc";
@@ -536,6 +537,13 @@ export async function runComputerCalls(
       deps.emit({ type: "state", state: "working" });
       const browserResult = await browser.run(input, signal, ctx);
       results.push({ id: call.id, text: browserResult.text, isError: browserResult.isError });
+      continue;
+    }
+    // Colgar la llamada de voz: sin permiso, sin "trabajando" y sin captura.
+    if (call.name === END_CALL_TOOL_NAME && deps.voiceCall) {
+      const endResult = runEndCall(deps.voiceCall, deps.emit);
+      if (endResult.label) deps.emit({ type: "action", label: endResult.label });
+      results.push({ id: call.id, text: endResult.text, isError: endResult.isError });
       continue;
     }
     // Expresiones de la cara: sin permiso, sin "trabajando" y sin captura.

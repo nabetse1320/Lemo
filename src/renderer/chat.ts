@@ -1406,6 +1406,8 @@ export class ChatPanel implements VoiceUi, CallUi {
 
   setCallActive(on: boolean): void {
     this.callActive = on;
+    // El proceso principal lo necesita para la herramienta end_call (Lemo cuelga cuando se lo piden).
+    window.lemo.setCallState?.(on);
     this.callBar.hidden = !on;
     this.callBtn.classList.toggle("is-on", on);
     this.callBtn.title = on ? "Colgar" : "Llamar a Lemo";
@@ -1455,7 +1457,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     msg.append(make("div", "msg-pending-tag", "En cola · Lemo lo leerá en su siguiente paso"));
     this.pending.set(id, msg);
     this.scrollToEnd();
-    window.lemo.sendMessage(text, { id });
+    window.lemo.sendMessage(text, { id, voiceCall: true });
   }
 
   // ---------- Internos ----------
