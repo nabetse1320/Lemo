@@ -39,6 +39,8 @@ const MAX_SCROLL_AMOUNT = 100;
 const MAX_REPEAT = 100;
 const MAX_HOLD_OR_WAIT_S = 300;
 const TYPE_CHUNK_CHARS = 50;
+/** Desde esta longitud, `type` pega el texto desde el portapapeles en vez de escribirlo letra a letra. */
+const PASTE_MIN_CHARS = 40;
 const LABEL_MAX_CHARS = 30;
 
 const ACTIONS: ReadonlySet<string> = new Set([
@@ -731,6 +733,21 @@ export class Computer implements IComputer {
   }
 
   private async typeText(text: string): Promise<void> {
+    if (this.host.native && Array.from(text).length >= PASTE_MIN_CHARS) {
+      // Texto largo: se pega desde el portapapeles (el helper guarda y restaura lo que había). Los saltos
+      // de línea del final se pulsan como Enter, igual que al escribir, por si sirven para enviar.
+      const body = text.replace(/[\r\n]+$/, "");
+      const enters = (text.slice(body.length).match(/\n/g) ?? []).length;
+      try {
+        await this.host.request({ cmd: "paste", text: body });
+        if (enters > 0) {
+          await this.host.request({ cmd: "type", text: "\n".repeat(enters) });
+        }
+        return;
+      } catch (err) {
+        console.error("[computer] no se pudo pegar, escribo el texto:", err);
+      }
+    }
     // Chunk by code point so surrogate pairs are never split across requests.
     const chars = Array.from(text);
     for (let i = 0; i < chars.length; i += TYPE_CHUNK_CHARS) {
