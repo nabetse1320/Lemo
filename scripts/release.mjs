@@ -2,14 +2,20 @@
 //   Lemo-Setup-<versión>.exe  instalador de Windows (por usuario, sin permisos de administrador)
 //   lemo-update.json          manifiesto que lee el botón «Actualizar» de Lemo instalado
 //
-// Uso:  npm run release              sube el parche (0.1.0 → 0.1.1) y construye
-//       npm run release -- --same    construye sin cambiar la versión
+// Uso:  npm run release                    sube el parche (0.1.0 → 0.1.1) y construye
+//       npm run release -- --same          construye sin cambiar la versión
+//       npm run release -- --sin-nativo    sin lemo-input.exe (computer use vuelve a PowerShell)
+//
+// Antes de tocar la versión compila el helper nativo de computer use (native/input-host, Rust) y
+// comprueba que responde. Si no hay cargo o la compilación falla, se detiene: así nunca sale un
+// instalador que, sin avisar, haga computer use con PowerShell.
 //
 // Lemo instalado busca las versiones nuevas en esta misma carpeta release/ (queda grabada en su
 // package.json como lemoUpdateDir), así que tras cada cambio basta con ejecutar este script.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25,6 +31,56 @@ function readJson(file) {
 
 function writeJson(file, data) {
   writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
+}
+
+// 0. Helper nativo (lemo-input.exe)
+const NATIVE = !process.argv.includes("--sin-nativo");
+const nativeDir = path.join(root, "native", "input-host");
+const nativeExe = path.join(nativeDir, "target", "release", "lemo-input.exe");
+
+/** cargo: $CARGO, el PATH o ~/.cargo/bin (rustup no siempre está en el PATH de esta terminal). */
+function findCargo() {
+  const candidates = [process.env.CARGO, "cargo", path.join(os.homedir(), ".cargo", "bin", "cargo.exe")].filter(Boolean);
+  for (const cargo of candidates) {
+    try {
+      execFileSync(cargo, ["--version"], { stdio: "ignore" });
+      return cargo;
+    } catch {
+      // Probar el siguiente.
+    }
+  }
+  return null;
+}
+
+function fail(message) {
+  console.error(`\n${message}\n`);
+  process.exit(1);
+}
+
+if (NATIVE) {
+  const cargo = findCargo();
+  if (!cargo) {
+    fail("No se encontró cargo para compilar el helper nativo (native/input-host).\n" +
+      "Instala Rust (winget install Rustlang.Rustup) o usa --sin-nativo para un instalador con PowerShell.");
+  }
+  console.log("\nHelper nativo: cargo build --release");
+  try {
+    execFileSync(cargo, ["build", "--release", "--manifest-path", path.join(nativeDir, "Cargo.toml")], { cwd: root, stdio: "inherit" });
+  } catch {
+    fail("Falló la compilación del helper nativo. Corrige el error o usa --sin-nativo.");
+  }
+  // Prueba de humo: el exe arranca y contesta el ping del protocolo.
+  let reply;
+  try {
+    const out = execFileSync(nativeExe, [], { input: '{"id":1,"cmd":"ping"}\n', encoding: "utf8", timeout: 10_000, windowsHide: true });
+    reply = JSON.parse(out.split("\n")[0]);
+  } catch (err) {
+    fail(`lemo-input.exe no responde: ${err instanceof Error ? err.message : err}`);
+  }
+  if (reply?.ok !== true || reply.native !== true) fail(`lemo-input.exe respondió algo inesperado: ${JSON.stringify(reply)}`);
+  console.log(`Helper nativo listo (DPI ${reply.dpi}).`);
+} else {
+  console.warn("\nAviso: --sin-nativo, el instalador hará computer use con PowerShell.");
 }
 
 // 1. Versión
@@ -72,10 +128,8 @@ await build({
     extraMetadata: { main: "dist/main.js", lemoUpdateDir: releaseDir },
     extraResources: [
       { from: "resources", to: ".", filter: ["icon.png", "*.ps1"] },
-      // Helper nativo de computer use (cargo build --release en native/input-host); sin él se usa input-host.ps1.
-      ...(existsSync(path.join(root, "native", "input-host", "target", "release", "lemo-input.exe"))
-        ? [{ from: "native/input-host/target/release", to: ".", filter: ["lemo-input.exe"] }]
-        : []),
+      // Helper nativo de computer use, compilado en el paso 0; sin él Lemo usa los .ps1.
+      ...(NATIVE ? [{ from: "native/input-host/target/release", to: ".", filter: ["lemo-input.exe"] }] : []),
     ],
     // Electron ya descargado por npm: no se vuelve a bajar.
     electronDist: path.join(root, "node_modules", "electron", "dist"),
@@ -98,6 +152,11 @@ await build({
     },
   },
 });
+
+// El helper tiene que haber entrado en la app empaquetada; si no, no se publica el manifiesto.
+if (NATIVE && !existsSync(path.join(releaseDir, "win-unpacked", "resources", "lemo-input.exe"))) {
+  fail("El instalador se generó sin lemo-input.exe (release/win-unpacked/resources). No se publica el manifiesto.");
+}
 
 // 4. Manifiesto (se escribe al final y de golpe: Lemo nunca ve uno a medias)
 const file = `Lemo-Setup-${version}.exe`;
