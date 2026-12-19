@@ -1445,6 +1445,19 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.hooks.onSend();
   }
 
+  /** En llamada, el usuario habla mientras Lemo sigue trabajando: el mensaje va en cola (como al escribir). */
+  queueVoiceMessage(text: string): void {
+    const id = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const body = this.appendMessage("user");
+    body.textContent = text;
+    const msg = body.parentElement as HTMLElement;
+    msg.classList.add("pending");
+    msg.append(make("div", "msg-pending-tag", "En cola · Lemo lo leerá en su siguiente paso"));
+    this.pending.set(id, msg);
+    this.scrollToEnd();
+    window.lemo.sendMessage(text, { id });
+  }
+
   // ---------- Internos ----------
 
   private send(): void {

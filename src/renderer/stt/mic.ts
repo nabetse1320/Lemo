@@ -19,6 +19,10 @@ const MIN_THRESHOLD = 0.012;
 const NOISE_FACTOR = 3;
 /** Velocidad de adaptación del suelo de ruido (EMA) mientras no hay voz. */
 const NOISE_ALPHA = 0.02;
+/** Con bargeIn (Lemo hablando): umbral mínimo, factor sobre el fondo y bloques seguidos (~190 ms) para empezar. */
+const BARGE_MIN_THRESHOLD = 0.02;
+const BARGE_NOISE_FACTOR = 4;
+const BARGE_START_FRAMES = 6;
 /** Silencio que se deja al final de la frase para no cortar la última sílaba (3200 muestras = 200 ms). */
 const TAIL_PAD_SAMPLES = 200 * (SAMPLE_RATE / 1000);
 
@@ -151,7 +155,8 @@ class Vad {
     const rms = rmsOf(frame);
     this.options.onLevel?.(Math.min(1, rms * 8));
 
-    const threshold = Math.max((this.noise ?? rms) * NOISE_FACTOR, MIN_THRESHOLD);
+    const barge = this.options.bargeIn === true;
+    const threshold = Math.max((this.noise ?? rms) * (barge ? BARGE_NOISE_FACTOR : NOISE_FACTOR), barge ? BARGE_MIN_THRESHOLD : MIN_THRESHOLD);
     const voiced = rms > threshold;
 
     if (!this.speaking) {
@@ -161,7 +166,7 @@ class Vad {
       this.preRoll.push(frame);
       if (this.preRoll.length > PRE_ROLL_FRAMES) this.preRoll.shift();
 
-      if (this.candidate >= SPEECH_START_FRAMES) {
+      if (this.candidate >= (barge ? BARGE_START_FRAMES : SPEECH_START_FRAMES)) {
         this.speaking = true;
         this.chunks = [...this.preRoll];
         this.total = this.chunks.reduce((n, c) => n + c.length, 0);

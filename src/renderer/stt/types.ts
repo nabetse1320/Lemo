@@ -21,6 +21,11 @@ export interface ListenOptions {
   startTimeoutMs: number;
   /** Duración máxima de una frase (ms); al llegar se corta y se transcribe lo oído. */
   maxPhraseMs: number;
+  /**
+   * Escucha mientras Lemo habla (para interrumpirlo): exige más voz y más fuerte que el ruido y el eco
+   * de fondo antes de dar la frase por empezada. Solo los motores con micrófono propio (no "windows").
+   */
+  bargeIn?: boolean;
   onState?(state: ListenState): void;
   /** Nivel del micrófono, de 0 a 1, unas 30 veces por segundo (si el motor lo conoce; Windows no). */
   onLevel?(level: number): void;

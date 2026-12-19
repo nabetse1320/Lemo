@@ -1,12 +1,15 @@
 import { stripMarkdown } from "./markdown";
 import { reportSttError, SttHolder, type VoiceUi } from "./dictation";
 import { retainWhisper, SttError, type ListenOptions, type Recognizer } from "./stt";
-import { cancelSpeech, speak, speakQueued, speechIdle } from "./voice";
+import { cancelSpeech, pauseSpeech, resumeSpeech, speak, speakQueued, speechIdle } from "./voice";
 import type { CharacterState, PublicSettings } from "../shared/types";
 
 /**
- * Modo llamada: Lemo escucha, envía lo que oye y lee la respuesta en voz alta, en bucle. El micrófono
- * está cerrado mientras Lemo habla (así no se oye a sí mismo).
+ * Modo llamada: Lemo escucha, envía lo que oye y lee la respuesta en voz alta, en bucle.
+ *
+ * Mientras Lemo habla se puede interrumpir hablando (con los motores de micrófono propio: Whisper y
+ * OpenAI). Al oír voz, Lemo se pausa y se transcribe lo dicho: si era el usuario, se corta la lectura y
+ * se envía; si no había nada o era el eco de su propia voz (altavoces), sigue leyendo donde iba.
  */
 
 /** Lo que el modo llamada necesita del chat además de VoiceUi. */
@@ -18,6 +21,8 @@ export interface CallUi extends VoiceUi {
   setCallInterruptVisible(on: boolean): void;
   /** Muestra el mensaje del usuario en la conversación y lo envía a Lemo como mensaje de llamada. */
   sendVoiceMessage(text: string): void;
+  /** Lemo sigue trabajando: el mensaje dicho queda en cola y le llega en su siguiente paso. */
+  queueVoiceMessage(text: string): void;
 }
 
 export interface CallDeps {
@@ -37,6 +42,10 @@ const MAX_EMPTY_LISTENS = 4;
 const APOLOGY = "Perdona, hubo un problema.";
 const ENDED = "Llamada terminada.";
 const INACTIVE = "Llamada terminada por inactividad.";
+/** Escucha mientras Lemo habla: dura lo que dure la lectura (se corta al acabar). */
+const BARGE_TIMEOUT_MS = 10 * 60_000;
+/** Parte de las palabras oídas que deben estar en lo que Lemo dice para tomarlas por su propio eco. */
+const ECHO_RATIO = 0.6;
 
 export class CallController {
   private active = false;
@@ -51,6 +60,12 @@ export class CallController {
   private speaking = false;
   private listening = false;
   private transcribing = false;
+  /** Escuchando mientras Lemo habla, por si el usuario lo interrumpe. */
+  private barging = false;
+  /** Se oyó voz durante la lectura: Lemo está en pausa mientras se transcribe. */
+  private bargeHeard = false;
+  /** Lo que Lemo ha leído desde el último mensaje del usuario (para reconocer su eco). */
+  private spokenText = "";
   private emptyStreak = 0;
   /** El usuario pulsó "Nueva conversación" mientras Lemo respondía: su respuesta cortada no cuelga la llamada. */
   private expectStopped = false;
@@ -123,6 +138,8 @@ export class CallController {
     this.awaitingReply = false;
     this.expectStopped = false;
     this.cancelListen();
+    this.cancelBarge();
+    this.spokenText = "";
     this.recognizer = null;
     this.speechId++;
     this.speaking = false;
@@ -181,7 +198,9 @@ export class CallController {
     if (!s) return false;
     const id = this.speechId;
     this.speaking = true;
+    this.spokenText += " " + stripMarkdown(text);
     this.render();
+    this.startBarge();
     speakQueued(
       text,
       { voiceName: s.voiceName, rate: s.voiceRate, pitch: s.voicePitch },
@@ -190,6 +209,7 @@ export class CallController {
           // Solo al vaciarse la cola: entre mensajes el micrófono sigue cerrado.
           if (id !== this.speechId || !speechIdle()) return;
           this.speaking = false;
+          this.cancelBarge();
           this.render();
           this.goListen();
         },
@@ -222,6 +242,7 @@ export class CallController {
     if (!this.active) return;
     this.paused = true;
     this.cancelListen();
+    this.cancelBarge();
     this.render();
   }
 
@@ -233,6 +254,7 @@ export class CallController {
 
   /** Empieza a escuchar si la llamada está libre (no hay escucha, respuesta, aprobación ni lectura en curso). */
   private goListen(): void {
+    if (this.barging && !this.speaking) this.cancelBarge();
     const rec = this.recognizer;
     if (!this.active || !rec || this.preparing || this.listening || this.paused || this.awaitingReply || this.speaking) {
       this.render();
@@ -276,8 +298,97 @@ export class CallController {
     this.emptyStreak = 0;
     this.awaitingReply = true;
     this.silenced = false;
+    this.spokenText = "";
     this.render();
     this.deps.ui.sendVoiceMessage(text);
+  }
+
+  /** Empieza a escuchar mientras Lemo habla, si el motor tiene micrófono propio y no hay otra escucha. */
+  private startBarge(): void {
+    const rec = this.recognizer;
+    if (!this.active || !rec || rec.engine === "windows" || this.barging || this.listening || this.paused || !this.speaking) return;
+    const id = ++this.listenId;
+    this.barging = true;
+    this.bargeHeard = false;
+    rec
+      .listenOnce({
+        ...LISTEN,
+        startTimeoutMs: BARGE_TIMEOUT_MS,
+        bargeIn: true,
+        onState: (state) => {
+          if (id !== this.listenId) return;
+          if (state === "speech") {
+            // Lemo calla mientras se comprueba si es el usuario (y así no se mezcla su voz con la grabación).
+            this.bargeHeard = true;
+            pauseSpeech();
+          } else if (state === "transcribing") {
+            this.transcribing = true;
+          }
+          this.render();
+        },
+        onLevel: (level) => {
+          if (id === this.listenId) this.deps.ui.setCallLevel(level);
+        },
+      })
+      .then(
+        (text) => this.onBarge(id, text),
+        () => this.onBarge(id, ""),
+      );
+  }
+
+  private onBarge(id: number, text: string): void {
+    if (id !== this.listenId) return;
+    const heard = this.bargeHeard;
+    this.barging = false;
+    this.bargeHeard = false;
+    this.transcribing = false;
+    if (!this.active) return;
+    if (text === "" || this.isEcho(text)) {
+      // Ruido o su propia voz: Lemo sigue donde iba y se vuelve a vigilar.
+      if (heard) resumeSpeech();
+      this.render();
+      if (this.speaking) this.startBarge();
+      else this.goListen();
+      return;
+    }
+    // El usuario interrumpe: se corta la lectura (su fin ya no cuenta) y se envía lo que dijo.
+    const working = this.awaitingReply;
+    this.speechId++;
+    this.speaking = false;
+    cancelSpeech();
+    this.emptyStreak = 0;
+    this.spokenText = "";
+    if (working) {
+      this.render();
+      this.deps.ui.queueVoiceMessage(text);
+      return;
+    }
+    this.awaitingReply = true;
+    this.silenced = false;
+    this.render();
+    this.deps.ui.sendVoiceMessage(text);
+  }
+
+  private cancelBarge(): void {
+    if (!this.barging) return;
+    const heard = this.bargeHeard;
+    this.listenId++;
+    this.barging = false;
+    this.bargeHeard = false;
+    this.transcribing = false;
+    this.recognizer?.abort();
+    if (heard) resumeSpeech();
+  }
+
+  /** ¿Lo oído son palabras que Lemo acaba de decir? (su voz por los altavoces, no el usuario). */
+  private isEcho(text: string): boolean {
+    const words = (t: string): string[] =>
+      t.toLocaleLowerCase("es").normalize("NFD").replace(/[\u0300-\u036f]/g, "").match(/[a-z0-9ñ]{3,}/g) ?? [];
+    const heard = words(text);
+    if (heard.length === 0) return true;
+    const spoken = new Set(words(this.spokenText));
+    const found = heard.filter((w) => spoken.has(w)).length;
+    return found / heard.length >= ECHO_RATIO;
   }
 
   private onListenError(id: number, err: unknown): void {
@@ -301,7 +412,9 @@ export class CallController {
     if (!s) return false;
     const id = ++this.speechId;
     this.speaking = true;
+    this.spokenText += " " + stripMarkdown(text);
     this.render();
+    this.startBarge();
     speak(
       text,
       { voiceName: s.voiceName, rate: s.voiceRate, pitch: s.voicePitch },
@@ -309,6 +422,7 @@ export class CallController {
         onEnd: () => {
           if (id !== this.speechId) return;
           this.speaking = false;
+          this.cancelBarge();
           this.goListen();
         },
       },
@@ -327,6 +441,11 @@ export class CallController {
   private describe(): { text: string; character: CharacterState } {
     if (this.preparing) return { text: "Preparando…", character: "idle" };
     if (this.paused) return { text: "Esperando tu permiso…", character: "thinking" };
+    if (this.speaking && this.bargeHeard) {
+      return this.transcribing
+        ? { text: "Transcribiendo…", character: "thinking" }
+        : { text: "Te escucho…", character: "listening" };
+    }
     if (this.speaking) return { text: "Hablando…", character: "talking" };
     if (this.listening) {
       return this.transcribing

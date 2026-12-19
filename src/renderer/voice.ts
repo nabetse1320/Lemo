@@ -179,6 +179,8 @@ function playNext(): void {
 }
 
 function play(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
+  // Una lectura nueva nunca empieza en pausa (pauseSpeech es global en speechSynthesis).
+  if (speechSynthesis.paused) speechSynthesis.resume();
   const chunks = toChunks(text);
   if (chunks.length === 0) {
     events?.onEnd?.();
@@ -251,6 +253,7 @@ export function cancelSpeech(): void {
   const stopped = playback;
   if (!stopped && !speechSynthesis.speaking && !speechSynthesis.pending) return;
   playback = null;
+  speechSynthesis.resume();
   speechSynthesis.cancel();
   stopped?.events?.onEnd?.();
   if (stopped) listener?.onEnd?.();
@@ -269,6 +272,19 @@ export function skipSpeech(): void {
   stopped.events?.onEnd?.();
   listener?.onEnd?.();
   playNext();
+}
+
+/**
+ * Pausa la lectura en curso (sigue en su sitio: resumeSpeech la continúa). Sirve en las llamadas para
+ * callar a Lemo mientras se comprueba si quien habla es el usuario. Las voces de Windows dicen aún
+ * 3 o 4 palabras (lo que ya tenían preparado) antes de callar.
+ */
+export function pauseSpeech(): void {
+  if (hasSpeech() && playback !== null) speechSynthesis.pause();
+}
+
+export function resumeSpeech(): void {
+  if (hasSpeech() && speechSynthesis.paused) speechSynthesis.resume();
 }
 
 /** Lecturas que esperan después de la actual. */
