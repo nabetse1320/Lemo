@@ -12,6 +12,7 @@
 
 mod paste;
 mod settle;
+mod stt;
 mod ui;
 
 use std::io::{self, BufRead, Write};
@@ -51,8 +52,11 @@ const VK_TAB: u16 = 0x09;
 type CmdResult = Result<(), String>;
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--ui") {
-        std::process::exit(ui::main());
+    match std::env::args().nth(1).as_deref() {
+        Some("--ui") => std::process::exit(ui::main()),
+        Some("--ui-serve") => std::process::exit(ui::serve()),
+        Some("--stt") => std::process::exit(stt::main()),
+        _ => {}
     }
     let dpi = enable_dpi_awareness();
     let stdin = io::stdin();

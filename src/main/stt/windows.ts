@@ -1,8 +1,10 @@
-// Reconocimiento de voz de Windows (WinRT) a través del auxiliar resources/stt-windows.ps1.
-// Un proceso de PowerShell de larga duración; órdenes por stdin y resultados por stdout (JSON por línea).
+// Reconocimiento de voz de Windows (WinRT) a través de un auxiliar de larga duración: `lemo-input.exe --stt`
+// (helper nativo) o, si no está compilado, resources/stt-windows.ps1. Mismo protocolo: órdenes por stdin y
+// resultados por stdout (JSON por línea). LEMO_INPUT_HOST=ps fuerza PowerShell.
 
 import { app } from "electron";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import type { WindowsListenResult } from "../../shared/types";
 
@@ -30,10 +32,15 @@ type HelperMessage =
 /** Resultado del arranque: listo (con el idioma) o un fallo ya explicado para la interfaz. */
 type ReadyOutcome = { ok: true } | { ok: false; failure: WindowsListenResult };
 
-function scriptPath(): string {
-  return app.isPackaged
+function helperCommand(): { file: string; args: string[] } {
+  const exe = app.isPackaged
+    ? path.join(process.resourcesPath, "lemo-input.exe")
+    : path.join(app.getAppPath(), "native", "input-host", "target", "release", "lemo-input.exe");
+  if (process.env.LEMO_INPUT_HOST !== "ps" && existsSync(exe)) return { file: exe, args: ["--stt"] };
+  const script = app.isPackaged
     ? path.join(process.resourcesPath, "stt-windows.ps1")
     : path.join(app.getAppPath(), "resources", "stt-windows.ps1");
+  return { file: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script] };
 }
 
 /** Un proceso auxiliar: se arranca una vez y sirve para varias escuchas. */
@@ -47,15 +54,11 @@ class Helper {
   private pending: ((result: WindowsListenResult) => void) | null = null;
   private readyTimer: NodeJS.Timeout | null = null;
 
-  constructor(script: string) {
+  constructor(command: { file: string; args: string[] }) {
     this.readyPromise = new Promise<ReadyOutcome>((resolve) => {
       this.readyResolve = resolve;
     });
-    this.proc = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
-      { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
-    );
+    this.proc = spawn(command.file, command.args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stdout.setEncoding("utf8");
     this.proc.stdout.on("data", (chunk: string) => this.onData(chunk));
     // stderr solo se vacía para que el proceso no se bloquee; su contenido no se registra.
@@ -213,7 +216,7 @@ export class WindowsSpeech {
     this.busy = true;
     this.stopping = false;
     try {
-      if (!this.helper || !this.helper.alive) this.helper = new Helper(scriptPath());
+      if (!this.helper || !this.helper.alive) this.helper = new Helper(helperCommand());
       const helper = this.helper;
       const outcome = await helper.ready();
       if (!outcome.ok) {

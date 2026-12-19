@@ -5,6 +5,9 @@
 //! `{"activated":true}`. Si falla o la ventana en primer plano cambia, escribe el error en stderr y sale con 1.
 //! Solo lee nombres de controles visibles y habilitados, nunca valores de texto ni campos de contraseña.
 //! Las claves tienen el mismo formato que las del .ps1: `hwnd/pid/runtimeId/kind/action/name`.
+//!
+//! `lemo-input --ui-serve` hace lo mismo sin salir: una petición `{"id","key"?}` por línea y una respuesta
+//! `{"id","ok":true,...}` o `{"id","ok":false,"error"}` por línea. COM y UI Automation se preparan una sola vez.
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
@@ -39,16 +42,68 @@ fn run() -> Result<Value, String> {
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
     let request: Value = serde_json::from_str(line.trim()).map_err(|e| format!("JSON no válido: {e}"))?;
-    let wanted = request.get("key").and_then(Value::as_str).filter(|k| !k.is_empty());
+    let uia = automation()?;
+    query(&uia, &request)
+}
 
+/// Modo persistente: un proceso para todas las consultas de la sesión.
+pub fn serve() -> i32 {
+    let uia = match automation() {
+        Ok(u) => Some(u),
+        Err(e) => {
+            eprintln!("{e}");
+            None
+        }
+    };
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        let (id, result) = match serde_json::from_str::<Value>(line) {
+            Ok(req) => {
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                let result = match &uia {
+                    Some(u) => query(u, &req),
+                    None => Err("UI Automation no disponible".into()),
+                };
+                (id, result)
+            }
+            Err(e) => (Value::Null, Err(format!("JSON no válido: {e}"))),
+        };
+        let reply = match result {
+            Ok(Value::Object(mut map)) => {
+                map.insert("id".into(), id);
+                map.insert("ok".into(), true.into());
+                Value::Object(map)
+            }
+            Ok(other) => json!({ "id": id, "ok": true, "result": other }),
+            Err(e) => json!({ "id": id, "ok": false, "error": e }),
+        };
+        if writeln!(stdout, "{reply}").and_then(|_| stdout.flush()).is_err() {
+            break;
+        }
+    }
+    0
+}
+
+fn automation() -> Result<IUIAutomation, String> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| format!("COM: {e}"))?;
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("UIAutomation: {e}"))
+    }
+}
+
+fn query(uia: &IUIAutomation, request: &Value) -> Result<Value, String> {
+    let wanted = request.get("key").and_then(Value::as_str).filter(|k| !k.is_empty());
+    unsafe {
         let handle = GetForegroundWindow();
         if handle.0.is_null() {
             return Err("No window".into());
         }
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("UIAutomation: {e}"))?;
         let root = uia.ElementFromHandle(handle).map_err(|e| format!("ElementFromHandle: {e}"))?;
         let walker = uia.ControlViewWalker().map_err(|e| format!("ControlViewWalker: {e}"))?;
 
