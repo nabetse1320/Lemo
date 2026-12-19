@@ -4,9 +4,13 @@
 //! stdin y una respuesta JSON por línea en stdout (`{"id", "ok", ...}` o `{"id", "ok": false, "error"}`).
 //! Las coordenadas son píxeles físicos (el proceso es DPI-aware); Electron hace el escalado.
 //!
+//! Con `--ui` hace otra cosa: lista o activa controles de la ventana en primer plano (ver ui.rs).
+//!
 //! Comandos: ping, frame, move, button, wheel, key, vkscan, type, cursor.
 //! Extensión respecto al .ps1: `frame` acepta una región opcional `x, y, rw, rh` (píxeles físicos)
 //! para recortar antes de escalar, lo que sirve para `zoom` sin capturar la pantalla entera en Electron.
+
+mod ui;
 
 use std::io::{self, BufRead, Write};
 use std::thread::sleep;
@@ -45,6 +49,9 @@ const VK_TAB: u16 = 0x09;
 type CmdResult = Result<(), String>;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--ui") {
+        std::process::exit(ui::main());
+    }
     let dpi = enable_dpi_awareness();
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();

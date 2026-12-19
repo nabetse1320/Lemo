@@ -375,6 +375,18 @@ export class Computer implements IComputer {
 
   async screenshot(): Promise<{ data: string; mediaType: "image/jpeg" | "image/png"; width: number; height: number }> {
     const g = currentGeometry();
+    if (this.host.native) {
+      // El helper nativo captura y escala en GDI (~40 ms frente a ~600 ms de desktopCapturer).
+      try {
+        const reply = await this.host.request({ cmd: "frame", w: g.physW, h: g.physH, width: g.shotW, height: g.shotH });
+        if (typeof reply.jpeg === "string") {
+          this.geom = g;
+          return { data: reply.jpeg, mediaType: "image/jpeg", width: g.shotW, height: g.shotH };
+        }
+      } catch (err) {
+        console.error("[computer] captura nativa falló, uso desktopCapturer:", err);
+      }
+    }
     const image = await this.capture(g.shotW, g.shotH);
     this.geom = g;
     return {
