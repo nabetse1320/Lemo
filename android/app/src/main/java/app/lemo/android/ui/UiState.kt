@@ -109,6 +109,16 @@ data class ScreenPreview(
     val expanded: Boolean = false,
 )
 
+/** Llamada de voz con Lemo: escucha, envía lo dicho y lee la respuesta, en bucle (como en el escritorio). */
+data class CallUi(
+    val active: Boolean = false,
+    val status: String = "",
+    /** Lemo está leyendo su respuesta: se muestra «Interrumpir». */
+    val speaking: Boolean = false,
+    /** Lo que va reconociendo mientras el usuario habla. */
+    val heard: String = "",
+)
+
 /** Conversación abierta. `sessionId` null = conversación nueva. */
 data class ChatUi(
     val sessionId: String? = null,

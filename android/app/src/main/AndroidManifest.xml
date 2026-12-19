@@ -11,6 +11,7 @@
          pantalla cuando el usuario las concede (aviso del sistema de MediaProjection). -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Pedido desde los ajustes de avisos (ui/SessionsScreen.kt) para que Android no corte la conexión. -->
@@ -94,7 +95,7 @@
         <service
             android:name=".overlay.FloatingService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|mediaProjection">
+            android:foregroundServiceType="specialUse|mediaProjection|microphone">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Asistente flotante sobre otras apps que el usuario abre y cierra" />

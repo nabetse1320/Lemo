@@ -5,6 +5,10 @@ import type { AssistantEvent } from "../shared/types";
 
 export const END_CALL_TOOL_NAME = "end_call";
 
+/** Indicación para el modelo cuando el mensaje llega por voz en una llamada (no se guarda). */
+export const VOICE_CALL_HINT =
+  "(Te lo dije por voz en una llamada: responde como en una conversación hablada, breve y natural, en una a tres frases, sin Markdown, listas, emojis ni enlaces; si hace falta algo largo, resúmelo y ofrece seguir.)";
+
 export const END_CALL_TOOL_DESCRIPTION =
   "Cuelga la llamada de voz en curso. Úsala cuando el usuario pida terminar o colgar la llamada, o se despida " +
   "para acabarla («cuelga», «ya está, gracias, adiós», «termina la llamada»). Incluye en tu respuesta una despedida " +

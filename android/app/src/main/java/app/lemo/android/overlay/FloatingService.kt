@@ -40,6 +40,8 @@ class FloatingService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var window: OverlayWindow? = null
     private var projectionType = false
+    /** Llamada de voz en curso: el servicio lleva también el tipo microphone (escuchar con la app detrás). */
+    private var micType = false
 
     override fun onCreate() {
         super.onCreate()
@@ -50,6 +52,16 @@ class FloatingService : Service() {
                 .map { Triple(it.see, it.control, it.workingSession != null) }
                 .distinctUntilChanged()
                 .collect { notifyState() }
+        }
+        scope.launch {
+            (application as LemoApp).appViewModel.call
+                .map { it.active }
+                .distinctUntilChanged()
+                .collect { active ->
+                    if (micType == active) return@collect
+                    micType = active
+                    startInForeground(withProjection = projectionType)
+                }
         }
     }
 
@@ -170,15 +182,23 @@ class FloatingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startInForeground(withProjection: Boolean) {
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-                (if (withProjection) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && withProjection) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        } else {
-            0
+        val mic = micType && ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), serviceType(withProjection, mic))
+        } catch (e: RuntimeException) {
+            // Android no deja añadir el micrófono ahora (p. ej. la llamada empezó con Lemo en segundo plano): sin él.
+            if (!mic) throw e
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), serviceType(withProjection, false))
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), type)
+    }
+
+    private fun serviceType(withProjection: Boolean, mic: Boolean): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        var type = if (withProjection) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mic) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        return type
     }
 
     @SuppressLint("MissingPermission")
@@ -190,6 +210,7 @@ class FloatingService : Service() {
         val s = PhoneMode.state.value
         val parts = buildList {
             add("Lemo flotante")
+            if (micType) add("en llamada")
             if (s.see) add("viendo la pantalla")
             if (s.control) add("puede controlar el teléfono")
         }

@@ -233,6 +233,8 @@ La primera acción que cambia algo en cada petición (tocar, deslizar, escribir,
 
 Hace falta Lemo Host con la herramienta `phone`. Con un host anterior, el móvil avisa de que hay que actualizarlo.
 
+Con el chat flotante abierto, al tocar fuera de él la app de detrás recupera el foco, el teclado y el gesto Atrás (desde 0.8.15). Antes el chat se quedaba con ellos. Al tocar el chat otra vez, este recupera el foco. Atrás con el chat enfocado lo minimiza. Mientras Lemo toca la pantalla o hace una captura, la ventana flotante pasa a ser del todo transparente, además de no tocable. Así Android 12+ no bloquea los toques que la atraviesan.
+
 ## Pedirle cosas al PC desde el portátil (o el móvil)
 
 En el PC, **Ajustes → General → Avisos → Aceptar encargos del portátil** (apagado por defecto) deja que el Lemo del portátil le encargue tareas al Lemo de Windows con la herramienta `ask_pc` (`src/main/pc.ts`). Así puedes pedir desde el móvil «abre el Excel de ventas en mi PC» o «¿qué tengo abierto en el PC?». El cerebro del portátil le manda el encargo al PC. El PC lo hace en una conversación nueva, con todas sus herramientas, y devuelve su respuesta final y, si se pide, una captura de su pantalla.
@@ -277,6 +279,7 @@ Mientras lee, Lemo mueve la boca al ritmo de cada palabra: las voces de Windows 
 
 - **Dictado:** el botón del micrófono, junto a enviar, escribe en el cuadro lo que dices. Para al pulsarlo otra vez, al enviar, con Escape o tras unos segundos de silencio. No envía el mensaje por su cuenta.
 - **Llamada:** el botón del teléfono, en la cabecera, abre una conversación hablada. Lemo te escucha y envía lo que dices. Responde en voz alta con frases breves y vuelve a escucharte. Mientras piensa o trabaja también te escucha: lo que digas le llega en su siguiente paso, como un mensaje escrito **En cola**. Con Whisper u OpenAI puedes interrumpirla mientras habla (distingue su propia voz por los altavoces); con el reconocedor de Windows no te oye mientras habla, y "Interrumpir" la calla. Si le pides colgar («cuelga», «ya está, adiós»), se despide y cuelga ella. "Colgar", Escape o el atajo de detener también terminan la llamada, y termina tras un minuto de silencio sin que esté trabajando.
+- **Llamada en Android (0.8.15):** el botón del teléfono de la cabecera del chat, o de Lemo flotante, abre la misma conversación hablada con el cerebro del portátil. Usa el reconocedor de voz del móvil y lee las respuestas aunque la lectura esté apagada. Mientras Lemo piensa, habla o espera un permiso no escucha, porque el reconocedor oiría su voz por el altavoz. Para cortarle pulsa **Interrumpir**. Si le pides colgar, se despide y cuelga (`end_call`, con el campo `voiceCall` de `POST /v1/agent/send`). **Colgar**, detener a Lemo o cambiar de conversación también cuelgan, y la llamada termina tras unos 8 intentos seguidos sin oír nada. Con la burbuja minimizada, la burbuja muestra el estado y **Colgar**. Hace falta el host actualizado.
 
 En **Ajustes → Voz** eliges el motor que entiende tu voz:
 

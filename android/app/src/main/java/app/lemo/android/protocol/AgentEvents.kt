@@ -62,6 +62,9 @@ sealed interface AgentEvent {
     /** Se canceló una acción del teléfono (detenida o caducada). */
     data class PhoneCancel(val id: String) : AgentEvent
 
+    /** Lemo usó end_call: la llamada de voz se cuelga al terminar de leer la respuesta (la despedida). */
+    data object EndCall : AgentEvent
+
     /** Cambió la lista de tareas programadas (evento global, sessionId vacío): hay que recargarla. */
     data object TasksChanged : AgentEvent
 
@@ -124,6 +127,7 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             )
             "secure_form_resolved" -> AgentEvent.SecureFormResolved(obj.str("id"), obj.bool("ok"))
             "tasks_changed" -> AgentEvent.TasksChanged
+            "end_call" -> AgentEvent.EndCall
             "resync" -> AgentEvent.Resync
             else -> AgentEvent.Unknown(type)
         }

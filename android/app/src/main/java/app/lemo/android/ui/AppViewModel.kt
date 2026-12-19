@@ -7,6 +7,7 @@ import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.speech.SpeechRecognizer
 import android.webkit.MimeTypeMap
 import android.util.Base64
 import androidx.compose.ui.graphics.ImageBitmap
@@ -241,6 +242,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else if (_backgroundAlerts.value == true) {
             BackgroundAlerts.start(getApplication<Application>())
         }
+        if (config == null || config.hostId != pairedHostId) hangUpCall(null)
         if (config == null) {
             pairedHostId = null
             loadJob?.cancel()
@@ -340,6 +342,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Abre una conversación guardada (sessionId) o una nueva (null). */
     fun openChat(sessionId: String?) {
+        if (sessionId == null || sessionId != _chat.value.sessionId) hangUpCall()
         loadJob?.cancel()
         streamKey = null
         sendingNew = false
@@ -364,6 +367,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Vuelve a la lista. La conversación deja de recibir eventos en pantalla hasta volver a abrirla. */
     fun backToSessions() {
+        hangUpCall()
         loadJob?.cancel()
         streamKey = null
         sendingNew = false
@@ -455,8 +459,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMessage() {
         val current = _chat.value
-        val text = current.input.trim()
-        val files = current.attachments
+        submit(current.input.trim(), current.attachments, voiceCall = false)
+    }
+
+    /**
+     * Envía un mensaje. voiceCall: lo dijo el usuario en una llamada; no toca lo escrito en la caja y,
+     * si falla, no lo devuelve a ella.
+     */
+    private fun submit(text: String, files: List<Attachment>, voiceCall: Boolean) {
+        val current = _chat.value
         if ((text.isEmpty() && files.isEmpty()) || current.busy || current.sending) return
         speaker.stop()
         streamKey = null
@@ -465,11 +476,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val userKey = nextKey()
         _chat.update {
             it.copy(
-                input = "",
+                input = if (voiceCall) it.input else "",
                 busy = true,
                 status = null,
                 sending = true,
-                attachments = emptyList(),
+                attachments = if (voiceCall) it.attachments else emptyList(),
                 items = it.items + ChatItem.User(userKey, text, files),
             )
         }
@@ -491,12 +502,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     uploaded += result.path to file.mime
                 }
                 if (files.isNotEmpty()) _chat.update { it.copy(status = null) }
-                val returned = repo.sendMessage(sid, text, uploaded)
+                val returned = repo.sendMessage(sid, text, uploaded, voiceCall)
                 sendingNew = false
                 _chat.update { c -> c.copy(sending = false, sessionId = c.sessionId ?: returned) }
             } catch (e: LemoException) {
                 sendingNew = false
-                if (e.status == 409 && e.code == "busy") {
+                if (voiceCall) {
+                    // En la llamada, lo dicho no vuelve a la caja: queda el aviso y se sigue escuchando.
+                    _chat.update { c ->
+                        c.copy(
+                            sending = false,
+                            busy = e.status == 409 && e.code == "busy",
+                            status = null,
+                            items = c.items.filterNot { it.key == userKey } + ChatItem.Error(nextKey(), e.message ?: ""),
+                        )
+                    }
+                    callTick()
+                } else if (e.status == 409 && e.code == "busy") {
                     // Ya está respondiendo: no se pierde el texto.
                     toast(e.message)
                     _chat.update { c -> c.copy(sending = false, busy = true, input = restoreInput(c.input, text), attachments = c.attachments.ifEmpty { files }, items = c.items.filterNot { it.key == userKey }) }
@@ -520,6 +542,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Detiene la respuesta en curso (POST /v1/agent/stop). */
     fun stopGeneration() {
+        // Como en el escritorio: detener a Lemo en una llamada la cuelga.
+        hangUpCall()
         val sid = _chat.value.sessionId ?: return
         speaker.stop()
         viewModelScope.launch {
@@ -537,6 +561,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun respondApproval(id: String, allow: Boolean, choice: Int? = null) {
         val previous = _approvals.value[id]
         _approvals.update { it - id }
+        callTick()
         viewModelScope.launch {
             try {
                 repo.respondApproval(id, allow, choice)
@@ -616,6 +641,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Empieza el dictado; el texto reconocido rellena el campo de entrada. */
     fun startDictation() {
+        if (_call.value.active) return
         if (!speech.isAvailable()) {
             toast("Este móvil no tiene reconocimiento de voz disponible.")
             return
@@ -627,13 +653,181 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 onPartial = { text -> _chat.update { it.copy(input = base + text) } },
                 onResult = { text -> _chat.update { it.copy(input = base + text) } },
                 onEnd = { _chat.update { it.copy(listening = false) } },
-                onError = { message -> toast(message) },
+                onError = { message, _ -> toast(message) },
             ),
         )
     }
 
     fun stopDictation() {
         speech.stop()
+    }
+
+    // ---------- Llamada de voz ----------
+    // Como src/renderer/call.ts del escritorio, sin interrumpir hablando: el reconocedor de Android
+    // oiría la voz de Lemo por el altavoz. Para cortarle está «Interrumpir».
+
+    private val _call = MutableStateFlow(CallUi())
+    val call: StateFlow<CallUi> = _call.asStateFlow()
+    private var callListening = false
+    /** Escucha en curso; cambia al cancelarla o colgar, para ignorar sus avisos tardíos. */
+    private var callListenId = 0
+    private var callEmpty = 0
+    private var callRetries = 0
+    /** Lemo usó end_call: se cuelga en cuanto termine de leer la despedida. */
+    private var callEndRequested = false
+    /** «Interrumpir» mientras Lemo seguía trabajando: lo que falte de esa respuesta no se lee. */
+    private var callSilenced = false
+    private var callWatch: Job? = null
+
+    /** Empieza la llamada (el permiso del micrófono lo pide la pantalla antes). */
+    fun startCall() {
+        if (_call.value.active) return
+        if (!speech.isAvailable()) {
+            toast("Este móvil no tiene reconocimiento de voz disponible.")
+            return
+        }
+        if (_chat.value.listening) speech.release()
+        speaker.stop()
+        callEmpty = 0
+        callRetries = 0
+        callEndRequested = false
+        callSilenced = false
+        callListening = false
+        _chat.update { it.copy(listening = false) }
+        _call.value = CallUi(active = true, status = "…")
+        // Cada cambio de la lectura (empieza, termina, se interrumpe) decide si toca escuchar.
+        callWatch = viewModelScope.launch { speaker.state.collect { callTick() } }
+    }
+
+    /** Cuelga. message: la nota que queda en el chat (null = ninguna). */
+    fun hangUpCall(message: String? = CALL_ENDED) {
+        if (!_call.value.active) return
+        callWatch?.cancel()
+        callWatch = null
+        cancelCallListen()
+        callEndRequested = false
+        callSilenced = false
+        _call.value = CallUi()
+        speaker.stop()
+        if (message != null) addItem(ChatItem.Note(nextKey(), message))
+    }
+
+    /** «Interrumpir»: calla a Lemo y vuelve a escuchar. */
+    fun interruptCall() {
+        if (!_call.value.active) return
+        if (_chat.value.busy) callSilenced = true
+        speaker.stop()
+    }
+
+    /** Decide qué toca en la llamada: hablar, esperar a Lemo o a un permiso, o escuchar. */
+    private fun callTick() {
+        if (!_call.value.active) return
+        val chat = _chat.value
+        val reading = speaker.state.value
+        val speaking = reading.speaking || reading.queued > 0
+        val sid = chat.sessionId
+        val waitingUser = sid != null && (
+            _approvals.value.values.any { it.sessionId == sid } || _secureForms.value.values.any { it.sessionId == sid }
+        )
+        val thinking = chat.busy || chat.sending
+        // Lemo empieza a hablar o pide permiso: se deja de escuchar (no debe oírse a sí mismo).
+        if (callListening && (speaking || waitingUser || thinking)) cancelCallListen()
+        if (!speaking && !thinking && callEndRequested) {
+            hangUpCall(CALL_ENDED_BY_LEMO)
+            return
+        }
+        if (!speaking && !thinking && !waitingUser && !callListening) listenForCall()
+        val status = when {
+            speaking -> "Hablando…"
+            waitingUser -> "Esperando tu respuesta…"
+            thinking -> "Pensando…"
+            callListening -> "Te escucho…"
+            else -> "…"
+        }
+        _call.update { it.copy(status = status, speaking = speaking, heard = if (callListening) it.heard else "") }
+    }
+
+    private fun listenForCall() {
+        val id = ++callListenId
+        callListening = true
+        _call.update { it.copy(heard = "") }
+        speech.start(
+            SpeechInput.Callbacks(
+                onPartial = { text -> if (id == callListenId) _call.update { it.copy(heard = text) } },
+                onResult = { text ->
+                    if (id == callListenId && callListening) {
+                        callListening = false
+                        onCallHeard(text)
+                    }
+                },
+                // Terminó sin resultado ni error: como si no se hubiera oído nada.
+                onEnd = {
+                    if (id == callListenId && callListening) {
+                        callListening = false
+                        onCallSilence()
+                    }
+                },
+                onError = { message, code ->
+                    if (id == callListenId && callListening) {
+                        callListening = false
+                        onCallListenError(message, code)
+                    }
+                },
+            ),
+        )
+    }
+
+    private fun cancelCallListen() {
+        callListenId++
+        if (callListening) {
+            callListening = false
+            speech.release()
+        }
+    }
+
+    private fun onCallHeard(text: String) {
+        if (!_call.value.active) return
+        callRetries = 0
+        if (text.isBlank()) {
+            onCallSilence()
+            return
+        }
+        callEmpty = 0
+        callSilenced = false
+        _call.update { it.copy(heard = "") }
+        submit(text.trim(), emptyList(), voiceCall = true)
+        callTick()
+    }
+
+    private fun onCallSilence() {
+        if (!_call.value.active) return
+        callRetries = 0
+        if (++callEmpty >= CALL_MAX_EMPTY) {
+            hangUpCall(CALL_INACTIVE)
+            return
+        }
+        callTick()
+    }
+
+    private fun onCallListenError(message: String, code: Int) {
+        if (!_call.value.active) return
+        android.util.Log.w("LemoCall", "Error del reconocedor de voz: $code")
+        when (code) {
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> onCallSilence()
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> hangUpCall(message)
+            // Reconocedor ocupado o cerrándose, servicio desconectado, red…: se reintenta en un momento.
+            else -> {
+                if (++callRetries > CALL_MAX_RETRIES) {
+                    hangUpCall(message)
+                    return
+                }
+                val id = callListenId
+                viewModelScope.launch {
+                    delay(CALL_RETRY_MS * callRetries)
+                    if (id == callListenId) callTick()
+                }
+            }
+        }
     }
 
     fun setSpeakReplies(on: Boolean) {
@@ -1009,6 +1203,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             AgentEvent.TasksChanged -> onTasksChanged()
             else -> applyToChat(live.sessionId, event)
         }
+        // Un permiso pendiente pausa la escucha de la llamada; al resolverse, sigue.
+        val e = live.event
+        if (e is AgentEvent.ApprovalRequest || e is AgentEvent.ApprovalResolved ||
+            e is AgentEvent.SecureFormRequest || e is AgentEvent.SecureFormResolved
+        ) {
+            callTick()
+        }
     }
 
     private fun onSessionUpdated(session: SessionSummary) {
@@ -1057,9 +1258,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 streamKey = null
                 sendingNew = false
                 _chat.update { it.copy(busy = false, status = null, items = it.items + ChatItem.Error(nextKey(), event.message)) }
+                if (_call.value.active) speaker.speak(CALL_APOLOGY)
             }
+            AgentEvent.EndCall -> if (_call.value.active) callEndRequested = true
             else -> Unit
         }
+        callTick()
     }
 
     private fun appendDelta(text: String) {
@@ -1093,7 +1297,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _chat.update { it.copy(busy = false, status = null) }
             sendingNew = false
         }
-        if (_speakReplies.value) speaker.speak(spokenReply(text))
+        // En una llamada se lee siempre (aunque la lectura esté apagada), salvo tras «Interrumpir».
+        if (_call.value.active) {
+            if (!callSilenced) speaker.speak(spokenReply(text))
+            if (done) callSilenced = false
+        } else if (_speakReplies.value) {
+            speaker.speak(spokenReply(text))
+        }
     }
 
     /** Lo que está leyendo Lemo en voz alta (para «Saltar» y «Silenciar»). */
@@ -1119,6 +1329,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun resetChat(reason: String) {
+        // La llamada sigue (como en el escritorio): lo siguiente que se diga abre otra conversación.
         loadJob?.cancel()
         streamKey = null
         sendingNew = false
@@ -1178,6 +1389,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        hangUpCall(null)
         speech.release()
         speaker.shutdown()
         super.onCleared()
@@ -1185,7 +1397,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val KEY_SPEAK = "speak_replies"
+
+        /** Escuchas seguidas sin voz (unos 5–8 s cada una) antes de colgar por inactividad. */
+        const val CALL_MAX_EMPTY = 8
+
+        /** Reintentos seguidos si el reconocedor está ocupado o falla al arrancar. */
+        const val CALL_MAX_RETRIES = 4
+        const val CALL_RETRY_MS = 500L
+        const val CALL_APOLOGY = "Perdona, hubo un problema."
         const val NEW_TITLE = "Nueva conversación"
+        const val CALL_ENDED = "Llamada terminada."
+        const val CALL_ENDED_BY_LEMO = "Lemo colgó la llamada."
+        const val CALL_INACTIVE = "Llamada terminada por inactividad."
 
         /** Refresco del detalle mientras una ejecución está en curso. */
         const val DETAIL_POLL_MS = 5_000L

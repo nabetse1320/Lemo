@@ -145,10 +145,13 @@ object LemoApi {
         sessionId: String?,
         text: String,
         attachments: List<Pair<String, String>> = emptyList(),
+        voiceCall: Boolean = false,
     ): String {
         val payload = buildJsonObject {
             put("sessionId", if (sessionId == null) JsonNull else JsonPrimitive(sessionId))
             put("text", text)
+            // Dicho en una llamada de voz: el host pide una respuesta hablada y ofrece end_call.
+            if (voiceCall) put("voiceCall", true)
             if (attachments.isNotEmpty()) {
                 put(
                     "attachments",

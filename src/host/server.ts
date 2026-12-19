@@ -558,6 +558,7 @@ function parseSendRequest(raw: unknown): AgentSendRequest {
   else sessionId = reqId(raw, "sessionId");
   if (typeof raw.text !== "string") throw badRequest("Falta «text».");
   const out: AgentSendRequest = { sessionId, text: raw.text };
+  if (raw.voiceCall === true) out.voiceCall = true;
   if (raw.attachments !== undefined && raw.attachments !== null) {
     if (!Array.isArray(raw.attachments) || raw.attachments.length > ATTACHMENTS_MAX_COUNT) {
       throw badRequest(`«attachments» debe ser una lista de como mucho ${ATTACHMENTS_MAX_COUNT} archivos.`);

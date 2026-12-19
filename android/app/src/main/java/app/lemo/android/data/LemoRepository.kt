@@ -274,8 +274,12 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     suspend fun deleteSession(id: String) = authed { LemoApi.deleteSession(it, id, System.currentTimeMillis()) }
 
-    suspend fun sendMessage(sessionId: String?, text: String, attachments: List<Pair<String, String>> = emptyList()): String =
-        authed { LemoApi.send(it, sessionId, text, attachments) }
+    suspend fun sendMessage(
+        sessionId: String?,
+        text: String,
+        attachments: List<Pair<String, String>> = emptyList(),
+        voiceCall: Boolean = false,
+    ): String = authed { LemoApi.send(it, sessionId, text, attachments, voiceCall) }
 
     /** Sube un adjunto a ~/Lemo/Recibidos en el portátil (ver LemoApi.uploadAttachment). */
     suspend fun uploadAttachment(name: String, mime: String, size: Long, open: () -> java.io.InputStream): AgentUploadResponse =

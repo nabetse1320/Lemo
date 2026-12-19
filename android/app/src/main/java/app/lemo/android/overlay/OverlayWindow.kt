@@ -8,6 +8,9 @@ import android.view.WindowInsets
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.widget.FrameLayout
 import android.view.WindowManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,8 +29,9 @@ import kotlin.math.roundToInt
 
 /**
  * Ventana de Lemo flotante sobre las demás apps (TYPE_APPLICATION_OVERLAY): una burbuja que se
- * arrastra y, al tocarla, el chat compacto. En burbuja no toma el foco; con el chat abierto sí (para
- * escribir), pero los toques fuera del chat siguen llegando a la app de detrás.
+ * arrastra y, al tocarla, el chat compacto. En burbuja no toma el foco. Con el chat abierto lo toma
+ * (para escribir), pero en cuanto se toca fuera lo suelta: así la app de detrás recupera el teclado y
+ * el botón Atrás. Al volver a tocar el chat, lo recupera. Atrás con el chat enfocado lo minimiza.
  */
 class OverlayWindow(
     private val context: Context,
@@ -68,16 +72,54 @@ class OverlayWindow(
         softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
     }
 
-    private val view = ComposeView(context).apply {
-        setViewTreeLifecycleOwner(owner)
-        setViewTreeSavedStateRegistryOwner(owner)
-        setViewTreeViewModelStoreOwner(owner)
+    private val compose = ComposeView(context).apply {
         setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
         setContent {
             LemoTheme {
                 FloatingLemo(vm = vm, window = this@OverlayWindow, actions = actions)
             }
         }
+    }
+
+    /** Raíz de la ventana: ve los toques de fuera (FLAG_WATCH_OUTSIDE_TOUCH) y la tecla Atrás. */
+    private val view = object : FrameLayout(context) {
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                releaseFocus()
+                return false
+            }
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) takeFocus()
+            return super.dispatchTouchEvent(ev)
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK && expanded) {
+                if (event.action == KeyEvent.ACTION_UP) collapse()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+    }.apply {
+        setViewTreeLifecycleOwner(owner)
+        setViewTreeSavedStateRegistryOwner(owner)
+        setViewTreeViewModelStoreOwner(owner)
+        addView(compose, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+    }
+
+    /** Toque fuera del chat abierto: deja el foco (y el teclado) a la app de detrás. */
+    private fun releaseFocus() {
+        if (!expanded || params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0) return
+        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        imeTop = null
+        main.removeCallbacks(imePoll)
+        fitPanel()
+    }
+
+    /** Toque dentro del chat abierto: vuelve a tomar el foco para poder escribir. */
+    private fun takeFocus() {
+        if (!expanded || params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE == 0) return
+        params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        update()
     }
 
     /** Barra de estado: el origen de params.y en las ventanas flotantes (lo da el área visible). */
@@ -226,6 +268,9 @@ class OverlayWindow(
 
     override fun setHidden(hidden: Boolean) = onMain {
         view.alpha = if (hidden) 0f else 1f
+        // Android 12+ bloquea los toques que atraviesan una ventana flotante opaca aunque no sea tocable:
+        // cuenta la opacidad de la ventana (no la de la vista), así que se deja del todo transparente.
+        params.alpha = if (hidden) 0f else 1f
         params.flags = if (hidden) {
             params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         } else {
@@ -266,7 +311,8 @@ class OverlayWindow(
         const val BUBBLE_FLAGS = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        const val PANEL_FLAGS = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        const val PANEL_FLAGS = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
     }
 }
 

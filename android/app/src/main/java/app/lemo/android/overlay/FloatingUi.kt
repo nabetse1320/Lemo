@@ -29,6 +29,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Call
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import app.lemo.android.ui.CallBar
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -77,6 +83,7 @@ fun FloatingLemo(vm: AppViewModel, window: OverlayWindow, actions: FloatingActio
     // Último mensaje de Lemo ya leído en el chat (para la vista previa junto a la burbuja).
     var seenKey by remember { mutableStateOf<Long?>(null) }
     val lastLemo = chat.items.lastOrNull { it is ChatItem.Lemo } as? ChatItem.Lemo
+    val call by vm.call.collectAsStateWithLifecycle()
 
     // Un permiso que espera respuesta abre el chat para que se vea.
     LaunchedEffect(pending.size, forms.size) {
@@ -98,6 +105,8 @@ fun FloatingLemo(vm: AppViewModel, window: OverlayWindow, actions: FloatingActio
             workingLabel = phone.workingLabel,
             preview = preview,
             hasApproval = pending.isNotEmpty() || forms.isNotEmpty(),
+            callStatus = if (call.active) call.status else null,
+            onHangUp = { vm.hangUpCall() },
             window = window,
             onOpen = {
                 vm.ensureFloatingChat()
@@ -115,6 +124,9 @@ private fun FloatingBubble(
     workingLabel: String,
     preview: String?,
     hasApproval: Boolean,
+    /** Llamada en curso (null = ninguna): la burbuja muestra su estado y «Colgar». */
+    callStatus: String?,
+    onHangUp: () -> Unit,
     window: OverlayWindow,
     onOpen: () -> Unit,
     onStop: () -> Unit,
@@ -171,6 +183,20 @@ private fun FloatingBubble(
                             Text(workingLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
                     }
+                }
+            }
+        } else if (callStatus != null) {
+            Spacer(Modifier.width(6.dp))
+            Surface(
+                onClick = onHangUp,
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                shadowElevation = 6.dp,
+            ) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    Text("Colgar", style = MaterialTheme.typography.labelLarge)
+                    Text(callStatus, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                 }
             }
         } else if (preview != null) {
@@ -244,6 +270,26 @@ private fun FloatingPanel(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                val context = LocalContext.current
+                val call by vm.call.collectAsStateWithLifecycle()
+                IconButton(onClick = {
+                    when {
+                        call.active -> vm.hangUpCall()
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                            PackageManager.PERMISSION_GRANTED -> vm.startCall()
+                        // Desde la ventana flotante no se puede pedir el permiso: se pide en la app.
+                        else -> {
+                            vm.showMessage("Abre Lemo y permite el micrófono (toca el teléfono del chat) para llamar.")
+                            actions.openApp()
+                        }
+                    }
+                }) {
+                    Icon(
+                        Icons.Filled.Call,
+                        contentDescription = if (call.active) "Colgar la llamada" else "Llamar a Lemo",
+                        tint = if (call.active) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 IconButton(onClick = { vm.openChat(null) }, enabled = !chat.busy) {
                     Icon(Icons.Filled.Add, contentDescription = "Nueva conversación")
                 }
@@ -298,7 +344,12 @@ private fun FloatingPanel(
             }
 
             val speaking by vm.speaking.collectAsStateWithLifecycle()
-            SpeechBar(speaking, onSkip = vm::skipSpeech, onMute = vm::muteSpeech)
+            val call by vm.call.collectAsStateWithLifecycle()
+            if (call.active) {
+                CallBar(call, onInterrupt = vm::interruptCall, onHangUp = { vm.hangUpCall() })
+            } else {
+                SpeechBar(speaking, onSkip = vm::skipSpeech, onMute = vm::muteSpeech)
+            }
             val status = chat.status ?: if (chat.busy && pending.isEmpty() && forms.isEmpty()) "Lemo está pensando…" else null
             if (status != null) StatusLine(status)
             pending.forEach { approval ->

@@ -508,6 +508,11 @@ export interface AgentSendRequest {
   text: string;
   /** Archivos subidos antes con PUT /v1/agent/upload (como mucho ATTACHMENTS_MAX_COUNT). */
   attachments?: AgentAttachmentRef[];
+  /**
+   * El mensaje se dijo en una llamada de voz desde el móvil: el modelo responde breve y hablado, y
+   * puede colgar con end_call (llega al móvil como el evento { type: "end_call" }).
+   */
+  voiceCall?: boolean;
 }
 
 /**

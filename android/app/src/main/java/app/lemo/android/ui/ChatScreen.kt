@@ -54,6 +54,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -120,6 +121,10 @@ fun ChatScreen(vm: AppViewModel) {
     // Permiso de micrófono: se pide al dictar por primera vez.
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) vm.startDictation() else vm.showMessage("Necesito permiso del micrófono para dictar.")
+    }
+    val call by vm.call.collectAsStateWithLifecycle()
+    val callMicLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) vm.startCall() else vm.showMessage("Necesito permiso del micrófono para la llamada.")
     }
 
     // Sigue al último mensaje mientras el usuario no suba a leer lo anterior.
@@ -203,9 +208,21 @@ fun ChatScreen(vm: AppViewModel) {
             },
             busy = chat.busy,
             speak = speak,
+            inCall = call.active,
             onBack = vm::backToSessions,
             onBrain = { brainOpen = true },
             onToggleSpeak = { vm.setSpeakReplies(!speak) },
+            onCall = {
+                if (call.active) {
+                    vm.hangUpCall()
+                } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    vm.startCall()
+                } else {
+                    callMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            },
         )
 
         chat.screen?.let { preview ->
@@ -248,7 +265,11 @@ fun ChatScreen(vm: AppViewModel) {
                 .navigationBarsPadding(),
         ) {
             val speaking by vm.speaking.collectAsStateWithLifecycle()
-            SpeechBar(speaking, onSkip = vm::skipSpeech, onMute = vm::muteSpeech)
+            if (call.active) {
+                CallBar(call, onInterrupt = vm::interruptCall, onHangUp = { vm.hangUpCall() })
+            } else {
+                SpeechBar(speaking, onSkip = vm::skipSpeech, onMute = vm::muteSpeech)
+            }
             val status = chat.status ?: if (chat.busy && sessionApprovals.isEmpty() && sessionForms.isEmpty()) "Lemo está pensando…" else null
             if (status != null) StatusLine(status)
 
@@ -306,9 +327,11 @@ private fun ChatHeader(
     subtitle: String,
     busy: Boolean,
     speak: Boolean,
+    inCall: Boolean,
     onBack: () -> Unit,
     onBrain: () -> Unit,
     onToggleSpeak: () -> Unit,
+    onCall: () -> Unit,
 ) {
     // Barra de cristal con las esquinas de abajo redondeadas: los mensajes pasan por debajo.
     GlassSurface(
@@ -341,6 +364,13 @@ private fun ChatHeader(
                         color = if (busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(onClick = onCall) {
+                    Icon(
+                        Icons.Filled.Call,
+                        contentDescription = if (inCall) "Colgar la llamada" else "Llamar a Lemo",
+                        tint = if (inCall) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 IconButton(onClick = onBrain) {

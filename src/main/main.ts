@@ -108,6 +108,7 @@ import { McpHostSync } from "./mcp/host-sync";
 import { ExpressionStore } from "./expressions";
 
 import { RendererCamera } from "./camera";
+import { VOICE_CALL_HINT } from "./voice-call";
 
 /** Dominios (y sus subdominios) a los que Lemo puede abrir enlaces. */
 const OPENABLE_DOMAINS: readonly string[] = [
@@ -134,10 +135,6 @@ const WINDOWS_SETTINGS_URIS: Readonly<Record<WindowsSettingsPage, string>> = {
   "privacy-speech": "ms-settings:privacy-speech",
   "privacy-microphone": "ms-settings:privacy-microphone",
 };
-
-/** Indicación para el modelo cuando el mensaje llega por voz en una llamada (no se guarda). */
-const VOICE_CALL_HINT =
-  "(Te lo dije por voz en una llamada: responde como en una conversación hablada, breve y natural, en una a tres frases, sin Markdown, listas, emojis ni enlaces; si hace falta algo largo, resúmelo y ofrece seguir.)";
 
 /** Reconocimiento de voz de Windows: el auxiliar de PowerShell se arranca solo cuando hace falta. */
 const windowsSpeech = new WindowsSpeech();

@@ -23,7 +23,8 @@ class SpeechInput(private val context: Context) {
         val onPartial: (String) -> Unit,
         val onResult: (String) -> Unit,
         val onEnd: () -> Unit,
-        val onError: (String) -> Unit,
+        /** code: el de SpeechRecognizer (ERROR_NO_MATCH y ERROR_SPEECH_TIMEOUT = no se oyó nada). */
+        val onError: (message: String, code: Int) -> Unit,
     )
 
     private var recognizer: SpeechRecognizer? = null
@@ -97,7 +98,7 @@ class SpeechInput(private val context: Context) {
                     "El reconocimiento de voz necesita conexión."
                 else -> "No se pudo usar el micrófono."
             }
-            callbacks?.onError(message)
+            callbacks?.onError(message, error)
             callbacks?.onEnd()
         }
     }

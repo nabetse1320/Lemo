@@ -83,6 +83,7 @@ import { HostSecureForms } from "./secure-form";
 import { SecretVault, guardComputer } from "../../main/secure-form";
 import { AdbBridge } from "../adb";
 import { HostPc } from "./pc";
+import { VOICE_CALL_HINT } from "../../main/voice-call";
 import { BrainError, type IBrain } from "./types";
 
 const MAX_TEXT_CHARS = 20_000;
@@ -145,6 +146,8 @@ interface ConversationState {
   before: SessionTurn[];
   /** Ejecución de tarea programada en curso, si la hay. */
   run: TaskRunState | null;
+  /** El turno en curso llegó por voz en una llamada del móvil (end_call disponible). */
+  voiceCall: boolean;
 }
 
 interface Conversation {
@@ -533,6 +536,7 @@ export class Brain implements IBrain, TaskRunner {
     conv.state.before = conv.state.messages.slice();
     conv.state.messages.push(turn);
     this.running.add(sessionId);
+    conv.state.voiceCall = req.voiceCall === true;
     this.phone.newRequest(sessionId);
     const created = requested === null ? { title: sessionTitle(text || files[0]?.name || ""), createdAt: now } : undefined;
     try {
@@ -540,7 +544,9 @@ export class Brain implements IBrain, TaskRunner {
     } catch {
       // appendTurn ya registra el fallo; la respuesta sigue igual que en la app de escritorio.
     }
-    void this.runTurn(conv, sessionId, text || ATTACHMENTS_ONLY_TEXT, files);
+    // En una llamada, el modelo recibe además la indicación de responder hablado (no se guarda).
+    const prompt = text || ATTACHMENTS_ONLY_TEXT;
+    void this.runTurn(conv, sessionId, conv.state.voiceCall ? `${prompt}\n\n${VOICE_CALL_HINT}` : prompt, files);
     return { sessionId };
   }
 
@@ -666,6 +672,7 @@ export class Brain implements IBrain, TaskRunner {
     conv.state.messages.push(turn);
     const run: TaskRunState = { notified: false, reply: "", failed: false };
     conv.state.run = run;
+    conv.state.voiceCall = false;
     this.running.add(sessionId);
     this.phone.newRequest(sessionId);
     const created = existing ? undefined : { title: `⏰ ${task.title}`, createdAt: now };
@@ -729,6 +736,7 @@ export class Brain implements IBrain, TaskRunner {
       messages: seed ? seed.slice() : [],
       before: [],
       run: null,
+      voiceCall: false,
     };
     const emit = (e: AssistantEvent): void => {
       if (state.dropped) return;
@@ -802,6 +810,8 @@ export class Brain implements IBrain, TaskRunner {
       phone: this.phone.forSession(sessionId, (summary, opts) => this.requestApproval(sessionId, summary, opts), vault),
       // Formularios seguros: la tarjeta sale en esta conversación (móvil o PC); los valores van a la bóveda.
       secureForm: this.secureForms.forSession(sessionId, vault),
+      // Llamada de voz del móvil: end_call solo mientras el turno en curso llegó por voz.
+      voiceCall: { active: () => state.voiceCall },
     };
     // Lemo del PC: la herramienta solo se ofrece mientras el PC está conectado y acepta encargos.
     const pc = this.pc.forSession(sessionId, (summary, opts) => this.requestApproval(sessionId, summary, opts));
