@@ -519,6 +519,22 @@ export class Brain implements IBrain, TaskRunner {
       files.push(await loadAttachment(found.path, name, guessMime(name, ref.mime), found.size, "host"));
     }
     if (requested !== null && this.running.has(requested)) {
+      // Lemo está trabajando en esta conversación: el mensaje va en cola y le llega en su siguiente
+      // paso (como en el escritorio). Se guarda en el historial al leerlo (interjection_read).
+      const conv = this.conversations.get(requested);
+      const base = text || ATTACHMENTS_ONLY_TEXT;
+      const voice = req.voiceCall === true;
+      const clientId = typeof req.clientId === "string" ? req.clientId.slice(0, 64) : "";
+      if (conv && conv.router.interject({
+        id: clientId,
+        text: voice ? `${base}\n\n${VOICE_CALL_HINT}` : base,
+        record: turnTextWithAttachments(text, files),
+        attachments: files,
+      })) {
+        if (voice) conv.state.voiceCall = true;
+        this.touch(conv);
+        return { sessionId: requested, queued: true };
+      }
       throw new BrainError("busy", 409, "Esta conversación todavía está respondiendo.");
     }
     if (this.running.size >= AGENT_MAX_CONCURRENT) {
@@ -745,6 +761,11 @@ export class Brain implements IBrain, TaskRunner {
         if (e.type === "error") state.run.failed = true;
         if (e.type === "message_done") state.run.reply = e.text.trim();
       }
+      if (e.type === "interjection_read") {
+        // Un mensaje en cola ya le llegó al modelo: entra en el historial aquí, en su orden.
+        const text = e.text.trim();
+        if (text !== "") this.recordUserTurn(sessionId, state, text);
+      }
       if (e.type === "message_done" || e.type==="notice" && e.verification) {
         const reply = e.text.trim();
         if (reply !== "") this.recordReply(sessionId, state, reply);
@@ -830,6 +851,12 @@ export class Brain implements IBrain, TaskRunner {
   }
 
   /** Guarda la respuesta completa del asistente en el registro de la conversación. */
+  private recordUserTurn(sessionId: string, state: ConversationState, text: string): void {
+    const turn: SessionTurn = { role: "user", text: text.slice(0, MAX_TURN_TEXT), at: Date.now() };
+    state.messages.push(turn);
+    void this.appendTurn(sessionId, turn, this.config.effectiveSettings());
+  }
+
   private recordReply(sessionId: string, state: ConversationState, reply: string): void {
     const turn: SessionTurn = { role: "assistant", text: reply.slice(0, MAX_TURN_TEXT), at: Date.now() };
     state.messages.push(turn);

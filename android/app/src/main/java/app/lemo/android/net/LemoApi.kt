@@ -137,7 +137,8 @@ object LemoApi {
     }
 
     /**
-     * Envía un mensaje. `sessionId` null = conversación nueva. Devuelve el id de la conversación.
+     * Envía un mensaje. `sessionId` null = conversación nueva. Devuelve el id de la conversación y si
+     * quedó en cola (Lemo ya estaba trabajando en ella).
      * `attachments`: rutas en el portátil (de uploadAttachment) con su tipo MIME.
      */
     suspend fun send(
@@ -146,8 +147,11 @@ object LemoApi {
         text: String,
         attachments: List<Pair<String, String>> = emptyList(),
         voiceCall: Boolean = false,
-    ): String {
+        clientId: String = "",
+    ): AgentSendResponse {
         val payload = buildJsonObject {
+            // Si Lemo está trabajando, el host encola el mensaje y avisa con este id al leerlo.
+            if (clientId.isNotBlank()) put("clientId", clientId)
             put("sessionId", if (sessionId == null) JsonNull else JsonPrimitive(sessionId))
             put("text", text)
             // Dicho en una llamada de voz: el host pide una respuesta hablada y ofrece end_call.
@@ -167,7 +171,7 @@ object LemoApi {
             }
         }.toString()
         val request = Request.Builder().url(c.baseUrl + "/v1/agent/send").post(payload.toRequestBody(jsonType))
-        return decode(c, request, AgentSendResponse.serializer()).sessionId
+        return decode(c, request, AgentSendResponse.serializer())
     }
 
     /**

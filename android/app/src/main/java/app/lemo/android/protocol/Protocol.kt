@@ -200,7 +200,11 @@ data class AgentSessionsResponse(val items: List<SessionSummary> = emptyList())
 
 /** Respuesta de POST /v1/agent/send (202): la conversación a la que va el mensaje. */
 @Serializable
-data class AgentSendResponse(val sessionId: String)
+data class AgentSendResponse(
+    val sessionId: String,
+    /** true: Lemo estaba trabajando y el mensaje quedó en cola (lo lee en su siguiente paso). */
+    val queued: Boolean = false,
+)
 
 /** Un turno de una conversación completa (GET /v1/c/sessions/:id). */
 @Serializable

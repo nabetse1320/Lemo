@@ -122,6 +122,14 @@ fun ChatItemView(
                             Text(item.text, style = MaterialTheme.typography.bodyLarge)
                         }
                     }
+                    if (item.queued || item.dropped) {
+                        Text(
+                            if (item.queued) "En cola · Lemo lo leerá en su siguiente paso" else "Lemo se detuvo antes de leerlo",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
                 }
             }
         }

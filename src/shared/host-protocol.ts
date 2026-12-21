@@ -336,8 +336,8 @@ export interface ScreenActionResponse {
 // Para leer una conversación completa: GET /v1/c/sessions/:id (fase 1). Para borrarla: DELETE.
 // Para descargar un archivo compartido (file_shared): GET /v1/tools/download?path=… (fase 2).
 //
-// Errores: 409 { error: "brain_not_configured" } si no hay credenciales; 409 { error: "busy" } si esa
-// conversación ya está respondiendo; 404 { error: "not_found" } si sessionId no existe; 400 bad_request.
+// Errores: 409 { error: "brain_not_configured" } si no hay credenciales; si esa conversación ya está
+// respondiendo, el mensaje va en cola ({ queued: true }) y solo es 409 { error: "busy" } si no se pudo; 404 { error: "not_found" } si sessionId no existe; 400 bad_request.
 // ======================================================================================
 
 export type BrainErrorCode = "brain_not_configured" | "busy" | "not_found" | "bad_request";
@@ -513,6 +513,12 @@ export interface AgentSendRequest {
    * puede colgar con end_call (llega al móvil como el evento { type: "end_call" }).
    */
   voiceCall?: boolean;
+  /**
+   * Id que el cliente puso a su burbuja. Si la conversación está trabajando, el mensaje va en cola y
+   * le llega al modelo en su siguiente paso; los eventos interjection_read / interjection_dropped
+   * llevan este id para que el cliente quite o cambie la marca «en cola».
+   */
+  clientId?: string;
 }
 
 /**
@@ -541,6 +547,8 @@ export interface AgentAttachmentRef {
 
 export interface AgentSendResponse {
   sessionId: string;
+  /** true: la conversación estaba trabajando y el mensaje quedó en cola (lo leerá en su siguiente paso). */
+  queued?: boolean;
 }
 
 export interface AgentApprovalRequest {

@@ -289,7 +289,8 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         text: String,
         attachments: List<Pair<String, String>> = emptyList(),
         voiceCall: Boolean = false,
-    ): String = authed { LemoApi.send(it, sessionId, text, attachments, voiceCall) }
+        clientId: String = "",
+    ): app.lemo.android.protocol.AgentSendResponse = authed { LemoApi.send(it, sessionId, text, attachments, voiceCall, clientId) }
 
     /** Sube un adjunto a ~/Lemo/Recibidos en el portátil (ver LemoApi.uploadAttachment). */
     suspend fun uploadAttachment(name: String, mime: String, size: Long, open: () -> java.io.InputStream): AgentUploadResponse =

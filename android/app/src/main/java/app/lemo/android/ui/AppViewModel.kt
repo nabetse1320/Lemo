@@ -493,20 +493,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun submit(text: String, files: List<Attachment>, voiceCall: Boolean) {
         val current = _chat.value
-        if ((text.isEmpty() && files.isEmpty()) || current.busy || current.sending) return
-        speaker.stop()
-        streamKey = null
+        if ((text.isEmpty() && files.isEmpty()) || current.sending) return
         val sid = current.sessionId
+        // Con Lemo trabajando se puede escribir igual: el mensaje va en cola y lo lee en su siguiente
+        // paso. En una conversación nueva aún sin id no hay dónde encolarlo.
+        val queue = current.busy
+        if (queue && sid == null) return
+        if (!queue) {
+            speaker.stop()
+            streamKey = null
+        }
         if (sid == null) sendingNew = true
         val userKey = nextKey()
         _chat.update {
             it.copy(
                 input = if (voiceCall) it.input else "",
                 busy = true,
-                status = null,
+                status = if (queue) it.status else null,
                 sending = true,
                 attachments = if (voiceCall) it.attachments else emptyList(),
-                items = it.items + ChatItem.User(userKey, text, files),
+                items = it.items + ChatItem.User(userKey, text, files, queued = queue),
             )
         }
         viewModelScope.launch {
@@ -527,9 +533,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     uploaded += result.path to file.mime
                 }
                 if (files.isNotEmpty()) _chat.update { it.copy(status = null) }
-                val returned = repo.sendMessage(sid, text, uploaded, voiceCall)
+                val returned = repo.sendMessage(sid, text, uploaded, voiceCall, clientId = userKey.toString())
                 sendingNew = false
-                _chat.update { c -> c.copy(sending = false, sessionId = c.sessionId ?: returned) }
+                _chat.update { c ->
+                    c.copy(
+                        sending = false,
+                        // Si quedó en cola, sigue trabajando; si no (terminó justo antes), es un turno nuevo.
+                        busy = true,
+                        sessionId = c.sessionId ?: returned.sessionId,
+                        items = if (returned.queued) c.items else c.items.map { item ->
+                            if (item is ChatItem.User && item.key == userKey) item.copy(queued = false) else item
+                        },
+                    )
+                }
             } catch (e: LemoException) {
                 sendingNew = false
                 if (voiceCall) {
@@ -537,8 +553,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _chat.update { c ->
                         c.copy(
                             sending = false,
-                            busy = e.status == 409 && e.code == "busy",
-                            status = null,
+                            // Si iba en cola, Lemo sigue con lo suyo aunque este mensaje no llegara.
+                            busy = queue || (e.status == 409 && e.code == "busy"),
+                            status = if (queue) c.status else null,
                             items = c.items.filterNot { it.key == userKey } + ChatItem.Error(nextKey(), e.message ?: ""),
                         )
                     }
@@ -551,8 +568,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _chat.update { c ->
                         c.copy(
                             sending = false,
-                            busy = false,
-                            status = null,
+                            busy = queue,
+                            status = if (queue) c.status else null,
                             input = restoreInput(c.input, text),
                             attachments = c.attachments.ifEmpty { files },
                             items = c.items.filterNot { it.key == userKey } + ChatItem.Error(nextKey(), e.message ?: ""),
@@ -1279,6 +1296,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             is AgentEvent.FileShared -> addFile(event.file)
             is AgentEvent.ConversationReset -> resetChat(event.reason)
             is AgentEvent.Notice -> addItem(ChatItem.Note(nextKey(), event.text))
+            is AgentEvent.InterjectionRead -> markQueued(event.ids, dropped = false)
+            is AgentEvent.InterjectionDropped -> markQueued(event.ids, dropped = true)
             is AgentEvent.Error -> {
                 streamKey = null
                 sendingNew = false
@@ -1370,6 +1389,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 screenDismissed = false,
                 screenTarget = null,
             )
+        }
+    }
+
+    /** Quita la marca «en cola» de esos mensajes (ids = claves de sus burbujas); dropped: no llegó a leerlos. */
+    private fun markQueued(ids: List<String>, dropped: Boolean) {
+        if (ids.isEmpty()) return
+        _chat.update { c ->
+            c.copy(items = c.items.map { item ->
+                if (item is ChatItem.User && item.queued && item.key.toString() in ids) item.copy(queued = false, dropped = dropped) else item
+            })
         }
     }
 

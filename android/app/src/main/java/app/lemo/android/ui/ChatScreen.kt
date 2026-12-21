@@ -475,7 +475,7 @@ private fun Composer(
                     textStyle = MaterialTheme.typography.bodyLarge,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onAttach, enabled = !busy, modifier = Modifier.padding(bottom = 4.dp)) {
+                IconButton(onClick = onAttach, enabled = !sending, modifier = Modifier.padding(bottom = 4.dp)) {
                     Icon(
                         imageVector = LemoIcons.Attach,
                         contentDescription = "Adjuntar archivos",
@@ -505,7 +505,8 @@ private fun Composer(
         Spacer(Modifier.width(if (liquid) 6.dp else 8.dp))
         // En la gota, el botón va dentro de un círculo de cristal un poco mayor.
         val slot = if (liquid) with(group) { Modifier.size(58.dp).part(1, CircleShape).padding(6.dp) } else Modifier.size(52.dp)
-        if (busy) {
+        // Con Lemo trabajando: si hay algo escrito, Enviar (va en cola); si no, Detener.
+        if (busy && input.isBlank() && !hasAttachments && !sending) {
             FilledIconButton(
                 onClick = onStop,
                 modifier = slot,

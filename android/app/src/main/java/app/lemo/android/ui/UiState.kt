@@ -84,7 +84,15 @@ data class FileItem(val id: String, val file: SharedFile, val download: Download
 sealed interface ChatItem {
     val key: Long
 
-    data class User(override val key: Long, val text: String, val attachments: List<Attachment> = emptyList()) : ChatItem
+    data class User(
+        override val key: Long,
+        val text: String,
+        val attachments: List<Attachment> = emptyList(),
+        /** Enviado mientras Lemo trabajaba: espera a que lo lea en su siguiente paso. */
+        val queued: Boolean = false,
+        /** Lemo se detuvo antes de leerlo. */
+        val dropped: Boolean = false,
+    ) : ChatItem
 
     /** Respuesta de Lemo; `streaming` mientras llegan fragmentos. */
     data class Lemo(

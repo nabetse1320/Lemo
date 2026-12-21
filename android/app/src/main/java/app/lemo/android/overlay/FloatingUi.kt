@@ -379,7 +379,8 @@ private fun FloatingPanel(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(6.dp))
-                if (chat.busy) {
+                // Con Lemo trabajando: si hay algo escrito, Enviar (va en cola); si no, Detener.
+                if (chat.busy && chat.input.isBlank() && !chat.sending) {
                     FilledIconButton(
                         onClick = actions::stopWork,
                         modifier = Modifier.size(48.dp),

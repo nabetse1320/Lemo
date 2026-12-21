@@ -46,6 +46,12 @@ sealed interface AgentEvent {
     data class FileShared(val file: SharedFile) : AgentEvent
     data class ConversationReset(val reason: String) : AgentEvent
     data class Notice(val text: String) : AgentEvent
+
+    /** Mensajes en cola (por clientId) que ya le llegaron al modelo. */
+    data class InterjectionRead(val ids: List<String>) : AgentEvent
+
+    /** Mensajes en cola que no llegó a leer (se detuvo antes). */
+    data class InterjectionDropped(val ids: List<String>) : AgentEvent
     data class Error(val message: String) : AgentEvent
     data class ApprovalResolved(val id: String, val allow: Boolean) : AgentEvent
     /** Formulario seguro: tarjeta de campos que rellena el usuario (Lemo no ve los ocultos). */
@@ -128,6 +134,8 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             "secure_form_resolved" -> AgentEvent.SecureFormResolved(obj.str("id"), obj.bool("ok"))
             "tasks_changed" -> AgentEvent.TasksChanged
             "end_call" -> AgentEvent.EndCall
+            "interjection_read" -> AgentEvent.InterjectionRead(obj.strings("ids"))
+            "interjection_dropped" -> AgentEvent.InterjectionDropped(obj.strings("ids"))
             "resync" -> AgentEvent.Resync
             else -> AgentEvent.Unknown(type)
         }
@@ -135,6 +143,9 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
         AgentEvent.Unknown(type)
     }
 }
+
+private fun JsonObject.strings(key: String): List<String> =
+    (this[key] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
 
 private fun JsonObject.str(key: String): String =
     (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
