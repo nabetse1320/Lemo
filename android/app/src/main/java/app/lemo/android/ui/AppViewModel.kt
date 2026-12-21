@@ -136,6 +136,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.config.collect { onConfigChanged(it) } }
         viewModelScope.launch { repo.events.collect { onLiveEvent(it) } }
         if (repo.config.value != null) refreshAll()
+        viewModelScope.launch { watchStuckChat() }
+    }
+
+    /**
+     * Red de seguridad: mientras el chat abierto está en «Pensando…», cada BUSY_CHECK_MS se pregunta
+     * al portátil si sigue ocupado. Si ya terminó y no llegó la respuesta, refreshBrain() la recarga.
+     */
+    private suspend fun watchStuckChat() {
+        while (true) {
+            delay(BUSY_CHECK_MS)
+            val chat = _chat.value
+            if (chat.sessionId != null && chat.busy && !chat.sending && repo.isForeground && repo.config.value != null) {
+                refreshBrain()
+            }
+        }
     }
 
     // ---------- Emparejamiento ----------
@@ -319,8 +334,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _approvals.value = status.approvals.associateBy { it.id }
                 status.secureForms?.let { forms -> _secureForms.value = forms.associateBy { it.id } }
                 _sessions.update { it.copy(brain = status) }
-                val open = _chat.value.sessionId
-                if (open != null && open in status.busy) _chat.update { it.copy(busy = true) }
+                val chat = _chat.value
+                val open = chat.sessionId
+                if (open != null && open in status.busy) {
+                    _chat.update { it.copy(busy = true) }
+                } else if (open != null && chat.busy && !chat.sending && _chat.value.sessionId == open) {
+                    // La pantalla sigue en «Pensando…» pero el portátil ya terminó: se perdieron eventos
+                    // (conexión caída). Se recarga la conversación para mostrar la respuesta.
+                    streamKey = null
+                    sendingNew = false
+                    _chat.update { it.copy(busy = false, status = null) }
+                    reloadOpenChat()
+                }
             } catch (e: LemoException) {
                 // El estado del cerebro es secundario: si falla, la lista sigue sirviendo.
             }
@@ -1418,6 +1443,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         /** Estados en los que Lemo está ocupado (mismo criterio que el escritorio). */
         val BUSY_STATES = setOf("thinking", "talking", "working")
+
+        /** Cada cuánto se comprueba un chat que lleva rato en «Pensando…». */
+        const val BUSY_CHECK_MS = 20_000L
     }
 }
 

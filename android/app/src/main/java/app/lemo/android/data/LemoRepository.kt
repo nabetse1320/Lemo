@@ -2,6 +2,8 @@ package app.lemo.android.data
 
 import app.lemo.android.protocol.AgentUploadResponse
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import app.lemo.android.LemoApp
 import app.lemo.android.files.FileDownloader
@@ -159,9 +161,17 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
     /** Una sola búsqueda de dirección alternativa a la vez (REST y SSE pueden fallar a la vez). */
     private val failoverMutex = Mutex()
 
+    /** Red por defecto del móvil (wifi, datos…). Al cambiar, la conexión de eventos se rehace. */
+    @Volatile
+    private var currentNetwork: Network? = null
+
     /** Se pide GET /v1/addresses una vez por conexión de eventos, al abrirse. */
     @Volatile
     private var addressCheckPending = false
+
+    init {
+        watchNetwork()
+    }
 
     // ---------- Emparejamiento ----------
 
@@ -342,8 +352,49 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
 
     /** La app está en primer plano (true) o en segundo plano (false). Llamado desde LemoApp. */
     fun setForeground(value: Boolean) {
+        val wasForeground = foreground
         foreground = value
+        if (value && !wasForeground && running) {
+            // El flujo siguió abierto en segundo plano (servicio o Lemo flotante), pero con el móvil
+            // dormido el socket suele morir sin aviso. Se rehace ya: el cursor reproduce lo perdido.
+            restartEvents()
+            return
+        }
         updateStream()
+    }
+
+    /**
+     * Cierra la conexión actual y abre otra al momento (sin espera). Para cuando se sospecha que
+     * la actual está muerta aunque no haya fallado: cambio de red o vuelta a primer plano.
+     */
+    private fun restartEvents() {
+        if (!running || _config.value == null) return
+        retryJob?.cancel()
+        retryJob = null
+        attempt = 0
+        _events.tryEmit(LiveEvent("", AgentEvent.Resumed))
+        connect()
+    }
+
+    /** Vigila la red por defecto: al pasar de wifi a datos (o al revés) el socket viejo ya no sirve. */
+    private fun watchNetwork() {
+        val manager = appContext.getSystemService(ConnectivityManager::class.java) ?: return
+        try {
+            manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val previous = currentNetwork
+                    currentNetwork = network
+                    // La primera llamada llega al registrarse: no es un cambio.
+                    if (previous != null && previous != network) scope.launch { restartEvents() }
+                }
+
+                override fun onLost(network: Network) {
+                    if (currentNetwork == network) currentNetwork = null
+                }
+            })
+        } catch (e: Exception) {
+            // Sin permiso o sin servicio de red: se sigue con el tiempo de lectura como red de seguridad.
+        }
     }
 
     /** El servicio de avisos arranca (true) o para (false). Llamado desde LemoConnectionService. */
@@ -391,7 +442,10 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         source?.cancel()
         source = null
         val connection = connectionFor(config)
-        val events = connection.client.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
+        // El host manda «: ping» cada 20 s (AGENT_SSE_PING_MS). Si en SSE_READ_TIMEOUT_MS no llega nada,
+        // la conexión está muerta (wifi caída, móvil dormido, NAT que la olvidó): falla y se reconecta.
+        // Sin este límite, el chat se quedaba en «Pensando…» sin recibir nunca la respuesta.
+        val events = connection.client.newBuilder().readTimeout(SSE_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS).build()
         val request = Request.Builder()
             .url(connection.baseUrl + "/v1/agent/events" + cursor.query())
             .header("Authorization", "Bearer ${config.token}")
@@ -609,6 +663,9 @@ class LemoRepository(context: Context, private val scope: CoroutineScope) {
         const val FAILOVER_TIMEOUT_MS = 3_000L
 
         const val MAX_HOST_ADDRESSES = 8
+
+        /** Silencio máximo en el flujo de eventos: tres pings del host (cada 20 s). */
+        const val SSE_READ_TIMEOUT_MS = 60_000L
 
         const val NOT_REACHABLE =
             "No llego al portátil. Comprueba que estás en la misma red o que Tailscale está activo en el móvil."
