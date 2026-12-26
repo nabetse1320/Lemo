@@ -39,7 +39,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.lemo.android.protocol.Bot
+import app.lemo.android.protocol.EVERYONE
 import app.lemo.android.protocol.Group
+import app.lemo.android.protocol.MAIN_TITLE
 import app.lemo.android.protocol.MAX_GROUP_INSTRUCTIONS
 import app.lemo.android.protocol.MAX_GROUP_NAME
 import app.lemo.android.protocol.MAX_MEMBERS
@@ -47,27 +49,31 @@ import app.lemo.android.protocol.MIN_MEMBERS
 import app.lemo.android.protocol.REPLIES_ALL
 import app.lemo.android.protocol.REPLIES_NAMED
 import app.lemo.android.protocol.Who
+import app.lemo.android.protocol.isBotId
+import app.lemo.android.protocol.membersOf
 import app.lemo.android.protocol.mentionAt
 
 /** Quién dice ese mensaje de un grupo. null si no hace falta decirlo: lo anterior también es suyo. */
 internal fun List<ChatItem>.nameAt(index: Int): Who? =
     (get(index) as? ChatItem.Lemo)?.who?.takeIf { it.id != (getOrNull(index - 1) as? ChatItem.Lemo)?.who?.id }
 
-/** Al escribir @ en un grupo, a quién se puede llamar. */
+/** Al escribir @, a quién se llama en un grupo o de qué bot se habla en cualquier otra conversación. */
 @Composable
-internal fun MentionBar(input: SyncedText, members: List<Bot>) {
+internal fun MentionBar(input: SyncedText, bots: List<Bot>, group: Group?, chatId: String?) {
     val caret = input.value.selection.takeIf { it.collapsed }?.start ?: return
-    val mention = remember(input.text, caret, members) { mentionAt(input.text, caret, members) } ?: return
+    val members = remember(bots, group, chatId) { group?.membersOf(bots) ?: bots.filterNot { it.id == chatId } }
+    val also = if (group != null) EVERYONE else if (isBotId(chatId)) MAIN_TITLE else null
+    val mention = remember(input.text, caret, members, also) { mentionAt(input.text, caret, members, also) } ?: return
     LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items(mention.names) { name ->
-            val who = members.filter { it.name == name }.ifEmpty { members }
+            val looks = members.filter { it.name == name }.map { it.look }.ifEmpty { if (group != null) members.map { it.look } else listOf(LEMO_LOOK) }
             AssistChip(
                 onClick = {
                     val (text, at) = mention.complete(input.text, caret, name)
                     input.onValueChange(TextFieldValue(text, TextRange(at)))
                 },
                 label = { Text(name) },
-                leadingIcon = { Faces(who.map { it.look }, 26.dp) },
+                leadingIcon = { Faces(looks, 26.dp) },
                 colors = AssistChipDefaults.assistChipColors(containerColor = MaterialTheme.colorScheme.surface),
             )
         }

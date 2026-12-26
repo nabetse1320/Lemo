@@ -366,7 +366,7 @@ fun ChatScreen(vm: AppViewModel) {
                 )
             }
 
-            MentionBar(input, members)
+            MentionBar(input, remember(bots) { bots.orEmpty().map { it.bot } }, group, openId)
             // Quien trabaja se asoma por detrás de la caja de escribir.
             WhoWorks(
                 status,

@@ -16,7 +16,7 @@ import { groupPrompt } from "../../main/groups/view";
 import { Relay, teamPrompt, type Incoming, type Turn } from "../../main/relay";
 import { memoryFor } from "../../main/memory/view";
 import { hasNewTurns, mergeTurns } from "../../shared/merge-sessions";
-import { ERRAND_ICON, ERRAND_PREFIX, errandOwner, isErrandId, MESSAGE_ICON, plainNotice, readNotice, writeNotice, type Notice } from "../../shared/notices";
+import { ERRAND_ICON, ERRAND_PREFIX, chatForModel, errandOwner, isErrandId, MESSAGE_ICON, plainNotice, readNotice, writeNotice, type Notice } from "../../shared/notices";
 import {
   ATTACHMENTS_MAX_COUNT,
   ATTACHMENTS_ONLY_TEXT,
@@ -173,6 +173,8 @@ interface ConversationState {
   messages: SessionTurn[];
   /** Mensajes antes del turno en curso (para que un cambio de motor no repita el mensaje). */
   before: SessionTurn[];
+  /** En un chat normal, lo que contestaron los bots y el motor aún no conoce. */
+  arrived: SessionTurn[];
   /** Tarea programada o encargo en curso, si lo hay. */
   run: TaskRunState | null;
   /** El turno en curso llegó por voz en una llamada del móvil (end_call disponible). */
@@ -350,7 +352,7 @@ export class Brain implements IBrain, TaskRunner {
       halt: (id) => this.halt(id),
       sent: (id, notice) => this.recordSent(id, notice),
       deliver: (id, { notice, files }) => void this.deliver(notice, files, id),
-      finished: (id, outcome) => this.notify(id, `${MESSAGE_ICON} ${id === MAIN_ID ? "Lemo" : this.bot(id)?.name ?? "Lemo"}`, plainNotice(outcome.ok ? outcome.reply : outcome.error ?? outcome.reply)),
+      finished: (id, outcome) => this.notify(id, `${MESSAGE_ICON} ${this.botOf(id)?.name ?? "Lemo"}`, plainNotice(outcome.ok ? outcome.reply : outcome.error ?? outcome.reply)),
       stopErrand: (id) => void this.errands.stop(id),
       hasErrand: (id) => this.errands.has(id),
       ask: (id, summary) => this.requestApproval(id, summary),
@@ -379,7 +381,8 @@ export class Brain implements IBrain, TaskRunner {
       if (thread !== undefined) this.threads(thread)?.forget(id);
       this.errands.forget(id);
       this.relay.lostErrands();
-      this.arrivals = this.arrivals.filter((a) => a.notice.sessionId !== id);
+      if (thread === undefined) this.relay.forget(id);
+      this.arrivals = this.arrivals.filter((a) => a.notice.sessionId !== id && a.thread !== id);
     });
     opts.storage.onBotRemoved((id) => {
       this.errands.forget(id);
@@ -882,7 +885,8 @@ export class Brain implements IBrain, TaskRunner {
   private writeArrivals(id: string): void {
     const arrived = this.arrivals.filter((a) => a.thread === id);
     const own = this.threads(id);
-    if (this.disposed || !own || arrived.length === 0) return;
+    if (this.disposed || arrived.length === 0) return;
+    if (!own) return this.writeInChat(id, arrived);
     this.arrivals = this.arrivals.filter((a) => a.thread !== id);
     const settings = this.settingsOf(id);
     const saved = arrived.map(async ({ notice, files, written }) => {
@@ -896,6 +900,22 @@ export class Brain implements IBrain, TaskRunner {
     void Promise.allSettled(saved).then(() => this.threadChanged(id));
   }
 
+  /** Lo mismo en un chat normal. */
+  private writeInChat(id: string, arrived: typeof this.arrivals): void {
+    this.arrivals = this.arrivals.filter((a) => a.thread !== id);
+    const state = this.conversations.get(id)?.state;
+    // Pudo borrarse mientras tanto.
+    if (!state && !this.getSession(id)) return;
+    const settings = this.settingsOf(id);
+    for (const { notice, files, written } of arrived) {
+      const turn: SessionTurn = { role: "assistant", text: writeNotice(notice), at: Date.now() };
+      state?.messages.push(turn);
+      state?.arrived.push(turn);
+      this.events.publish(id, { type: "bot_message", role: "assistant", text: turn.text });
+      void this.appendTurn(id, turn, settings).then(() => this.shareFiles(id, files, turn.at, settings)).then(written, () => this.log("No pude apuntar un archivo compartido."));
+    }
+  }
+
   private async shareFiles(segment: string, files: readonly SharedFile[], at: number, settings: Settings): Promise<void> {
     if (!settings.saveHistory) return;
     for (const file of files) await this.opts.storage.sharedFiles.add(segment, file, at, () => this.getSession(segment) !== undefined);
@@ -906,18 +926,19 @@ export class Brain implements IBrain, TaskRunner {
   /** Trabaja en un hilo con lo que le escribió otro bot (ver RelayDeps.work). */
   private async workMessage(id: string, { notice, files, prompt }: Incoming, begin: () => boolean): Promise<string | undefined> {
     const own = this.threads(id);
-    if (!own) return "Ese bot ya no existe.";
+    const stored = own ? undefined : this.getSession(id)?.messages;
+    if (!own && !stored && !this.conversations.has(id)) return isBotId(id) ? "Ese bot ya no existe." : "Esa conversación ya no existe.";
     const settings = this.settingsOf(id);
     if (!canAuthenticate(this.config, settings.provider)) return `Conecta el portátil a ${getProvider(settings.provider).label} desde Lemo en tu PC.`;
     if (this.running.has(id) || !this.hasRoom(id)) return undefined;
     this.running.add(id);
-    const mayLeave = !this.leavesHome(own, settings) || (await this.allowLeaving(id, settings));
+    const mayLeave = !own || !this.leavesHome(own, settings) || (await this.allowLeaving(id, settings));
     if (!mayLeave || !begin()) {
       this.free(id);
       return mayLeave ? undefined : "El usuario no quiso que esta conversación saliera de sus equipos.";
     }
     this.writeArrivals(id);
-    const conv = this.conversationFor(id);
+    const conv = this.conversationFor(id, stored);
     this.touch(conv);
     conv.state.voiceCall = false;
     this.phone.newRequest(id);
@@ -928,7 +949,7 @@ export class Brain implements IBrain, TaskRunner {
     await this.appendTurn(id, turn, settings);
     await this.shareFiles(segment, files, turn.at, settings);
     // Lo detuvieron mientras se guardaba.
-    if (this.relay.wanted(id)) await this.runTurn(conv, id, own.thread.dated(prompt));
+    if (this.relay.wanted(id)) await this.runTurn(conv, id, own ? own.thread.dated(prompt) : prompt);
     else this.free(id);
     return undefined;
   }
@@ -1325,7 +1346,7 @@ export class Brain implements IBrain, TaskRunner {
 
   private async runTurn(conv: Conversation, sessionId: string, text: string, files: EngineAttachment[] = [], restored?:Recovery): Promise<void> {
     // undefined si lo empezó otro bot: entonces lo cierra quien lo empezó.
-    const turn = this.threads(sessionId) && this.relay.begin(sessionId);
+    const turn = conv.state.run ? undefined : this.relay.begin(sessionId);
     try {
       // Un encargo que se detuvo mientras se guardaba su primer mensaje ya no empieza.
       if (restored || conv.state.run?.kind !== "errand" || this.errands.wanted(sessionId)) await conv.router.send(text, files,restored);
@@ -1391,13 +1412,14 @@ export class Brain implements IBrain, TaskRunner {
       dropped: false,
       messages: seed ? seed.slice() : [],
       before: [],
+      arrived: [],
       run: null,
       voiceCall: false,
     };
     const emit = (e: AssistantEvent): void => {
       if (state.dropped) return;
       if (round) return round.hear(e);
-      if (own) this.relay.observe(sessionId, e);
+      if (!state.run) this.relay.observe(sessionId, e);
       this.publishIn(sessionId, e);
       if (state.run) {
         if (e.type === "error") Object.assign(state.run, { failed: true, error: e.message });
@@ -1470,7 +1492,9 @@ export class Brain implements IBrain, TaskRunner {
       ...(isMain ? { otherSessions: () => this.otherSessions() } : {}),
       // En un grupo se contesta por turnos: un resultado que llegara después se mezclaría con la charla.
       ...(own && !speaker ? { errands: this.errands.in(sessionId) } : {}),
-      ...(speaker ? { persona: () => this.groupPersona(sessionId, current()) } : own ? { persona: () => [bot && botPrompt(current()), teamPrompt(this.botStore.list(), bot?.id)].filter(Boolean).join("\n\n") } : bot ? { persona: () => botPrompt(current(), isErrandId(sessionId) ? "errand" : "task") } : {}),
+      ...(speaker ? { persona: () => this.groupPersona(sessionId, current()) } : own ? { persona: () => [bot && botPrompt(current()), teamPrompt(this.botStore.list(), bot?.id)].filter(Boolean).join("\n\n") } : isErrandId(sessionId) ? (bot ? { persona: () => botPrompt(current(), "errand") } : {}) : {
+        persona: () => [bot && botPrompt(current(), "task"), state.run ? "" : teamPrompt(this.botStore.list(), bot?.id, true)].filter(Boolean).join("\n\n"),
+      }),
       getSettings,
       computer: guardComputer(exclusiveScreen(screen, take), vault),
       configuredProvider: id => id === "chatgpt"
@@ -1511,22 +1535,25 @@ export class Brain implements IBrain, TaskRunner {
     const bots = new Bots(this.botStore, (summary, opts) => this.requestApproval(sessionId, summary, opts), (created) => {
       emit({ type: "notice", text: `Bot «${created.name}» creado. Está en la lista de conversaciones, en Bots.` });
       this.botsChanged();
-    }, (to, text) => this.relay.send(own ? sessionId : null, to, text), this.groupStore, (group) => {
+    }, (to, text) => this.relay.send(sessionId, to, text), this.groupStore, (group) => {
       emit({ type: "notice", text: `Grupo «${group.name}» creado. Está en la lista de conversaciones, en Grupos.` });
       this.botsChanged();
     });
     // En un grupo se llama a los demás con @.
     if (!speaker) Object.defineProperty(deps, "bots", { get: () => (state.run ? undefined : bots), enumerable: true });
     const router = new AssistantRouter(deps, speaker && own ? { getTranscript: () => seed ?? [], longThread: () => true, diary: own.diary } : {
-      getTranscript: () => thread ? thread.modelTurns() : state.before,
-      ...(own && thread ? { turnCount: () => thread.ownCount(), seeded: () => thread.markSeen(), news: () => thread.news(), longThread: () => true, diary: own.diary } : {}),
+      getTranscript: () => thread ? thread.modelTurns() : chatForModel(state.before),
+      ...(own && thread ? { turnCount: () => thread.ownCount(), seeded: () => thread.markSeen(), news: () => thread.news(), longThread: () => true, diary: own.diary } : {
+        seeded: () => { state.arrived = []; },
+        news: () => chatForModel(state.arrived.splice(0)),
+      }),
       recovery: () => {
         const at=state.messages.slice().reverse().find(t=>t.role==="user")?.at;
         return state.run?.kind !== "task" && at ? {store:this.pendingWork,id:sessionId,at} : undefined;
       },
     });
-    if (thread) router.resume();
-    else if (seed && seed.length > 0) router.loadHistory(seed);
+    // Con lo que llegue hasta su primera petición.
+    if (thread || seed?.length) router.resume();
     const conv: Conversation = { sessionId, router, screen, state, bot };
     this.conversations.set(sessionId, conv);
     return conv;

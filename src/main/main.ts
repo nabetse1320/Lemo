@@ -540,7 +540,8 @@ async function start(): Promise<void> {
   sessions.onRemoved((id) => {
     errands.forget(id);
     relay.lostErrands();
-    arrivals = arrivals.filter((a) => a.notice.sessionId !== id);
+    if (isChat(id)) relay.forget(id);
+    arrivals = arrivals.filter((a) => a.notice.sessionId !== id && a.thread !== id);
   });
   home = front = createDesk("", "");
 
@@ -758,7 +759,7 @@ function emit(e: AssistantEvent, desk: Desk = home): void {
     trackOutcome(desk.outcome, e);
     errands.observe(desk.id, e);
   }
-  const thread = threadIn(desk);
+  const thread = seatOf(desk);
   if (thread) relay.observe(thread, e);
   if (e.type === "conversation_reset" && desk !== home) e = { ...e, aside: desk.title };
   let asks = false;
@@ -1505,7 +1506,7 @@ function requestLocalApproval(desk: Desk, summary: string, opts?: ApprovalOption
       resolve(true);
     };
     // Más tiempo si el usuario tiene que hacer algo en el host, o si trabaja sin él: puede no estar mirando.
-    const thread = threadIn(desk);
+    const thread = seatOf(desk);
     const timer = setTimeout(
       () => finish(false),
       opts?.choices || opts?.kind === "handoff" || desk.outcome || (thread && relay.unattended(thread)) ? HANDOFF_APPROVAL_TIMEOUT_MS : APPROVAL_TIMEOUT_MS,
@@ -1524,7 +1525,7 @@ function refreshFormProtection(): void {
 
 /** Detiene lo que hace una conversación y cancela lo que le tenía pedido al usuario. */
 function halt(desk: Desk): void {
-  const thread = threadIn(desk);
+  const thread = seatOf(desk);
   if (thread) relay.halted(thread);
   desk.round?.stop();
   desk.assistant.stop();
@@ -1607,13 +1608,16 @@ const exclusive = new Exclusive();
 let arrivals: Array<{ thread: string; notice: Notice; files: SharedFile[]; written: () => void }> = [];
 
 const allDesks = (): Desk[] => [home, ...desks.values()];
-/** Quién lleva un hilo sin fin. undefined si aún no se ha abierto. */
-const deskOf = (thread: string): Desk | undefined => (thread === MAIN_ID ? home : desks.get(thread));
+/** Quién lleva una conversación. undefined si no está abierta; la principal es siempre de la mesa de siempre. */
+const deskOf = (id: string): Desk | undefined => (id === MAIN_ID || home?.recorder.currentId === id ? home : desks.get(id));
+const isChat = (id: string): boolean => threadOf(id) === undefined;
+/** La conversación desde la que se puede escribir a los bots: cualquiera salvo un grupo, que tiene sus turnos, y un encargo. */
+const seatOf = (desk: Desk): string | null => (desk.group || isErrandId(desk.id) ? null : desk.recorder.currentId);
 /** El hilo sin fin que tiene abierto, si no es una conversación normal. */
 const threadIn = (desk: Desk): string | null => (desk.recorder.onThread ? desk.recorder.currentId : null);
 /** Lo que está en marcha aparte en este PC: los encargos de cada hilo y lo que un bot hace para otro. */
 const openWork = (): ErrandView[] => [...errands.views(), ...relay.views()];
-const tellWork = (): void => sendToRenderer(IPC.assistantEvent, { type: "errands", list: openWork() });
+const tellWork = (): void => sendToRenderer(IPC.assistantEvent, { type: "errands", list: openWork(), chat: front?.recorder.currentId });
 const botStore: BotStore = { list: () => sessions.bots.list(), write: (bot) => sessions.bots.write(bot) };
 const groupStore: GroupStore = { list: () => sessions.groups.list(), bots: () => sessions.bots.list(), write: (group) => sessions.groups.write(group) };
 /** Atiende una petición. En un grupo, mientras quede alguien por hablar. */
@@ -1682,7 +1686,7 @@ function createDesk(id: string, title: string, bot?: Bot, group?: Group): Desk {
 
   const bots = new Bots(botStore, ask, (created) => {
     say({ type: "notice", text: `Bot «${created.name}» creado. Está en la lista de conversaciones, en Bots.` });
-  }, (to, text) => relay.send(threadIn(desk), to, text), groupStore, (created) => {
+  }, (to, text) => relay.send(seatOf(desk), to, text), groupStore, (created) => {
     say({ type: "notice", text: `Grupo «${created.name}» creado. Está en la lista de conversaciones, en Grupos.` });
   });
 
@@ -1703,7 +1707,7 @@ function createDesk(id: string, title: string, bot?: Bot, group?: Group): Desk {
     diary: (from, to) => recorder.onThread ? recorder.diary.read(from, to) : "",
     persona: () => {
       if (desk.group) return desk.speaker ? groupPrompt(desk.group, membersOf(desk.group, sessions.bots.list()), desk.speaker) : "";
-      const team = recorder.onThread ? teamPrompt(sessions.bots.list(), bot?.id) : "";
+      const team = isErrandId(id) ? "" : teamPrompt(sessions.bots.list(), bot?.id, !recorder.onThread);
       return bot ? [botPrompt(desk.bot ?? bot, ownThread ? "thread" : isErrandId(id) ? "errand" : "task"), team].filter(Boolean).join("\n\n") : team;
     },
     ...(bot || group ? {} : { otherSessions: () => recorder.otherSessions() }),
@@ -1778,7 +1782,7 @@ function nameOf(desk: Desk): string {
 
 /** Atiende una petición y, al terminar, suelta lo que comparte con las demás. */
 async function work(desk: Desk, text: string, files: EngineAttachment[] = [], restored?: Recovery): Promise<void> {
-  const thread = desk.round ? null : threadIn(desk);
+  const thread = seatOf(desk);
   // undefined si lo empezó otro bot: entonces lo cierra quien lo empezó.
   const turn = thread ? relay.begin(thread) : undefined;
   try {
@@ -1803,13 +1807,13 @@ function freshen(desk: Desk): void {
   desk.assistant.forgetParked(desk.recorder.currentId ?? undefined);
 }
 
-/** Cambia la conversación que se ve. Las demás siguen como estaban, salvo una abierta aparte que no es de un bot, un grupo ni un encargo en marcha. */
+/** Cambia la conversación que se ve. Las demás siguen como estaban, salvo una abierta aparte que no es de un bot, un grupo ni un encargo en marcha, ni sigue con lo que le contestó un bot. */
 function show(desk: Desk): void {
   const left = front;
   if (left === desk) return;
   front = desk;
   screenViewer?.reset();
-  if (left !== home && !left.outcome && !stays(left)) closeDesk(left);
+  if (left !== home && !left.outcome && !stays(left) && !relay.unattended(seatOf(left) ?? "")) closeDesk(left);
   // La de siempre pudo quedar libre para atender lo que le escribieron.
   setImmediate(() => relay.pump());
 }
@@ -1857,6 +1861,13 @@ function closeDesk(desk: Desk): void {
   desk.forms.reset();
 }
 
+/** Deja una conversación normal que se abrió sola para lo que contestó un bot. */
+function dropDesk(desk: Desk): void {
+  if (desk === home || desk === front || working(desk) || desks.get(desk.id) !== desk) return;
+  desks.delete(desk.id);
+  desk.forms.reset();
+}
+
 /** Se borró su conversación: si se estaba viendo, vuelve la de siempre. */
 function leaveDesk(desk: Desk): void {
   const seen = desk === front;
@@ -1877,9 +1888,13 @@ function botAnswered(desk: Desk): void {
 
 /** Un hilo le contestó al usuario, que puede no estar mirándolo. */
 function answered(thread: string, text: string): void {
-  const title = thread === MAIN_ID ? "Lemo" : (deskOf(thread)?.title ?? "Lemo");
+  const chat = isChat(thread) ? sessions.list().find((s) => s.id === thread) : undefined;
+  // Se borró o no se guardó: no hay nada que abrir.
+  if (isChat(thread) && !chat && !deskOf(thread)) return;
+  const title = chat?.title ?? (thread === MAIN_ID ? "Lemo" : (deskOf(thread)?.title || "Lemo"));
   if (!lemoInFront()) toast(title, plainNotice(stripNotes(text)), () => sendWindowEvent({ type: "open_session", sessionId: thread }));
-  else if (threadIn(front) !== thread) {
+  else if (seatOf(front) !== thread && threadIn(front) !== thread) {
+    if (chat) return sendToRenderer(IPC.assistantEvent, { type: "notice", text: `Lemo ya te contestó en «${title}». Ábrela desde la lista de conversaciones.` });
     const where = thread === MAIN_ID ? "Está en su conversación, la primera de la lista." : "Ábrelo desde la lista de conversaciones.";
     sendToRenderer(IPC.assistantEvent, { type: "notice", text: `«${title}» ya te contestó. ${where}` });
   }
@@ -1924,10 +1939,10 @@ async function finishErrand(desk: Desk, outcome: ErrandOutcome, done: Promise<vo
   return outcome;
 }
 
-/** Un hilo está atendiendo una petición. */
+/** Una conversación está atendiendo una petición. */
 function threadWorking(thread: string): boolean {
   const desk = deskOf(thread);
-  return !!desk && threadIn(desk) === thread && working(desk);
+  return !!desk && desk.recorder.currentId === thread && working(desk);
 }
 
 /** La mesa de siempre no puede dejar la principal: trabaja en ella o espera a algún bot para seguir. */
@@ -1956,6 +1971,7 @@ function writeIn(thread: string): void {
   const arrived = arrivals.filter((a) => a.thread === thread);
   if (arrived.length === 0) return;
   arrivals = arrivals.filter((a) => a.thread !== thread);
+  if (isChat(thread)) return writeInChat(thread, arrived);
   if (thread !== MAIN_ID && !sessions.bots.get(thread)) return;
   const desk = thread === MAIN_ID ? home : botDesk(thread);
   const seen = threadIn(front) === thread;
@@ -1970,6 +1986,20 @@ function writeIn(thread: string): void {
     }
   }
   if (seen) sendWindowEvent({ type: "main_changed" });
+}
+
+/** Lo mismo en un chat normal, que se abre aparte un momento si hace falta. */
+function writeInChat(id: string, arrived: typeof arrivals): void {
+  // Pudo borrarse mientras tanto.
+  const open = deskOf(id);
+  const desk = open ?? (sessions.has(id) ? openDesk(id) : undefined);
+  if (!desk) return;
+  for (const { notice, files, written } of arrived) {
+    emit({ type: "bot_message", role: "assistant", text: writeNotice(notice) }, desk);
+    keepFiles(desk.recorder.storageId, files, Date.now());
+    written();
+  }
+  if (!open) dropDesk(desk);
 }
 
 /** Archivos que se hicieron en otra conversación, para abrirlos también desde el mensaje que habla de ellos. */
@@ -1992,6 +2022,7 @@ function threadFree(thread: string): boolean {
 async function workMessage(thread: string, { notice, files, prompt }: Incoming, begin: () => boolean): Promise<string | undefined> {
   await sessions.flush();
   if (!threadFree(thread)) return undefined;
+  if (isChat(thread)) return workInChat(thread, { notice, files, prompt }, begin);
   if (thread !== MAIN_ID && !sessions.bots.get(thread)) return "Ese bot ya no existe.";
   if (thread === MAIN_ID && home.recorder.currentId !== MAIN_ID) {
     home.forms.reset();
@@ -2002,12 +2033,31 @@ async function workMessage(thread: string, { notice, files, prompt }: Incoming, 
   if (threadIn(desk) !== thread || desk.assistant.busy || !begin()) return undefined;
   freshen(desk);
   writeIn(thread);
+  await takeMessage(desk, { notice, files, prompt });
+  return undefined;
+}
+
+/** Un chat normal sigue con lo que le contestó un bot, aunque el usuario ya esté en otra conversación. */
+async function workInChat(id: string, incoming: Incoming, begin: () => boolean): Promise<string | undefined> {
+  if (!deskOf(id) && !sessions.has(id)) return "Esa conversación ya no existe.";
+  const desk = deskOf(id) ?? openDesk(id);
+  try {
+    if (!begin()) return undefined;
+    writeIn(id);
+    await takeMessage(desk, incoming);
+    return undefined;
+  } finally {
+    dropDesk(desk);
+  }
+}
+
+/** Lo que escribió otro bot entra como una petición. */
+async function takeMessage(desk: Desk, { notice, files, prompt }: Incoming): Promise<void> {
   const text = writeNotice(notice);
   desk.recorder.onUserMessage(text);
   keepFiles(desk.recorder.storageId, files, Date.now());
   emit({ type: "bot_message", role: "user", text }, desk);
   await work(desk, desk.recorder.outgoing(prompt));
-  return undefined;
 }
 
 /** Avisos abiertos. Sin guardar la referencia, Electron los recoge y dejan de llegar sus clics. */
@@ -2416,7 +2466,7 @@ function registerIpc(): void {
         return;
       }
       if (!desk.round && desk.assistant.interject(item)) {
-        const thread = threadIn(desk);
+        const thread = seatOf(desk);
         if (thread) relay.said(thread);
         if (id) desk.live.queue(id, record);
         return;

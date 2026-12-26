@@ -388,6 +388,8 @@ Un bot es un Lemo con un oficio (desde 0.1.109 y Android 0.15.0): uno que te ens
 
 Desde 0.1.110 y Android 0.16.0. Pídeselo a Lemo en la principal: «pregúntale a Finanzas cuánto gasté en marzo y a Cocina un menú barato, y júntamelo». Lemo les escribe, cada uno trabaja en su conversación con su modelo, y cuando han contestado todos Lemo te lo resume. Los bots también pueden escribirse entre sí y escribirle a Lemo.
 
+- **Nómbralos con `@`.** Desde 0.1.117 y Android 0.20.0, escribe `@` en cualquier conversación y elige un bot de la lista: «dile a @Cocina que esta noche somos cuatro». Vale en la de Lemo, en la de otro bot y en las normales. Lemo, o el bot con el que hables, le pasa el recado, y lo que conteste vuelve a esa misma conversación, aunque ya estés en otra. En un grupo, `@` sigue sirviendo para que conteste ahí mismo.
+- **En una conversación normal** Lemo solo escribe a los bots si se lo pides o los nombras; lo demás lo hace él.
 - **Siempre a la vista.** Lo que se escriben sale en una tarjeta en las dos conversaciones, con **Ver** para abrir la otra. Encima del cuadro de texto ves quién está trabajando, qué hace, y puedes detenerlo.
 - **Sin pedir permiso, con un tope.** Hasta 10 mensajes por cada cosa que pidas, **contando las respuestas**: unas cinco preguntas con su respuesta. Al llegar al tope te cuentan lo que tengan. Si escribes tú, la cuenta vuelve a empezar.
 - **La excepción:** si uno usa un modelo de tu casa y el otro uno de internet, Lemo te pregunta antes de que se escriban, porque lo que se digan saldría de tu casa. Vale para esa pareja y esa petición.
@@ -434,7 +436,7 @@ Desde 0.1.112 y Android 0.18.0. Un bot hace como Lemo: lo corto te lo resuelve a
 
 El diseño está en `BOTS.md`.
 
-Actualiza los tres equipos. Uno anterior a 0.1.109 no enseña los bots y muestra cada día de su conversación como una conversación suelta. Uno con 0.1.109 enseña los mensajes entre bots como texto normal. Uno anterior a 0.1.111 no enseña los grupos. Los encargos de los bots piden 0.1.112 en el equipo donde trabaja el bot, y Android 0.18.0 para volver a él desde el encargo. Las caras piden 0.1.113 y Android 0.19.0 en los tres: uno anterior puede perder la que elegiste si cambias allí la ficha.
+Actualiza los tres equipos. Uno anterior a 0.1.109 no enseña los bots y muestra cada día de su conversación como una conversación suelta. Uno con 0.1.109 enseña los mensajes entre bots como texto normal. Uno anterior a 0.1.111 no enseña los grupos. Los encargos de los bots piden 0.1.112 en el equipo donde trabaja el bot, y Android 0.18.0 para volver a él desde el encargo. Escribir a los bots desde una conversación normal pide 0.1.117 en el equipo donde la tengas (el portátil, si hablas desde el móvil), y la lista al escribir `@` en Android, 0.20.0. Las caras piden 0.1.113 y Android 0.19.0 en los tres: uno anterior puede perder la que elegiste si cambias allí la ficha.
 
 Pruebas: `node scripts/test-bots.mjs`, `node scripts/test-faces.mjs`, `node scripts/test-relay.mjs` y `node scripts/test-groups.mjs`.
 

@@ -34,6 +34,7 @@ import app.lemo.android.protocol.AgentBotsResponse
 import app.lemo.android.protocol.Bot
 import app.lemo.android.protocol.BotEntry
 import app.lemo.android.protocol.MAIN_ID
+import app.lemo.android.protocol.NoticeKind
 import app.lemo.android.protocol.freeBotColor
 import app.lemo.android.protocol.freeBotFace
 import app.lemo.android.protocol.Group
@@ -937,7 +938,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun historyItems(messages: List<SessionTurn>, shared: List<SessionFileEntry>, thread: Boolean = false): List<ChatItem> = buildList {
         for (entry in mergeHistory(messages, shared)) {
-            val notice = if (thread) readNotice(SessionTurn(entry.role, entry.text, 0L)) else null
+            val notice = readNotice(SessionTurn(entry.role, entry.text, 0L))
             if (entry.role == "user" && notice == null) {
                 val (text, sent) = splitAttachments(shownRequest(entry.text))
                 val files = sent.map { file ->
@@ -1787,10 +1788,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 it + (event.form.id to event.form.copy(sessionId = live.sessionId, at = System.currentTimeMillis()))
             }
             is AgentEvent.SecureFormResolved -> _secureForms.update { it - event.id }
-            // Con la app cerrada los muestra el sistema. Abierta, los de un hilo ya se ven en él.
+            // Con la app cerrada los muestra el sistema. Abierta, se ven en su conversación.
             is AgentEvent.Notification -> {
                 val seen = _screen.value == Screen.Chat && _chat.value.sessionId == live.sessionId
-                if (isThread(live.sessionId) && repo.isForeground && !seen) toast(noticeToast(event.title))
+                if ((isThread(live.sessionId) || event.title.startsWith(NoticeKind.MESSAGE.icon)) && repo.isForeground && !seen) toast(noticeToast(event.title))
             }
             is AgentEvent.Errands -> _errands.value = event.list
             AgentEvent.TasksChanged -> onTasksChanged()

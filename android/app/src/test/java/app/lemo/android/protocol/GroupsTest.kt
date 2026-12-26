@@ -61,7 +61,7 @@ class GroupsTest {
     @Test
     fun suggestsNamesWhileTypingOne() {
         val members = listOf(ana, anaMaria, english)
-        fun names(text: String, caret: Int = text.length) = mentionAt(text, caret, members)?.names
+        fun names(text: String, caret: Int = text.length) = mentionAt(text, caret, members, EVERYONE)?.names
         assertEquals(listOf("Ana", "Ana María", "Inglés", "todos"), names("@"))
         assertEquals(listOf("Inglés"), names("Oye @ing"))
         assertEquals("el que ya está entero no se sugiere", listOf("Ana María"), names("@ana"))
@@ -71,7 +71,9 @@ class GroupsTest {
         assertNull(names("@ana, mira"))
         assertNull(names("hola"))
         assertEquals("cuenta lo que hay antes del cursor", listOf("Inglés"), names("@in luego", 3))
-        assertNull("fuera de un grupo", mentionAt("@", 1, emptyList()))
+        assertNull("sin bots", mentionAt("@", 1, emptyList()))
+        assertEquals("fuera de un grupo, sin «todos»", listOf("Ana", "Ana María"), mentionAt("Dile a @a", 9, members)?.names)
+        assertEquals("desde un bot, también Lemo", listOf("Lemo"), mentionAt("Díselo a @le", 12, members, MAIN_TITLE)?.names)
     }
 
     @Test
@@ -79,7 +81,7 @@ class GroupsTest {
         val text = "Oye @ing qué tal"
         val mention = mentionAt(text, 8, listOf(ana, english))!!
         assertEquals("Oye @Inglés qué tal" to 12, mention.complete(text, 8, "Inglés"))
-        assertEquals("@todos " to 7, mentionAt("@", 1, listOf(ana))!!.complete("@", 1, EVERYONE))
+        assertEquals("@todos " to 7, mentionAt("@", 1, listOf(ana), EVERYONE)!!.complete("@", 1, EVERYONE))
     }
 
     @Test

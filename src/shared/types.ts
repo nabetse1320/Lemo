@@ -909,7 +909,7 @@ export type AssistantEvent =
   /** Cómo van los subagentes de un reparto (`id`): siempre la lista completa, que sustituye a la anterior. */
   | { type: "subagents"; id: string; agents: SubagentView[] }
   /** Encargos de la principal y de los bots sin terminar de contar (main/errands): siempre la lista completa. */
-  | { type: "errands"; list: ErrandView[]; /** Lo que un bot hace para otro. */ bots?: ErrandView[]; /** Son del portátil, que trabaja por su cuenta. */ host?: true }
+  | { type: "errands"; list: ErrandView[]; /** Lo que un bot hace para otro. */ bots?: ErrandView[]; /** Son del portátil, que trabaja por su cuenta. */ host?: true; /** La conversación que se ve en el PC: una nueva recibe su id al enviar el primer mensaje. */ chat?: string | null }
   /**
    * Un mensaje de Lemo terminado antes de seguir trabajando (lo que escribió antes de usar
    * herramientas: «Reviso…»). La UI lo cierra como burbuja propia y lo lee ya; lo siguiente va en otra.

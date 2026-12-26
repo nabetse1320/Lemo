@@ -256,15 +256,48 @@ const file: SharedFile = { id: "f1", name: "cuentas.pdf", path: "/tmp/cuentas.pd
   await until("para todo", () => t.turns.size === 0 && t.relay.views().length === 0);
 
   const u = team();
-  assert.match((await u.relay.send(MAIN_ID, "Finanzas", "x")).text, /Solo se escribe/, "fuera de una petición, no");
-  assert.match((await u.relay.send(null, "Finanzas", "x")).text, /Solo se escribe/);
+  assert.match((await u.relay.send(MAIN_ID, "Finanzas", "x")).text, /Desde aquí no se puede/, "fuera de una petición, no");
+  assert.match((await u.relay.send(null, "Finanzas", "x")).text, /Desde aquí no se puede/, "ni desde un encargo");
   await u.user(FIN, async () => {
     assert.match((await u.relay.send(FIN, "Nadie", "x")).text, /Puedes escribir a: Lemo, Redactor, Otro, Casa\./);
     assert.match((await u.relay.send(FIN, "Finanzas", "x")).text, /Ese eres tú/);
     assert.match((await u.relay.send(FIN, "Lemo", "")).text, /Falta text/);
   });
   assert.deepEqual([u.sent.length, u.finished.length], [0, 0], "lo que pide el usuario y no reparte a nadie no avisa de más");
-  console.log(`ok: ${MAX_MESSAGES} mensajes por petición contando las respuestas, y solo desde la principal o un bot`);
+  console.log(`ok: ${MAX_MESSAGES} mensajes por petición contando las respuestas`);
+}
+{
+  // Desde un chat normal, y nombrándolo como lo escribe el usuario.
+  const t = team();
+  await t.user("suelta", async () => {
+    assert.equal((await t.relay.send("suelta", "@finanzas", "a")).isError, false);
+    await t.relay.send("suelta", "@ Casa", "b");
+  });
+  assert.match(t.asked[0], /«Casa» trabaja solo en tus equipos y «Lemo» usa /);
+  await t.at(FIN);
+  assert.deepEqual([t.turns.get(FIN)!.incoming.notice.title, t.turns.get(FIN)!.incoming.notice.sessionId], ["Lemo", "suelta"]);
+  assert.match(t.turns.get(FIN)!.incoming.prompt, /Te escribe Lemo, desde otra conversación del usuario\./);
+  assert.deepEqual(t.list()[0].slice(0, 2), ["Finanzas", "suelta"]);
+  await t.reply(FIN, "a");
+  await t.at(CASA);
+  await t.reply(CASA, "b");
+  await t.at("suelta");
+  await t.reply("suelta", "Listo.");
+  assert.deepEqual([t.delivered.map(([id]) => id), t.finished], [["suelta"], [["suelta", "Listo."]]]);
+  assert.ok(!t.log.includes(MAIN_ID));
+
+  // Se borra el chat: los bots a los que escribió lo dejan.
+  await t.user("suelta", () => t.relay.send("suelta", "Finanzas", "c"));
+  await t.at(FIN);
+  t.relay.forget("suelta");
+  await until("lo deja", () => t.turns.size === 0);
+  assert.deepEqual([t.relay.views(), t.finished.length, t.delivered.length], [[], 1, 1]);
+
+  const list = [bot(FIN, "Finanzas")];
+  for (const text of [teamPrompt(list), teamPrompt(list, undefined, true), teamPrompt(list, FIN)]) assert.match(text, /escribe @ y un nombre, habla de ese bot/);
+  assert.match(teamPrompt(list, undefined, true), /solo si el usuario lo pide o nombra a uno/);
+  assert.equal(teamPrompt([], undefined, true), "");
+  console.log("ok: también desde un chat normal, y con la @ delante");
 }
 {
   // Uno no sale de casa y el otro sí: se pregunta una vez.
@@ -623,6 +656,85 @@ const sharing = (work: (r: Asked) => Answer | Promise<Answer>) => (r: Asked): An
   const row = brain.sessions().items.find((s: any) => s.id === fin.id) as any;
   assert.ok(!row || !/^Tú:/.test(row.preview ?? ""), "no lo escribió el usuario");
   console.log("ok: portátil: Lemo reparte, cada bot contesta en su hilo y el resultado vuelve con un solo aviso");
+}
+{
+  // Desde un chat normal: «dile a @finanzas…». Las respuestas vuelven a ese chat y no a la principal.
+  const said = (id: string) => (storage.sessions.get(id)?.messages ?? []).map((t) => {
+    const n = readNotice(t);
+    return n ? `${t.role === "user" ? "<" : ">"} ${noticeName(n)}${n.end ? ` (${n.end})` : ""}: ${n.text}` : `${t.role}: ${t.text}`;
+  });
+  const calm = (id: string) => until("termina el chat", () => running().size === 0 && views().length === 0 && !(brain as any).relay.waitsIn(id));
+  let work = gate();
+  const chatting = (r: Asked): Answer | Promise<Answer> => {
+    if (r.who !== "Lemo") return work.closed.then(() => (r.who === "Finanzas" ? "Son 300 €." : "Correo escrito."));
+    if (/^\[Respuesta de/.test(r.user)) return "Los dos listos.";
+    const wrote = r.messages.slice(r.messages.findLastIndex((m) => m.role === "user")).filter((m) => m.role === "tool").length;
+    if (!/@/.test(r.user)) return "Hola.";
+    return wrote === 0 ? write("@finanzas", "Revisa la factura 7.") : wrote === 1 && /redactor/.test(r.user) ? write("redactor", "Escribe el correo.") : "Se lo dije.";
+  };
+  answer = chatting;
+  const [main, its, count] = [shape(MAIN_ID).length, shape(fin.id).length, pushes().length];
+  const from = requests.length;
+  const { sessionId: chat } = await brain.send({ sessionId: null, text: "Dile a @finanzas que revise la 7 y a @redactor que escriba el correo" } as any);
+  await until("trabajan los dos y el chat queda libre", () => !running().has(chat) && running().size === 2);
+  assert.match(requests[from].system, /## Los bots del usuario[\s\S]*Aquí escríbeles solo si/);
+  assert.deepEqual(views().map((v) => v.bot!.from), [chat, chat]);
+  await brain.send({ sessionId: chat, text: "Hola" });
+  await until("contesta mientras tanto", () => !running().has(chat));
+  work.open();
+  await calm(chat);
+  assert.deepEqual(said(chat).slice(1, 6), ["> Para Finanzas: Revisa la factura 7.", "> Para Redactor: Escribe el correo.", "assistant: Se lo dije.", "user: Hola", "assistant: Hola."]);
+  assert.equal(said(chat).length, 9);
+  assert.match(said(chat)[6], /^> .* \(done\)/, "la primera queda escrita");
+  assert.match(said(chat)[7], /^< .* \(done\)/, "y con la última sigue");
+  assert.equal(said(chat)[8], "assistant: Los dos listos.");
+  assert.deepEqual(shape(fin.id).slice(its), ["< De Lemo: Revisa la factura 7.", "assistant: Son 300 €."]);
+  assert.match(requests.find((r, i) => i > from && r.who === "Finanzas")!.user, /Te escribe Lemo, desde otra conversación del usuario/);
+  assert.equal(shape(MAIN_ID).length, main, "en la principal no pasa nada");
+  assert.deepEqual(pushes().slice(count), [[chat, "💬 Lemo", "Los dos listos."]]);
+  const once = (what: string) => {
+    const { messages } = requests.at(-1)!;
+    const text = JSON.stringify(messages);
+    for (const x of ["Son 300 €.", "Correo escrito."]) assert.equal(text.split(x).length - 1, 1, `${what}: ${x}`);
+    assert.doesNotMatch(text, /lemo:\/\/chat/, "nunca con el formato del chat");
+    assert.doesNotMatch(messages.filter((m) => m.role !== "system" && m.role !== "tool").map((m) => m.role).join(""), /useruser/);
+  };
+  once("al seguir");
+  await brain.send({ sessionId: chat, text: "¿Cuánto era?" });
+  await calm(chat);
+  once("después");
+  // Con un motor nuevo, igual.
+  brain.dispose();
+  await wait(50);
+  brain = startBrain();
+  await brain.send({ sessionId: chat, text: "¿Y ahora?" });
+  await calm(chat);
+  once("tras reiniciar");
+
+  // Se cierra Lemo mientras espera: se cuenta en el chat y no sigue solo.
+  work = gate();
+  await brain.send({ sessionId: chat, text: "Dile a @finanzas otra cosa" });
+  await until("trabaja", () => running().size === 1 && running().has(fin.id));
+  await wait(100);
+  brain.dispose();
+  await wait(50);
+  const asked = requests.length;
+  brain = startBrain();
+  brain.recoverPending();
+  await until("se cuenta", () => /^> Finanzas \(failed\): .*Lemo se cerró/.test(said(chat).at(-1)!));
+  await calm(chat);
+  assert.equal(requests.length, asked);
+  work.open();
+
+  // Se borra el chat con un bot trabajando para él.
+  work = gate();
+  await brain.send({ sessionId: chat, text: "Dile a @finanzas algo más" });
+  await until("trabaja", () => running().size === 1 && running().has(fin.id));
+  await storage.collection("sessions").remove(chat, Date.now() + 1000);
+  work.open();
+  await calm(chat);
+  assert.equal(storage.sessions.get(chat), undefined, "no vuelve a aparecer");
+  console.log("ok: portátil: un chat normal también le pasa recados a los bots y sigue con lo que contestan");
 }
 {
   // Un permiso que pide un bot es suyo y se le pregunta al usuario, no a Lemo.

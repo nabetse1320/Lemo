@@ -55,9 +55,12 @@ fun botIn(id: String?): String? = if (isBotId(id)) id else id?.let { APART_CHAT.
 /** Conversación sin fin: la principal, la de un bot o la de un grupo. */
 fun isThread(id: String?): Boolean = id == MAIN_ID || isBotId(id) || isGroupId(id)
 
+/** Conversación normal: ni sin fin, ni un encargo, ni lo que un bot lleva aparte. */
+fun isPlainChat(id: String?): Boolean = id != null && !isThread(id) && botIn(id) == null && !id.startsWith("encargo-")
+
 /** Por dónde volver con «Atrás» al abrir `to` desde un enlace de `from`, a la que se llegó por `trail`. */
 fun trailTo(to: String, from: String?, trail: List<String>): List<String> =
-    (if (from != null && isThread(from)) trail + from else trail).takeWhile { it != to }
+    (if (from != null && (isThread(from) || isPlainChat(from))) trail + from else trail).takeWhile { it != to }
 
 /** El color menos usado, para uno nuevo. */
 fun freeBotColor(bots: List<Bot>): String = BOT_COLORS.minBy { color -> bots.count { it.color == color } }

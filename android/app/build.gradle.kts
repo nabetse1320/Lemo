@@ -14,8 +14,8 @@ android {
         applicationId = "app.lemo.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 45
-        versionName = "0.19.1"
+        versionCode = 46
+        versionName = "0.20.0"
 
         // Avisos por FCM: lo que haría el plugin google-services. El archivo se descarga de la consola de
         // Firebase y no va en Git; sin él la app compila igual y usa la conexión permanente.

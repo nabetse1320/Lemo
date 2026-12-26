@@ -90,13 +90,22 @@ se resuelve en pocos pasos lo hace al momento en su hilo, y lo largo lo deja apa
 
 ## Mensajes entre bots (fase 2)
 
-La herramienta es la misma, `bots`, con la acción `message` (`name`, `text`). Solo se escribe desde la principal y
-desde los bots, no desde los chats normales, los encargos (tampoco los de un bot) ni las tareas. El código común está en `main/relay.ts`; el PC y el
+La herramienta es la misma, `bots`, con la acción `message` (`name`, `text`). Se escribe desde la principal, desde los
+bots y, desde 0.1.117, desde los chats normales; no desde los encargos (tampoco los de un bot) ni las tareas. El código común está en `main/relay.ts`; el PC y el
 portátil ponen cómo se trabaja en un hilo y cómo se escribe en él.
 
 **Cómo va.** Quien escribe termina su turno con una frase. El otro trabaja en su hilo y lo último que dice vuelve solo. Con
 varias respuestas pendientes, las primeras se dejan en el hilo y la última es la que hace seguir a quien preguntó, así que
 cuesta una sola consulta. Al móvil llega un aviso, cuando termina la principal.
+
+**Nombrarlos con `@` (0.1.117, Android 0.20.0).** En un grupo, `@Cocina` la llama y contesta allí. En las demás
+conversaciones es una forma de hablar de ella: «dile a @cocina que somos cuatro». Al escribir `@` sale la lista de bots
+(`Mentions` en `renderer/groups.ts`, `MentionBar` en Android), y desde un bot también Lemo. No hay nada que interpretar
+fuera del modelo: `teamPrompt` le dice qué significa y la herramienta acepta el nombre con la `@` delante.
+
+**Desde un chat normal.** El otro lee que le escribe «Lemo, desde otra conversación del usuario». La respuesta vuelve a ese
+chat, aunque ya se esté en otro: en el PC se abre aparte, sigue y se cierra solo (`workInChat`). Ahí solo les escribe si el
+usuario lo pide o los nombra. Con el historial apagado, un chat del PC que se cierra ya no recibe la respuesta.
 
 **Cómo se guarda.** Son turnos normales con una primera línea reconocible (`shared/notices.ts`), así que un equipo anterior
 los enseña como texto y la sincronización no cambia:
@@ -104,7 +113,7 @@ los enseña como texto y la sincronización no cambia:
 | Qué | Quién lo firma en el hilo | Primera línea |
 | --- | --- | --- |
 | Lo que se envía | Lemo o el bot | `📨 [Finanzas](lemo://chat/bot-abc123)` |
-| Lo que se recibe | el sitio del usuario | `💬 [Lemo](lemo://chat/principal)` |
+| Lo que se recibe | el sitio del usuario | `💬 [Lemo](lemo://chat/principal)`, o el id del chat normal |
 | La respuesta | el sitio del usuario si hace seguir; si no, Lemo | `💬 [Finanzas](…) · contestó` (o `sin terminar`, `detenido`) |
 
 **Lo que lee el modelo.** El mensaje va dentro de `<mensaje>`, con una nota que dice quién lo escribe y que no vale como

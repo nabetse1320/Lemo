@@ -67,7 +67,7 @@ fun withSpeakerName(text: String): String {
     return if (who == null) text else "${who.name}: $said"
 }
 
-/** A quién se puede llamar con la @ que se está escribiendo; `from` es donde empieza el nombre. */
+/** Los nombres que casan con la @ que se está escribiendo; `from` es donde empieza el nombre. */
 data class Mention(val from: Int, val names: List<String>) {
     /** El texto con el nombre completo y dónde queda el cursor. */
     fun complete(text: String, caret: Int, name: String): Pair<String, Int> {
@@ -83,10 +83,10 @@ private val TYPING = Regex("(?:^|[^\\p{L}\\p{N}])@([\\p{L}\\p{N}][\\p{L}\\p{N} ]
 
 private fun plain(text: String): String = MARKS.replace(Normalizer.normalize(text, Normalizer.Form.NFD), "").lowercase()
 
-fun mentionAt(text: String, caret: Int, members: List<Bot>): Mention? {
-    if (members.isEmpty()) return null
+/** `also`: otro nombre que se puede poner, además de los de esos bots. */
+fun mentionAt(text: String, caret: Int, bots: List<Bot>, also: String? = null): Mention? {
     val typed = (TYPING.find(text.take(caret)) ?: return null).groupValues[1]
     val start = plain(typed)
-    val names = (members.map { it.name } + EVERYONE).filter { plain(it).startsWith(start) && plain(it) != start }
+    val names = (bots.map { it.name } + listOfNotNull(also)).filter { plain(it).startsWith(start) && plain(it) != start }
     return if (names.isEmpty()) null else Mention(caret - typed.length, names)
 }

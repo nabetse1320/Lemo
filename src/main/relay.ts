@@ -1,9 +1,10 @@
-// Mensajes entre bots (BOTS.md, fase 2). Lemo, desde la principal, y los bots se escriben con la herramienta bots. Quien
+// Mensajes entre bots (BOTS.md, fase 2). Lemo, desde la principal o desde un chat normal, y los bots se escriben con la
+// herramienta bots. Un hilo es aquí cualquiera de esas conversaciones. Quien
 // recibe un mensaje trabaja en su propio hilo, con su modelo y sus permisos, y lo último que dice vuelve solo a quien
 // preguntó, que sigue con lo que tenía entre manos. Aquí está quién espera a quién; cada equipo (el PC y Lemo Host) pone
 // cómo se trabaja en un hilo y cómo se escribe en él.
 import { randomBytes } from "node:crypto";
-import type { Bot } from "../shared/bots";
+import { botIn, type Bot } from "../shared/bots";
 import { MAIN_ID } from "../shared/main-thread";
 import { projectKey } from "../shared/memory";
 import { messageForModel, type ErrandView, type Notice, type NoticeEnd } from "../shared/notices";
@@ -123,8 +124,8 @@ function forBot(name: string): string {
   return `Haz lo que te pide si puedes. ${name} no ve esta conversación: le llega solo tu último mensaje, así que acaba con la respuesta completa y sin preámbulos. Si te falta un dato suyo, pídeselo ahí.`;
 }
 
-/** Lo que cuenta de los demás a la principal y a cada bot, en sus instrucciones. Vacío si no hay a quién escribir. */
-export function teamPrompt(bots: readonly Bot[], self?: string): string {
+/** Lo que cuenta de los demás a la principal, a un chat normal (`chat`) y a cada bot, en sus instrucciones. Vacío si no hay a quién escribir. */
+export function teamPrompt(bots: readonly Bot[], self?: string, chat = false): string {
   const others = bots.filter((b) => b.id !== self);
   if (others.length === 0 && self === undefined) return "";
   const about = (b: Bot): string => `- ${b.name}: ${clip(b.instructions.replace(/\s+/g, " "), 160)}`;
@@ -134,8 +135,11 @@ export function teamPrompt(bots: readonly Bot[], self?: string): string {
     ...(self === undefined ? [] : [`- ${LEMO}: la conversación principal, que conoce los demás asuntos del usuario.`]),
     ...others.map(about),
     "",
+    "- Si el usuario escribe @ y un nombre, habla de ese bot, con mayúsculas o sin ellas: «dile a @cocina que…» es escribirle ese recado. Si el mensaje es para él («@cocina, ¿qué ceno?»), pásaselo.",
     self === undefined
-      ? "- Escribe a un bot si el usuario lo pide o si lo que quiere es claramente su trabajo. Lo demás, hazlo tú."
+      ? chat
+        ? "- Aquí escríbeles solo si el usuario lo pide o nombra a uno. Lo demás, hazlo tú."
+        : "- Escribe a un bot si el usuario lo pide o si lo que quiere es claramente su trabajo. Lo demás, hazlo tú."
       : "- Escribe a otro solo si el usuario lo pide o si te hace falta algo que es su trabajo. Lo tuyo, hazlo tú.",
     `- No ven esta conversación: diles todo lo que necesitan, sin secretos. Cada mensaje gasta: hay ${MAX_MESSAGES} por petición, contando las respuestas.`,
     "- Tras escribir, dilo en una frase y termina. No esperes, no preguntes cómo va y no inventes la respuesta: cuando llegue, sigues.",
@@ -202,7 +206,7 @@ export class Relay {
 
   async send(thread: string | null, to: string, text: string): Promise<RelayResult> {
     const from = thread === null ? undefined : this.current.get(thread)?.job;
-    if (!from) return failed("Solo se escribe a los bots desde la conversación principal o desde la de otro bot. Díselo al usuario.");
+    if (!from) return failed("Desde aquí no se puede escribir a los bots. Díselo al usuario.");
     if (!text) return failed("Falta text: el mensaje.");
     const bots = this.deps.bots();
     const target = findTarget(bots, to);
@@ -248,7 +252,8 @@ export class Relay {
   }
 
   private nameOf(thread: string, before = "Un bot"): string {
-    return thread === MAIN_ID ? LEMO : (this.deps.bots().find((b) => b.id === thread)?.name ?? before);
+    const bot = botIn(thread);
+    return bot === undefined ? LEMO : (this.deps.bots().find((b) => b.id === bot)?.name ?? before);
   }
 
   // ---------- Encargos de quien trabaja para otro ----------
@@ -570,7 +575,7 @@ const used = (round: Round): string => `Ya son ${round.sent} mensajes en esta pe
 
 /** Por su nombre o su id. «Lemo» es la principal, salvo que haya un bot que se llame así. */
 function findTarget(bots: readonly Bot[], to: string): { id: string; name: string } | undefined {
-  const key = projectKey(to);
+  const key = projectKey(to.replace(/^@\s*/, ""));
   const bot = bots.find((b) => b.id === to || projectKey(b.name) === key);
   if (bot) return bot;
   return key === projectKey(LEMO) || key === MAIN_ID ? { id: MAIN_ID, name: LEMO } : undefined;

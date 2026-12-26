@@ -1449,7 +1449,9 @@ export class ChatPanel implements VoiceUi, CallUi {
   }
 
   /** Encargos en marcha, de este PC o del portátil. */
-  setErrands(list: readonly ErrandView[], host: boolean): void {
+  setErrands(list: readonly ErrandView[], host: boolean, chat?: string | null): void {
+    // Una conversación nueva, que aún no tenía id.
+    if (!this.openId && chat !== undefined) this.errands.place(chat);
     this.errands.update(list, host);
     this.refreshWorking();
   }
@@ -1472,7 +1474,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     this.group = session?.group;
     this.members = session?.members ?? [];
     this.speaker = null;
-    this.mentions.setMembers(this.members);
+    this.mentions.setMembers(this.members, this.bot?.id);
     this.openId = session?.id ?? null;
     // En lo que un bot hace aparte también está él.
     this.who = this.bot ?? (session ? this.botById(botIn(session.id)) : undefined);
@@ -1498,7 +1500,7 @@ export class ChatPanel implements VoiceUi, CallUi {
     if (this.input.placeholder === this.placeholder) this.input.placeholder = placeholder;
     this.placeholder = placeholder;
     if (this.active) this.updateActive(this.active);
-    this.errands.place(this.main?.id ?? null);
+    this.errands.place(this.openId);
     if (this.approvalId !== null) this.showNextApproval();
   }
 

@@ -77,6 +77,7 @@ class NoticesTest {
         assertEquals("de un encargo a otra cosa, se vuelve al bot", listOf("bot-fin001"), trailTo("suelta", errand, listOf("bot-fin001")))
         assertEquals("sin dar vueltas", emptyList<String>(), trailTo(MAIN_ID, "bot-fin001", listOf(MAIN_ID)))
         assertEquals(emptyList<String>(), trailTo("suelta", null, emptyList()))
+        assertEquals("de un chat a su bot, se vuelve al chat", listOf("suelta"), trailTo("bot-fin001", "suelta", emptyList()))
     }
 
     @Test

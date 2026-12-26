@@ -24,13 +24,13 @@ export interface ErrandsBarHooks {
   stop(id: string, host: boolean): void;
 }
 
-/** Franja encima de la caja de escribir. En la principal y en la de un bot, sus encargos en marcha y lo que otros bots hacen para él. */
+/** Franja encima de la caja de escribir: los encargos en marcha de la conversación que se ve y lo que los bots hacen para ella. */
 export class ErrandsBar {
   readonly el = make("section", "errands-bar");
   private readonly list = make("ul");
   private pc: readonly ErrandView[] = [];
   private host: readonly ErrandView[] = [];
-  /** El hilo sin fin que se ve. */
+  /** La conversación que se ve. */
   private thread: string | null = null;
 
   constructor(private readonly hooks: ErrandsBarHooks) {

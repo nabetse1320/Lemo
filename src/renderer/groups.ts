@@ -2,7 +2,7 @@
 import type { Bot } from "../shared/bots";
 import { MAX_GROUP_INSTRUCTIONS, MAX_GROUP_NAME, MAX_MEMBERS, MIN_MEMBERS, type Group, type GroupDraft } from "../shared/groups";
 import type { SessionList } from "../shared/types";
-import { botFace, field, knownBots, make } from "./bots";
+import { botFace, field, knownBots, loadBots, make } from "./bots";
 import { remoteErrorText } from "./voice-local";
 
 const CONFIRM_MS = 4000;
@@ -175,10 +175,13 @@ export class GroupForm {
 
 const plain = (text: string): string => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 
-/** Al escribir @ en un grupo, a quién se puede llamar. */
+/** Al escribir @, a quién se llama en un grupo o de qué bot se habla en cualquier otra conversación. */
 export class Mentions {
   readonly el = make("div", "attach-menu mentions interactive");
+  /** Los del grupo. Vacío fuera de uno: ahí se habla de cualquier bot. */
   private members: readonly Bot[] = [];
+  /** Con quién se está hablando. */
+  private self?: string;
   private shown: string[] = [];
   private selected = 0;
   /** Dónde está la @ que se está completando. */
@@ -188,34 +191,46 @@ export class Mentions {
     this.el.id = "lemo-mentions";
     this.el.hidden = true;
     this.el.setAttribute("role", "listbox");
-    this.el.setAttribute("aria-label", "A quién llamar");
-    input.addEventListener("input", () => this.refresh());
+    this.el.setAttribute("aria-label", "Bots");
+    input.addEventListener("input", () => {
+      // Pudo crearse alguno desde la última vez.
+      if (this.members.length === 0 && this.el.hidden && this.typing() !== undefined) void loadBots().then(() => this.refresh(), () => undefined);
+      else this.refresh();
+    });
     input.addEventListener("click", () => this.refresh());
     input.addEventListener("blur", () => this.hide());
   }
 
-  /** Vacío si no se habla en un grupo. */
-  setMembers(members: readonly Bot[]): void {
+  /** `self`: con quién se habla, si es un bot. */
+  setMembers(members: readonly Bot[], self?: string): void {
     this.members = members;
+    this.self = self;
     this.hide();
   }
 
-  private refresh(): void {
-    if (this.members.length === 0) return;
+  /** Lo que se lleva escrito tras la @. */
+  private typing(): string | undefined {
     const caret = this.input.selectionStart;
-    const typed = /(?:^|[^\p{L}\p{N}])@([\p{L}\p{N}][\p{L}\p{N} ]{0,39}|)$/u.exec(this.input.value.slice(0, caret));
-    if (!typed || caret !== this.input.selectionEnd) return this.hide();
-    const start = plain(typed[1]);
-    this.from = caret - typed[1].length;
-    this.shown = [...this.members.map((b) => b.name), "todos"].filter((name) => plain(name).startsWith(start) && plain(name) !== start);
+    if (caret !== this.input.selectionEnd) return undefined;
+    return /(?:^|[^\p{L}\p{N}])@([\p{L}\p{N}][\p{L}\p{N} ]{0,39}|)$/u.exec(this.input.value.slice(0, caret))?.[1];
+  }
+
+  private refresh(): void {
+    const typed = this.typing();
+    if (typed === undefined) return this.hide();
+    const inGroup = this.members.length > 0;
+    const bots = inGroup ? this.members : knownBots().filter((b) => b.id !== this.self);
+    const start = plain(typed);
+    this.from = this.input.selectionStart - typed.length;
+    this.shown = [...bots.map((b) => b.name), ...(inGroup ? ["todos"] : this.self ? ["Lemo"] : [])].filter((name) => plain(name).startsWith(start) && plain(name) !== start);
     if (this.shown.length === 0) return this.hide();
     this.selected = 0;
     this.el.replaceChildren(...this.shown.map((name, i) => {
       const option = make("div", "attach-menu-item mention");
       option.id = `lemo-mention-${i}`;
       option.setAttribute("role", "option");
-      const bot = this.members.find((b) => b.name === name);
-      option.append(bot ? botFace(bot) : groupFaces(this.members), name);
+      const bot = bots.find((b) => b.name === name);
+      option.append(bot || !inGroup ? botFace(bot) : groupFaces(this.members), name);
       // Con el ratón, sin quitarle el foco a la caja.
       option.addEventListener("pointerdown", (e) => {
         e.preventDefault();

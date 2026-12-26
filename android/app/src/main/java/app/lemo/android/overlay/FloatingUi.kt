@@ -525,7 +525,7 @@ private fun FloatingPanel(
                 SecureFormCard(form = form, onSubmit = { id, values -> vm.submitSecureForm(id, values) }, errand = errand)
             }
 
-            MentionBar(input, members)
+            MentionBar(input, all, group, chat.sessionId)
             WhoWorks(status, look = chat.speaker?.let { who -> members.find { it.id == who.id } }?.look ?: LocalLook.current, size = 46.dp)
             Row(
                 verticalAlignment = Alignment.Bottom,

@@ -372,7 +372,7 @@ function onAssistantEvent(e: AssistantEvent): void {
       call.onAssistantError();
       break;
     case "errands":
-      chat.setErrands(e.list, e.host === true);
+      chat.setErrands(e.list, e.host === true, e.chat);
       break;
     default:
       break;

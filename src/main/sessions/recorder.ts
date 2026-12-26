@@ -2,7 +2,7 @@
 import type { AssistantEvent, OpenedSession, ProviderId, Session, SessionSummary, SessionTokenUsage, SessionTurn, Settings } from "../../shared/types";
 import { botIn } from "../../shared/bots";
 import { dayOf, segmentId, segmentOf, segmentTitle, threadSummary, MAIN_ID, MAIN_TITLE } from "../../shared/main-thread";
-import { writeNotice, type Notice } from "../../shared/notices";
+import { chatForModel, readNotice, writeNotice, type Notice } from "../../shared/notices";
 import { DiaryKeeper, threadDiary } from "./diary";
 import { MainThread, type MainPage } from "./main-thread";
 import { newSessionId, type SessionStore, type SessionView } from "./store";
@@ -15,6 +15,8 @@ export class SessionRecorder {
   private checkpoint?: Checkpoint;
   private goal?: SessionTurn;
   private taskStart = 0;
+  /** En un chat normal, lo que contestaron los bots y el motor aún no conoce. */
+  private arrived: SessionTurn[] = [];
   /**
    * Está en su hilo sin fin: `session` es entonces el tramo de hoy de este PC (o ninguno, si aún no se ha
    * escrito) y el resto lo lee `thread`, que se conserva al ir y volver de otras conversaciones.
@@ -151,10 +153,14 @@ export class SessionRecorder {
   /** El motor acaba de recibir modelTurns(). */
   seeded(): void {
     if (this.inThread) this.ownThread().markSeen();
+    else this.arrived = [];
   }
 
   news(): SessionTurn[] {
-    return this.inThread ? this.ownThread().news() : [];
+    if (this.inThread) return this.ownThread().news();
+    const { arrived } = this;
+    this.arrived = [];
+    return chatForModel(arrived);
   }
 
   /** Las conversaciones aparte, para buscar en ellas desde la principal. */
@@ -215,6 +221,7 @@ export class SessionRecorder {
     this.session = null;
     this.view = undefined;
     this.checkpoint = this.goal = undefined;
+    this.arrived = [];
   }
 
   // ---------- Contexto del modelo ----------
@@ -227,11 +234,11 @@ export class SessionRecorder {
     if (!s || !view) return [];
     const start = this.checkpoint?.through ?? 0;
     const end = this.goal && s.messages.at(-1) === this.goal ? s.messages.length - 1 : s.messages.length;
-    return [
+    return chatForModel([
       ...(this.checkpoint?.retained ?? []),
       ...this.store.readPrefix(view, start, view.offset),
       ...s.messages.slice(Math.max(0, start - view.offset), end),
-    ];
+    ]);
   }
 
   /** Incluye lo que todavía no se ha guardado. Una búsqueda reciente puede terminar sin tocar SQLite. */
@@ -310,7 +317,10 @@ export class SessionRecorder {
     }
     if (e.type === "bot_message") {
       // Lo que recibe entra como petición (onUserMessage).
-      if (e.role === "assistant" && this.session) this.pushTurn({ role: e.role, text: e.text, at: Date.now() }, this.getSettings());
+      if (e.role !== "assistant" || !this.session) return;
+      const turn: SessionTurn = { role: e.role, text: e.text, at: Date.now() };
+      if (!this.inThread && readNotice(turn)?.kind === "message") this.arrived.push(turn);
+      this.pushTurn(turn, this.getSettings());
       return;
     }
     if (e.type === "interjection_read") {
@@ -340,6 +350,7 @@ export class SessionRecorder {
     this.session = s;
     this.view = this.store.track(s);
     this.goal = undefined;
+    this.arrived = [];
     this.checkpoint = checkpoint;
     return structuredClone(s);
   }

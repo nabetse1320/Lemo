@@ -29,6 +29,7 @@ import { HostTasks } from "../src/main/tasks/tasks";
 import { BOT_COLORS, botPrompt, freeFace, MAX_BOTS, readBot, readBotDraft, settingsFor, withFaces, type Bot } from "../src/shared/bots";
 import { diaryOf, readDiaryEntry } from "../src/shared/diary";
 import { dayOf, MAIN_ID, segmentOf, threadOf } from "../src/shared/main-thread";
+import { writeNotice } from "../src/shared/notices";
 import { DEFAULT_SETTINGS, type AssistantEvent, type SessionTurn } from "../src/shared/types";
 
 assert.ok(process.env.LEMO_HOST_HOME?.includes("lemo-test-bots-"), "ejecútalo con scripts/test-bots.mjs");
@@ -607,6 +608,26 @@ async function sync(m = manager) {
   await sync();
   await pc.say("¿Y lo del móvil?");
   assert.match(seen(last()), /resume[\s\S]*¿Y lo del móvil\?/);
+
+  // En un chat normal, lo que contesta un bot le llega al modelo una vez, siga abierto o se vuelva a abrir.
+  const chat = desk();
+  await chat.say("Dile a @cuentas que mire la 11");
+  chat.recorder.onAssistantEvent({ type: "bot_message", role: "assistant", text: writeNotice({ kind: "message", title: "Cuentas", sessionId: fin.id, end: "done", text: "La 11 está pagada" }) });
+  const once = () => {
+    const text = seen(last());
+    assert.equal(text.split("La 11 está pagada").length - 1, 1);
+    assert.match(text, /Respuesta de Cuentas, no lo escribió el usuario/);
+    assert.doesNotMatch(text, /lemo:\/\/chat/);
+  };
+  await chat.say("¿Y bien?");
+  once();
+  await chat.say("¿Seguro?");
+  once();
+  const again = desk();
+  again.recorder.open(chat.recorder.currentId!);
+  again.router.resume();
+  await again.say("¿Y ahora?");
+  once();
 
   // Buscar por fechas en el hilo del bot, sin salir de él.
   const deps = { longThread: () => true, diary: (a?: string, b?: string) => pc.recorder.diary.read(a, b) };

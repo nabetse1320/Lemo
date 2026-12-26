@@ -158,6 +158,7 @@ Desde 0.1.59 también se pueden repartir los pasos compatibles de una tarea comp
 
 | Versión | Comprobación | Alcance y límites |
 |---|---|---|
+| Windows y portátil 0.1.117, Android 0.20.0 | Nombrar a los bots con `@` en cualquier conversación («dile a @Cocina que…»), también en las normales, que ya pueden escribirles y siguen con lo que contesten | `scripts/test-relay.mjs`, `scripts/test-bots.mjs` y las pruebas de Android; a mano, con un PC, un portátil y un emulador de prueba: lista al escribir `@`, dos bots a la vez desde un chat, salir de él y volver a mitad; con DeepSeek, desde un chat, desde Lemo y desde un bot |
 | Windows 0.1.116 | El inicio enseña las 10 últimas conversaciones y «Ver más» añade 20, como en Android | `scripts/test-home.mjs` |
 | Windows 0.1.115 | Rediseño de la ventana del PC: inicio con Lemo y el equipo, ventana entera del color de con quién se habla, cabecera con su cara, fichas con retrato en vivo y Ajustes con iconos | `scripts/test-theme.mjs` (contraste con todos los colores) y la batería completa; a mano, en claro y oscuro, estrecha y ancha, con un PC y un portátil de prueba |
 | Windows y portátil 0.1.114, Android 0.19.1 | La conversación principal se llama «Lemo» en la lista, la cabecera, el inicio, Lemo flotante, los avisos y los botones de volver | `scripts/test-main-thread.mjs`, `scripts/test-bots.mjs` y las pruebas de Android; a mano, con un PC y un portátil de prueba y el emulador |

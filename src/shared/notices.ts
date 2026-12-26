@@ -129,10 +129,11 @@ export function noticeLine(n: Notice): string {
 
 const WHEN = new Intl.DateTimeFormat("es", { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 
-/** Quién es, para otro bot. Un bot siempre lleva su hilo; a un encargo le falta con el historial apagado. */
+/** Quién es, para otro bot. Un bot siempre lleva su hilo y un chat normal, el suyo; a un encargo le falta con el historial apagado. */
 function whoIs(n: Notice): string {
   if (n.sessionId === undefined || isErrandId(n.sessionId)) return `«${n.title}», el encargo que dejaste en marcha`;
-  return n.sessionId === MAIN_ID ? "Lemo, desde la conversación principal del usuario" : `«${n.title}», otro bot del usuario`;
+  if (n.sessionId === MAIN_ID) return "Lemo, desde la conversación principal del usuario";
+  return botIn(n.sessionId) ? `«${n.title}», otro bot del usuario` : "Lemo, desde otra conversación del usuario";
 }
 
 /** Lo que escribió otro bot, tal como lo lee el modelo. `next`: qué hacer ahora, solo al recibirlo. */
@@ -188,4 +189,12 @@ export function noticeForModel(n: Notice, at: number, where = "", role: SessionT
     },
     { role: "assistant", at, text: "Enterado." },
   ];
+}
+
+/** Los mensajes de un chat normal tal como los lee el modelo, con los que le llegaron de los bots. */
+export function chatForModel(turns: readonly SessionTurn[]): SessionTurn[] {
+  return turns.flatMap((t) => {
+    const n = readNotice(t);
+    return n ? noticeForModel(n, t.at, "", t.role) : [t];
+  });
 }
