@@ -1,7 +1,7 @@
 import { stripMarkdown } from "./markdown";
 import { reportSttError, SttHolder, type VoiceUi } from "./dictation";
 import { retainWhisper, SttError, type ListenOptions, type Recognizer } from "./stt";
-import { cancelSpeech, pauseSpeech, resumeSpeech, speak, speakQueued, speechIdle } from "./voice";
+import { cancelSpeech, pauseSpeech, resumeSpeech, speak, speakQueued, speechIdle, warmUpSpeech } from "./voice";
 import type { CharacterState, PublicSettings } from "../shared/types";
 
 /**
@@ -109,6 +109,7 @@ export class CallController {
     this.endRequested = false;
     this.emptyStreak = 0;
     this.deps.ui.setCallActive(true);
+    warmUpSpeech(s.voiceName);
     this.render();
 
     let rec: Recognizer;

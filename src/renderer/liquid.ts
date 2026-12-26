@@ -7,6 +7,8 @@
 // Solo dobla lo que hay DENTRO de la ventana de Lemo: el escritorio de Windows no le llega a la
 // página, así que el panel en sí sigue siendo cristal esmerilado.
 
+import { currentTheme, onTheme } from "./theme";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /** Forma en coordenadas del elemento anfitrión (px CSS). */
@@ -113,6 +115,10 @@ export class LiquidLens {
       this.lastKey = "";
       this.update();
     });
+    onTheme(() => {
+      this.lastKey = "";
+      this.update();
+    });
     this.update();
   }
 
@@ -185,13 +191,15 @@ export class LiquidLens {
     }
     mctx.putImageData(mimg, 0, 0);
 
-    // El morado no es un borde duro: un velo ancho y suave que entra desde el canto y una línea fina,
-    // con tono violeta arriba a la izquierda → orquídea abajo a la derecha (como en el móvil).
+    // El color no es un borde duro: un velo ancho y suave que entra desde el canto y una línea fina, del
+    // color de con quién se habla arriba a la izquierda y del segundo tono abajo a la derecha (como en el móvil).
     const keyLight = [-0.55, -0.85];
     const fillLight = [0.6, 0.8];
     const toneDir = [-0.6 / Math.hypot(0.6, 0.8), -0.8 / Math.hypot(0.6, 0.8)];
-    const top = dark ? [195, 164, 255] : [122, 69, 240];
-    const bottom = dark ? [216, 107, 255] : [192, 76, 235];
+    const theme = currentTheme();
+    const channels = (hex: string): number[] => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    const top = channels(dark ? theme.toneDark : theme.accent);
+    const bottom = channels(theme.fillEnd);
     const rim = dark ? 0.9 : 1.0;
     const lineW = 2.2;
     for (let y = 0; y < H; y++) {

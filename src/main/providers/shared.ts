@@ -1,6 +1,11 @@
 import { WIDGET_PROMPT } from "../../shared/widgets";
-import { Work, PLAN } from "../agent/work";
+import { Work, PLAN, type Attention } from "../agent/work";
 import { afterInput, shotNote } from "../computer/types";
+import { runShowImage, SHOW_IMAGE_TOOL_NAME } from "../agent/show-image";
+import { SUBAGENTS_TOOL_NAME } from "../agent/subagents";
+import { BOTS_TOOL_NAME } from "../bots";
+import { ERRANDS_TOOL_NAME } from "../errands/errands";
+import { StepClock } from "../agent/pace";
 import { AGENT_RULES, ASK_USER, askUser, MISSING_SHOT, SEPARATE_DECISION } from "../agent/decision";
 // Helpers compartidos por los motores OpenAI-compatibles (Chat Completions y Responses).
 import OpenAI from "openai";
@@ -9,11 +14,13 @@ import { modelEffortChoice, modelEffortLevels, providerEffortStyle } from "../..
 import { getProvider, normalizeApiBaseUrl } from "../../shared/types";
 import type { ToolOutput } from "../computer/types";
 import { READ_ONLY_ACTIONS } from "../computer/types";
+import { ActionBatch, actingPrompt, batchSteps, MAX_BATCH, waitsAfter, type BatchAction } from "../computer/batch";
 import { HANDS_TOOL_NAMES } from "../hands/types";
 import { BROWSER_TOOL_NAME } from "../browser/tool";
 import { isTasksToolName, runTasksTool } from "../tasks/tool";
 import { EXPRESSIONS_TOOL_NAME } from "../expressions";
 import { END_CALL_TOOL_NAME, runEndCall } from "../voice-call";
+import { BOARD_TOOL_NAME } from "../board/tool";
 import { CAMERA_TOOL_NAME } from "../camera";
 import { PHONE_TOOL_NAME } from "../phone";
 import { PC_TOOL_NAME } from "../pc";
@@ -23,7 +30,7 @@ import { WEB_SEARCH_TOOL_NAME, runWebSearchCall } from "../search/tavily";
 import { SCREEN_TOOL_NAME } from "../screen";
 import type { EngineDeps } from "./types";
 import type { McpToolset } from "../mcp/toolset";
-import { HISTORY_TOOL, searchHistory } from "../context/history";
+import { HISTORY_TOOL, historyLabel, searchHistory } from "../context/history";
 
 // ---------------------------------------------------------------------------
 // Herramienta `computer` (function calling)
@@ -49,21 +56,45 @@ export const COMPUTER_ACTIONS = [
   "wait",
 ] as const;
 
+/** Varias acciones en una llamada, para los modelos que solo hacen una llamada por respuesta. */
+const BATCH = "batch";
 const ACTION_SET: ReadonlySet<string> = new Set<string>(COMPUTER_ACTIONS);
 const SCREENSHOT_ACTIONS: ReadonlySet<string> = new Set<string>(["screenshot", "zoom"]);
 
 export const COMPUTER_TOOL_DESCRIPTION =
   "Ve la pantalla y controla el mouse y el teclado del equipo. Usa action \"screenshot\" para ver la pantalla. " +
   "Las coordenadas (coordinate, start_coordinate, region) son píxeles de la última captura, con el origen (0, 0) arriba a la izquierda: " +
-  "toma una captura antes de hacer clic. Las teclas siguen los nombres de xdotool (p. ej. \"Return\", \"ctrl+s\", \"alt+Tab\").";
+  "toma una captura antes de hacer clic. Usa action \"batch\" con steps para hacer varias acciones seguidas en una sola llamada. Las teclas siguen los nombres de xdotool (p. ej. \"Return\", \"ctrl+s\", \"alt+Tab\").";
+
+/** Campos de cada paso de batch, con nombre y tipo: hay modelos que solo rellenan lo que el esquema nombra. */
+const STEP_POINT = { type: "array", items: { type: "integer" }, minItems: 2, maxItems: 2 };
+const STEP_FIELDS = {
+  action: { type: "string", enum: COMPUTER_ACTIONS.filter((a) => a !== "zoom" && a !== "cursor_position") },
+  coordinate: STEP_POINT,
+  start_coordinate: STEP_POINT,
+  text: { type: "string" },
+  scroll_direction: { type: "string", enum: ["up", "down", "left", "right"] },
+  scroll_amount: { type: "integer" },
+  duration: { type: "number" },
+  repeat: { type: "integer", minimum: 1, maximum: 100 },
+};
 
 export const COMPUTER_TOOL_PARAMETERS: Record<string, unknown> = {
   type: "object",
   properties: {
     action: {
       type: "string",
-      enum: [...COMPUTER_ACTIONS],
+      enum: [...COMPUTER_ACTIONS, BATCH],
       description: "Acción a realizar.",
+    },
+    steps: {
+      type: "array",
+      minItems: 1,
+      maxItems: MAX_BATCH,
+      items: { type: "object", properties: STEP_FIELDS, required: ["action"], additionalProperties: false },
+      description:
+        "Solo para batch: las acciones en orden, cada una con los mismos campos que si fuera suelta. " +
+        "Ej.: [{\"action\":\"left_click\",\"coordinate\":[200,150]},{\"action\":\"type\",\"text\":\"Ana\"},{\"action\":\"key\",\"text\":\"Return\"}].",
     },
     coordinate: {
       type: "array",
@@ -131,7 +162,7 @@ export function genericSystemPrompt(vision: boolean): string {
     "Si la petición podría relacionarse con lo que hay en pantalla (\"¿qué es esto?\", \"ayúdame con este error\"), toma una captura primero (action screenshot).",
     "Las coordenadas son píxeles de la última captura, con el origen arriba a la izquierda: toma una captura antes de hacer clic en algo nuevo.",
     "Toma el control del mouse y el teclado solo cuando el usuario te pida hacer algo en el equipo; para preguntas sencillas, responde directamente.",
-    "Al actuar: trabaja paso a paso, verifica el resultado con una captura tras los pasos importantes, prefiere atajos de teclado cuando sean fiables y di brevemente qué estás haciendo.",
+    actingPrompt("en un solo batch"),
     "La ventana de Lemo no aparece en las capturas y los clics la atraviesan.",
   ];
 
@@ -351,6 +382,7 @@ export const NOT_EXECUTED = "No ejecutado.";
 const UNKNOWN_TOOL = "Herramienta desconocida.";
 export const INVALID_ARGS = "Error: argumentos no válidos";
 const EARLIER_FAILED = "No ejecutado: una acción anterior falló.";
+const EARLIER_HALTED = "No ejecutado: las acciones seguidas se detuvieron antes de llegar aquí.";
 const DENIED =
   "El usuario no dio permiso para controlar el mouse y el teclado. Pregúntale qué prefiere o explícale cómo hacerlo él mismo.";
 const APPROVAL_GOAL_MAX = 140;
@@ -375,16 +407,23 @@ export interface ComputerCallResult {
   id: string;
   text: string;
   isError: boolean;
+  /** No llegó a ejecutarse porque el lote se detuvo antes: ni es un fallo de la acción ni dejó efectos. */
+  skipped?: boolean;
 }
 
 export interface ComputerRunResult {
   results: ComputerCallResult[];
   images: ComputerImage[];
+  /** Algo de la pantalla no salió como se esperaba: el siguiente paso merece pensarse. */
+  attention: Attention;
+  /** Lo que se hizo de verdad, acción a acción: los batch salen desglosados y lo que no se ejecutó no está. */
+  observations: { name: string; input: unknown; failed: boolean; output?: unknown }[];
 }
 
 /** Estado de una petición del usuario: aprobación, inicio de trabajo y señal de parada. */
 export class ComputerTurn {
   readonly work: Work;
+  readonly clock: StepClock;
   /** true tras la primera aprobación de esta petición. */
   approved = false;
   /** true si ya se notificó onWorkingChange(true). */
@@ -393,6 +432,8 @@ export class ComputerTurn {
   lastProgress = "";
   /** Servicios conectados (MCP) de la conversación; lo fija el motor tras crear el turno. */
   mcp: McpToolset | null = null;
+  /** Historial enviado al modelo (de ahí salen las imágenes de show_image); lo fija el motor. */
+  history: readonly unknown[] = [];
   /** Herramientas MCP aprobadas en esta petición. */
   readonly mcpApproved = new Set<string>();
 
@@ -401,10 +442,14 @@ export class ComputerTurn {
     readonly signal: AbortSignal,
     readonly deps: EngineDeps,
     readonly settings: Settings,
-  ) { this.work = Work.forTurn(deps); }
+  ) {
+    this.work = Work.forTurn(deps);
+    this.clock = new StepClock(deps.pace);
+  }
 
   /** Llamar al terminar la petición: avisa a la UI si había empezado a trabajar. */
   finish(): void {
+    this.clock.flush();
     if (!this.workingStarted) return;
     try {
       this.deps.onWorkingChange?.(false);
@@ -414,11 +459,34 @@ export class ComputerTurn {
   }
 }
 
-/** Ejecuta las llamadas en orden, igual que runToolUses del motor de Claude. */
-export async function runComputerCalls(
-  calls: readonly ComputerCall[],
-  ctx: ComputerTurn,
-): Promise<ComputerRunResult> {
+/** Ejecuta las llamadas en orden, igual que runToolUses del motor de Claude. Un batch cuenta como sus acciones. */
+export async function runComputerCalls(calls: readonly ComputerCall[], ctx: ComputerTurn): Promise<ComputerRunResult> {
+  const parts = calls.map((call) => {
+    const params = call.name === "computer" ? parseObjectArgs(call.argumentsJson) : null;
+    if (params?.action !== BATCH) return [call];
+    // Un paso mal formado invalida la llamada entera antes de tocar nada (runEach explica cuál).
+    const steps = batchSteps(params, ACTION_SET);
+    return typeof steps === "string" ? [call] : steps.map((step) => ({ ...call, argumentsJson: JSON.stringify(step) }));
+  });
+  const flat = parts.flat();
+  const run = await runEach(flat, ctx);
+  let next = 0;
+  const results = parts.map((part) => {
+    const own = run.results.slice(next, next += part.length);
+    if (own.length === 1) return own[0];
+    // Una línea por paso solo si dice algo más que «OK».
+    const made = own.filter((r) => !r.isError).length;
+    const lines = own.flatMap((r, i) => (r.text === "OK" || r.text === EARLIER_FAILED || r.text === EARLIER_HALTED ? [] : [`Paso ${i + 1}: ${r.text}`]));
+    return { ...own[0], isError: made === 0, skipped: own.every((r) => r.skipped), text: [`Hechas ${made} de ${own.length} acciones.`, ...lines].join("\n") };
+  });
+  const observations = flat.flatMap((call, i) => {
+    const result = run.results[i];
+    return result?.skipped ? [] : [{ name: call.name, input: call.argumentsJson, failed: result?.isError ?? true, output: result?.text }];
+  });
+  return { results, images: run.images, attention: run.attention, observations };
+}
+
+async function runEach(calls: readonly ComputerCall[], ctx: ComputerTurn): Promise<Omit<ComputerRunResult, "observations">> {
   const { deps, signal, settings } = ctx;
   const computer = deps.computer;
   const results: ComputerCallResult[] = [];
@@ -427,9 +495,19 @@ export async function runComputerCalls(
   let ranAction = false;
   let lastExecuted: string | null = null;
   let lastComputerResult: ComputerCallResult | undefined;
+  // Lote: varias acciones seguidas, con una comprobación de la pantalla entre una y otra (ver batch.ts).
+  const actions = calls.map((c): BatchAction | undefined => {
+    const parsed = c.name === "computer" ? parseCall(c.argumentsJson) : null;
+    return parsed ? { name: parsed.action, input: parsed.params } : undefined;
+  });
+  const batch = ActionBatch.of(computer, actions);
+  let halted = false;
+  let attention: Attention = false;
 
   const mixed = calls.length > 1 && calls.some(c => c.name === ASK_USER.name);
-  for (const call of calls) {
+  // Los controles van solos, salvo por el plan: así marcar un avance no gasta una consulta.
+  const crowded = calls.some(c => c.name === ctx.work.toolName) && calls.filter(c => c.name !== PLAN.name).length > 1;
+  for (const [index, call] of calls.entries()) {
     if (signal.aborted) {
       results.push({ id: call.id, text: STOPPED_BY_USER, isError: true });
       continue;
@@ -438,7 +516,7 @@ export async function runComputerCalls(
       results.push({ id: call.id, text: SEPARATE_DECISION, isError: true });
       continue;
     }
-    if (calls.length > 1 && calls.some(c => c.name === ctx.work.toolName)) {
+    if (crowded) {
       results.push({ id: call.id, text: "No ejecutado. Llama " + ctx.work.toolName + " sola.", isError: true });
       continue;
     }
@@ -446,6 +524,21 @@ export async function runComputerCalls(
     if (prior) {
       results.push({id:call.id,text:prior,isError:false});
       continue;
+    }
+    if (call.name === "computer") {
+      if (failed || halted) {
+        results.push({ id: call.id, text: failed ? EARLIER_FAILED : EARLIER_HALTED, isError: true, skipped: true });
+        continue;
+      }
+      const reason = batch?.started ? await batch.check(index, signal).catch(() => STOPPED_BY_USER) : undefined;
+      if (reason) {
+        halted = true;
+        attention = "unfinished";
+        deps.emit({ type: "action", label: "Revisando la pantalla antes de seguir" });
+        lastComputerResult = { id: call.id, text: reason, isError: true, skipped: true };
+        results.push(lastComputerResult);
+        continue;
+      }
     }
     const blocked = ctx.work.before(call.name,parseObjectArgs(call.argumentsJson) ?? {});
     if (blocked) {
@@ -457,6 +550,7 @@ export async function runComputerCalls(
         ? { text: "Control no disponible.", isError: true }
         : await ctx.work.run(call.name, parseObjectArgs(call.argumentsJson), signal, ctx, calls.length === 1);
       const item = { id: call.id, text: result.text, isError: result.isError };
+      if ("halted" in result && result.halted) attention = "unfinished";
       if ("capture" in result && result.capture && ctx.work.onTarget) {
         ranAction = true;
         lastExecuted = ctx.work.toolName;
@@ -470,8 +564,18 @@ export async function runComputerCalls(
       continue;
     }
     if (deps.history && call.name === HISTORY_TOOL.name) {
-      deps.emit({ type: "action", label: "Buscando en esta conversación" });
-      results.push({ id: call.id, ...searchHistory(deps.history, parseObjectArgs(call.argumentsJson)) });
+      const input = parseObjectArgs(call.argumentsJson);
+      deps.emit({ type: "action", label: historyLabel(input) });
+      results.push({ id: call.id, ...searchHistory(deps.history, input, deps) });
+      continue;
+    }
+    // Subagentes: piden sus propios permisos. Sin captura.
+    if (call.name === SUBAGENTS_TOOL_NAME && deps.subagents) {
+      const input = parseObjectArgs(call.argumentsJson);
+      deps.emit({ type: "action", label: deps.subagents.describe(input ?? {}) });
+      deps.emit({ type: "state", state: "working" });
+      const result = await deps.subagents.run(input ?? {}, signal);
+      results.push({ id: call.id, text: result.text, isError: result.isError });
       continue;
     }
     // Búsqueda web (Tavily): no es una acción de pantalla. Sin permiso, sin "trabajando" y sin captura.
@@ -491,6 +595,17 @@ export async function runComputerCalls(
       deps.emit({ type: "action", label: "Cambiando de pantalla" });
       const switchResult = await deps.computer.runSwitch(input);
       results.push({ id: call.id, text: switchResult.text, isError: switchResult.isError });
+      continue;
+    }
+    // Enseñar una imagen ya vista: va al chat del usuario, sin permiso ni captura.
+    if (call.name === SHOW_IMAGE_TOOL_NAME && deps.showImage) {
+      const input = parseObjectArgs(call.argumentsJson || "{}");
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: "Enviando una imagen" });
+      results.push({ id: call.id, ...await runShowImage(input, ctx.history, deps.showImage, signal) });
       continue;
     }
     // Memoria: no es una acción de pantalla. No pide permiso, no marca "trabajando" y no cuenta como fallo.
@@ -558,6 +673,28 @@ export async function runComputerCalls(
       results.push({ id: call.id, text: faceResult.text, isError: faceResult.isError });
       continue;
     }
+    // Encargos: solo los deja en marcha. Cada uno pide sus propios permisos en su conversación.
+    if (call.name === ERRANDS_TOOL_NAME && deps.errands) {
+      const input = parseObjectArgs(call.argumentsJson);
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: deps.errands.describe(input) });
+      results.push({ id: call.id, ...deps.errands.run(input) });
+      continue;
+    }
+    // Bots: la tarjeta con la propuesta es su permiso.
+    if (call.name === BOTS_TOOL_NAME && deps.bots) {
+      const input = parseObjectArgs(call.argumentsJson);
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: deps.bots.describe(input) });
+      results.push({ id: call.id, ...await deps.bots.run(input) });
+      continue;
+    }
     // Tareas programadas y avisos: no son acciones de pantalla. Sin permiso, sin "trabajando" y sin captura.
     if (isTasksToolName(call.name)) {
       const input = parseObjectArgs(call.argumentsJson);
@@ -600,6 +737,19 @@ export async function runComputerCalls(
       } else {
         results.push({ id: call.id, text: cameraResult.text, isError: cameraResult.isError });
       }
+      continue;
+    }
+    // Placa ESP32: su propio permiso, sin captura y sin contar como fallo.
+    if (call.name === BOARD_TOOL_NAME && deps.board) {
+      const input = parseObjectArgs(call.argumentsJson || "{}");
+      if (input === null) {
+        results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+        continue;
+      }
+      deps.emit({ type: "action", label: deps.board.describe(input) });
+      deps.emit({ type: "state", state: "working" });
+      const boardResult = await deps.board.run(input, signal);
+      results.push({ id: call.id, text: boardResult.text, isError: boardResult.isError });
       continue;
     }
     // Teléfono del usuario: su propio permiso, sin contar como fallo. La captura va como imagen.
@@ -657,18 +807,16 @@ export async function runComputerCalls(
       failed = true;
       continue;
     }
-    if (failed) {
-      results.push({ id: call.id, text: EARLIER_FAILED, isError: true });
-      continue;
-    }
-
-    const parsed = parseCall(call.argumentsJson);
+    const parsed = actions[index];
     if (!parsed) {
-      results.push({ id: call.id, text: INVALID_ARGS, isError: true });
+      const input = parseObjectArgs(call.argumentsJson);
+      const problem = input?.action === BATCH ? batchSteps(input, ACTION_SET) : undefined;
+      const text = typeof problem === "string" ? `${problem} No se hizo ninguna acción.` : INVALID_ARGS;
+      results.push({ id: call.id, text, isError: true });
       failed = true;
       continue;
     }
-    const { action, params } = parsed;
+    const { name: action, input: params } = parsed;
     const readOnly = READ_ONLY_ACTIONS.has(action);
 
     let allowed = true;
@@ -696,7 +844,26 @@ export async function runComputerCalls(
       deps.emit({ type: "action", label: computer.describe(action, params) });
       deps.emit({ type: "state", state: "working" });
 
-      const output = await computer.execute(action, params);
+      // Tras actuar en esta misma respuesta, la captura espera a que la pantalla se asiente.
+      if (action === "screenshot" && ranAction) {
+        const shot = await afterInput(computer, signal);
+        images.push({ data: shot.data, mediaType: shot.mediaType, width: shot.width, height: shot.height });
+        const note = shotNote(shot);
+        if (note) attention ||= shot.unchanged ? "unfinished" : true;
+        lastComputerResult = {
+          id: call.id,
+          text: `Captura adjunta en el siguiente mensaje (${shot.width}x${shot.height}).${note ? "\n" + note : ""}`,
+          isError: false,
+        };
+        results.push(lastComputerResult);
+        lastExecuted = action;
+        continue;
+      }
+      if (batch && !batch.started) await batch.check(index, signal);
+      const output = await computer.execute(action, params, {
+        batched: batch?.started ?? false,
+        noPause: waitsAfter(actions, index),
+      });
       const parts = splitOutput(output);
       images.push(...parts.images);
 
@@ -722,13 +889,27 @@ export async function runComputerCalls(
       const shot = await afterInput(computer, signal);
       images.push({ data: shot.data, mediaType: shot.mediaType, width: shot.width, height: shot.height });
       const note = shotNote(shot);
+      if (note) attention ||= shot.unchanged ? "unfinished" : true;
       if (note && lastComputerResult) lastComputerResult.text += "\n" + note;
     } catch {
+      attention ||= true;
       if (lastComputerResult) lastComputerResult.text += "\n" + MISSING_SHOT;
     }
+    if (ctx.work.listing(lastExecuted) && lastComputerResult) lastComputerResult.text += await ctx.work.relist(signal);
   }
 
-  return { results, images };
+  return { results, images, attention };
+}
+
+/** Cuántas acciones de pantalla se hicieron (mirar no cuenta). */
+export function screenActions(observations: ComputerRunResult["observations"], ui: string): number {
+  return observations.reduce((n, o) => {
+    if (o.failed || (o.name !== "computer" && o.name !== ui)) return n;
+    const input = typeof o.input === "string" ? parseObjectArgs(o.input) : isRecord(o.input) ? o.input : null;
+    const action = String(input?.action ?? "");
+    if (READ_ONLY_ACTIONS.has(action) || action === "inspect") return n;
+    return n + (o.name === ui && action === BATCH && Array.isArray(input?.steps) ? input.steps.length : 1);
+  }, 0);
 }
 
 /** Argumentos JSON de una llamada como objeto. null si no son un objeto válido. */

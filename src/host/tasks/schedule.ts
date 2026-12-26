@@ -77,5 +77,8 @@ export function computeNextRunAt(schedule: TaskSchedule, after: number): number 
     }
     case "interval":
       return after + schedule.minutes * 60_000;
+    case "watch":
+      // No tiene hora: la lleva watcher.ts.
+      return null;
   }
 }

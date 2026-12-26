@@ -10,6 +10,8 @@
 // Empieza «desde ahora»: no reproduce el historial. Tras una caída reconecta con el cursor (after + epoch).
 import { Notification, nativeImage } from "electron";
 import type { AgentEnvelope, BrainStatus, SecureFormField, SecureFormSpec } from "../../shared/host-protocol";
+import { threadOf } from "../../shared/main-thread";
+import type { ErrandView } from "../../shared/notices";
 import type { AssistantEvent } from "../../shared/types";
 import { HostAbortedError, HostApiError, HostError, type HostClient } from "./client";
 import {
@@ -47,6 +49,8 @@ export interface HostAlertsDeps {
   onPcEvent: (event: Record<string, unknown>) => void;
   /** Se conectó (o reconectó) con el host. */
   onConnected: () => void;
+  /** Se escribió en la conversación principal desde el móvil. */
+  onThreadsChanged?: () => void;
   /** Envía un evento a la ventana de Lemo (no pasa por el historial de conversaciones). */
   emit: (event: AssistantEvent) => void;
   /** true si Lemo está visible y con el foco: entonces no hace falta aviso de Windows para sus permisos. */
@@ -57,6 +61,8 @@ export interface HostAlertsDeps {
   openSession: (sessionId: string) => void;
   /** Icono de la app para los avisos. */
   iconPath: string;
+  /** Encargos del portátil sin terminar (lista completa; vacía al perder la conexión). */
+  onErrands?: (list: ErrandView[]) => void;
   /** Cambió el número de formularios seguros del portátil en el chat. */
   onFormsChange?: (open: number) => void;
 }
@@ -116,6 +122,16 @@ interface ApprovalRequest {
   summary: string;
   kind?: "handoff";
   choices?: string[];
+}
+
+/** Lo que está en marcha en el portátil. Los encargos van sin enlace: su conversación aún no ha llegado entera a este PC. */
+function openWork(errands: unknown, bots: unknown): ErrandView[] {
+  const list = (value: unknown): ErrandView[] =>
+    Array.isArray(value) ? value.filter((e) => typeof e?.id === "string" && typeof e.title === "string" && typeof e.label === "string") : [];
+  return [
+    ...list(errands).map((e) => ({ ...e, linked: false })),
+    ...list(bots).filter((e) => typeof e.bot?.thread === "string" && typeof e.bot.from === "string"),
+  ];
 }
 
 function str(value: unknown): string | undefined {
@@ -263,6 +279,7 @@ export class HostAlerts {
   }
 
   private stop(): void {
+    if (this.controller) this.deps.onErrands?.([]);
     this.controller?.abort();
     this.controller = null;
     this.cursor.reset();
@@ -288,9 +305,11 @@ export class HostAlerts {
           signal,
         );
         if (signal.aborted) return;
+        this.deps.onErrands?.([]);
         console.log("Avisos del portátil: se cerró la conexión; reconecto.");
       } catch (err) {
         if (signal.aborted || err instanceof HostAbortedError) return;
+        this.deps.onErrands?.([]);
         console.warn(`Avisos del portátil: sin conexión (${err instanceof HostError ? err.message : "error"}).`);
       }
       await sleep(delay, signal);
@@ -361,8 +380,18 @@ export class HostAlerts {
       case "resync":
         void this.syncPending(client, signal);
         break;
+      case "errands":
+        this.deps.onErrands?.(openWork(event.list, event.bots));
+        break;
+      case "session_updated":
+      case "main_changed":
+        if (threadOf(envelope.sessionId) !== undefined) this.deps.onThreadsChanged?.();
+        break;
+      case "bots_changed":
+        this.deps.onThreadsChanged?.();
+        break;
       default:
-        // tasks_changed, session_updated… no avisan.
+        // tasks_changed… no avisan.
         break;
     }
   }
@@ -454,6 +483,7 @@ export class HostAlerts {
       return;
     }
     if (signal.aborted) return;
+    this.deps.onErrands?.(openWork(status.errands, status.botWork));
     const now = this.hostNow();
     for (const pending of status.approvals ?? []) {
       if (isOlderThan(pending.at, now, PENDING_MAX_AGE_MS)) continue;

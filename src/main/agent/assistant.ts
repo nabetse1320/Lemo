@@ -4,13 +4,16 @@ import type { AssistantEvent, CharacterState, SessionTurn, Settings } from "../.
 import { modelEffortChoice, modelEffortLevels, webSearchMode } from "../../shared/types";
 import type { IComputer, ToolOutput } from "../computer/types";
 import { READ_ONLY_ACTIONS } from "../computer/types";
+import { ActionBatch, waitsAfter, type BatchAction } from "../computer/batch";
 import type { Credentials, EngineDeps, IAssistant } from "../providers/types";
 import {
   MEMORY_TOOL_DESCRIPTION,
   MEMORY_TOOL_NAME,
   MEMORY_TOOL_PARAMETERS,
+  lastSaid,
   memoryPromptSection,
   runMemoryCall,
+  showsForgotten,
 } from "../memory/tool";
 import { WEB_SEARCH_PROMPT, searchLabel } from "../search/tavily";
 import { COMMAND_TOOL_NAME, FILES_TOOL_NAME, HANDS_TOOL_NAMES } from "../hands/types";
@@ -37,23 +40,33 @@ import type { McpToolset } from "../mcp/toolset";
 import { FINISH_SKILL, SkillLearner } from "../skill-learning";
 import { TaskRoute, SHORT_PROMPT } from "../providers/auto-model";
 import { markResult, markScreen } from "../context/repeated-results";
-import { Work, PLAN, CHECK, CHECK_PROMPT, controlTool, draftMessage, forgetDrafts } from "./work";
+import { Work, PLAN, CHECK, CHECK_PROMPT, controlTool, draftMessage, forgetDrafts, type Attention } from "./work";
 import { ASK_USER, askUser, MISSING_SHOT, SEPARATE_DECISION } from "./decision";
 import { SYSTEM_PROMPT } from "./prompt";
-import { doneEvent, emitPart } from "../providers/visible";
+import { NOTE_RULE, stateNote } from "./note";
+import { NoteFilter, stripNoteBlocks, stripNotes } from "../../shared/state-note";
+import { StepClock } from "./pace";
+import { CUT_OFF, doneEvent, emitPart } from "../providers/visible";
 import { claudeContent, prepareAttachments, type EngineAttachment } from "../providers/attachments";
 import { interjectionPrompt, joinInterjections } from "../providers/interject";
-import { IMAGE_OMITTED, imagesToOmit } from "../providers/shared";
+import { IMAGE_OMITTED, imagesToOmit, screenActions } from "../providers/shared";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
 import { END_CALL_TOOL_DESCRIPTION, END_CALL_TOOL_NAME, END_CALL_TOOL_PARAMETERS, runEndCall } from "../voice-call";
+import { BOARD_TOOL_DESCRIPTION, BOARD_TOOL_NAME, BOARD_TOOL_PARAMETERS } from "../board/tool";
 import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
+import { runShowImage, SHOW_IMAGE_TOOL, SHOW_IMAGE_TOOL_NAME } from "./show-image";
+import { SUBAGENTS_TOOL, SUBAGENTS_TOOL_NAME, workerPrompt, workerTools } from "./subagents";
 import { PHONE_TOOL_DESCRIPTION, PHONE_TOOL_NAME, PHONE_TOOL_PARAMETERS } from "../phone";
 import { PC_TOOL_DESCRIPTION, PC_TOOL_NAME, PC_TOOL_PARAMETERS } from "../pc";
 import { SECURE_FORM_TOOL_DESCRIPTION, SECURE_FORM_TOOL_NAME, SECURE_FORM_TOOL_PARAMETERS } from "../secure-form";
 import { computeContextUsage, type ToolSpec } from "../context/usage";
 import { capWindow, contextWindow, rememberWindow } from "../context/window";
-import { HISTORY_TOOL, searchHistory } from "../context/history";
-import { HistoryCompactor, estimateTokens } from "../context/compact";
+import { HISTORY_TOOL, historyLabel, historyTool, searchHistory } from "../context/history";
+import { HistoryCompactor, estimateTokens, type CompleteFn } from "../context/compact";
+import { autoMemories } from "../memory/auto";
+import { BOTS_TOOL, BOTS_TOOL_NAME } from "../bots";
+import { ERRANDS_PROMPT, ERRANDS_TOOL, ERRANDS_TOOL_NAME } from "../errands/errands";
+import { diaryContext } from "../sessions/diary";
 
 type BetaMessageParam = Anthropic.Beta.BetaMessageParam;
 type BetaMessage = Anthropic.Beta.BetaMessage;
@@ -66,6 +79,8 @@ type BetaToolResultBlockParam = Anthropic.Beta.BetaToolResultBlockParam;
 const DEFAULT_MODEL = "claude-opus-5-5";
 const APPROVAL_GOAL_MAX = 140;
 const SCREENSHOT_ACTIONS = new Set(["screenshot", "zoom"]);
+const isComputerCall = (b: BetaToolUseBlock): boolean =>
+  b.toolset_name === "computer" || (SCREENSHOT_ACTIONS.has(b.name) && !b.toolset_name);
 
 const STOPPED_BY_USER = "Detenido por el usuario.";
 const NOT_EXECUTED = "No ejecutado.";
@@ -76,10 +91,36 @@ const DENIED =
 const NO_CREDENTIALS =
   "No encontré credenciales. Abre Ajustes (⚙) y pega tu clave de API de Anthropic, o ejecuta `ant auth login`.";
 
+/**
+ * Copia de la petición con la nota de estado al final. La caché se corta justo antes, en el último bloque que
+ * se volverá a enviar igual, y también en el mensaje anterior del usuario, por si la respuesta trajo muchos bloques.
+ */
+function withNote(history: BetaMessageParam[], note: string): BetaMessageParam[] {
+  const messages = [...history];
+  const users = messages.flatMap((m, i) => (m.role === "user" ? [i] : [])).slice(-2);
+  for (const i of users) {
+    const message = messages[i];
+    if (message.role !== "user") continue;
+    const { content } = message;
+    const blocks: Anthropic.Beta.BetaContentBlockParam[] = typeof content === "string"
+      ? (content ? [{ type: "text", text: content }] : [])
+      : [...content];
+    const last = blocks.at(-1);
+    if (last && (last.type === "text" || last.type === "image" || last.type === "tool_result" || last.type === "document"))
+      blocks[blocks.length - 1] = { ...last, cache_control: { type: "ephemeral" } };
+    if (i === messages.length - 1) blocks.push({ type: "text", text: note });
+    messages[i] = { ...message, content: blocks };
+  }
+  if (messages.at(-1)?.role !== "user") messages.push({ role: "user", content: note });
+  return messages;
+}
+
 export class Assistant implements IAssistant {
   private messages: BetaMessageParam[] = [];
   /** Memoria de la conversación (vacía si estaba desactivada al empezarla); no se recalcula por petición. */
   private memorySection = "";
+  /** El trabajo del bot, con el salto que lo separa. Vacío fuera de la conversación de uno. */
+  private persona = "";
   /** Búsqueda web de la conversación (fijada al empezar, como la memoria). */
   private webSearchActive = false;
   /** Manos de la conversación (fijadas al empezar, como la memoria). */
@@ -93,7 +134,8 @@ export class Assistant implements IAssistant {
   /** Tareas programadas y aviso al móvil fijados al empezar la conversación (ver tasks/tool.ts). */
   private tasksActive = false;
   private notifyActive = false;
-  /** Sección «## Tareas programadas» del prompt, fijada con tasksActive / notifyActive. */
+  private errandsActive = false;
+  /** Secciones «## Tareas programadas» y «## Encargos» del prompt, fijadas con lo anterior. */
   private tasksSection = "";
   /** true cuando la sección de manos aún hay que calcularla (en la siguiente petición). */
   private handsPending = false;
@@ -111,11 +153,15 @@ export class Assistant implements IAssistant {
    */
   private containerId: string | undefined = undefined;
   /** Prompt de sistema y herramientas de la última petición, para el uso de contexto. */
+  /** Tiempos del encargo en curso (ver pace.ts) y ms hasta el primer dato de la última respuesta. */
+  private clock: StepClock | null = null;
+  private firstByte = 0;
   private lastRequest: { instructions: string; memory: string; mcp: string; tools: ToolSpec[] } | null = null;
   /** Resume el historial al acercarse al límite de contexto (ver context/compact.ts). */
   private readonly compactor = new HistoryCompactor<BetaMessageParam>(
     e => this.deps.emit(e),
     (summary, previous) => this.deps.saveCheckpoint?.(summary, previous),
+    () => autoMemories(this.deps),
   );
   private client: Anthropic | null = null;
   private clientKey: string | undefined = undefined;
@@ -174,7 +220,7 @@ export class Assistant implements IAssistant {
       history = this.messages;
       // Al empezar la conversación se fija la memoria; durante toda ella se usa esa misma copia.
       if (history.length === 0) {
-        this.memorySection = settings.memory ? memoryPromptSection(this.deps.memory.list()) : "";
+        this.remember(text);
         this.webSearchActive = this.webSearchFor(settings);
         this.handsActive = this.deps.hands.isEnabled();
         this.handsSection = "";
@@ -185,6 +231,8 @@ export class Assistant implements IAssistant {
         this.screenPending = true;
         this.mcp = null;
         this.mcpPending = this.deps.mcp !== undefined;
+      } else if (this.deps.longThread?.() && (this.compactor.cold || showsForgotten(this.memorySection, this.deps.memory.list()))) {
+        this.remember(text);
       }
       if (this.mcpPending) {
         this.mcp = (await this.deps.mcp?.toolset().catch(() => null)) ?? null;
@@ -202,6 +250,8 @@ export class Assistant implements IAssistant {
       }
       const prepared = prepareAttachments(attachments, "anthropic", model, settings.providers.anthropic.vision);
       for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+      // Lo que se habló en el otro equipo desde la última vez (conversación principal), en su sitio del historial.
+      for (const t of this.deps.news?.() ?? []) history.push(savedMessage(t));
       this.compactor.beginTurn(history.length);
       if (this.deps.skills) await this.compactor.loadSkills(this.deps.skills, text, abort.signal);
       history.push({ role: "user", content: claudeContent(text, prepared) });
@@ -231,6 +281,7 @@ export class Assistant implements IAssistant {
       }
       this.deps.emit(doneEvent(this.visibleTurns, this.partsSent, stopped));
       this.setState("idle");
+      this.clock?.flush();
       if (this.workingStarted) {
         try {
           this.deps.onWorkingChange?.(false);
@@ -243,11 +294,26 @@ export class Assistant implements IAssistant {
     }
   }
 
-  /** Fija las tareas programadas y el aviso de la conversación (síncrono, como el navegador). */
+/**
+   * Lo que recuerda del usuario y, en la principal, el diario. Se fija al empezar la conversación; en la principal,
+   * que no se acaba, se renueva cuando la caché del proveedor ya no vale.
+   */
+  private remember(about: string): void {
+    const persona = this.deps.persona?.();
+    this.persona = persona ? `\n\n${persona}` : "";
+    this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list(), about, this.deps.memory.own) : "";
+    this.compactor.background = diaryContext(this.deps);
+  }
+
+  /** Fija las tareas programadas, el aviso y los encargos de la conversación (síncrono, como el navegador). */
   private fixTasks(): void {
     this.tasksActive = this.deps.tasks?.isAvailable() ?? false;
     this.notifyActive = this.deps.notify !== undefined;
-    this.tasksSection = this.tasksActive || this.notifyActive ? tasksPromptSection(this.notifyActive) : "";
+    this.errandsActive = this.deps.errands?.isAvailable() ?? false;
+    this.tasksSection = [
+      this.tasksActive || this.notifyActive ? tasksPromptSection(this.notifyActive) : "",
+      this.errandsActive ? ERRANDS_PROMPT : "",
+    ].filter(Boolean).join("\n\n");
   }
 
   /** Fija el navegador de la conversación (síncrono: disponibilidad y sección del prompt). */
@@ -289,6 +355,7 @@ export class Assistant implements IAssistant {
     this.browserSection = "";
     this.tasksActive = false;
     this.notifyActive = false;
+    this.errandsActive = false;
     this.tasksSection = "";
     this.screenSection = "";
     this.screenPending = false;
@@ -304,10 +371,8 @@ export class Assistant implements IAssistant {
     this.stop();
     // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
     const restored = this.compactor.restore(turns, this.deps.getSummary?.());
-    this.messages = restored.map(
-      (t): BetaMessageParam => ({ role: t.role, content: t.text }),
-    );
-    this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list()) : "";
+    this.messages = restored.map(savedMessage);
+    this.remember(lastSaid(turns));
     this.webSearchActive = this.webSearchFor(this.deps.getSettings());
     // La sección de manos se calcula en la siguiente petición (es asíncrona).
     this.handsActive = this.deps.hands.isEnabled();
@@ -366,14 +431,21 @@ export class Assistant implements IAssistant {
   ): Promise<void> {
     const learner = new SkillLearner(this.deps, this.requestText, this.compactor.usingSkill);
     const work = Work.forTurn(this.deps);
+    const clock = this.clock = new StepClock(this.deps.pace);
     const supplemental = await work.begin(route,signal);
     if (supplemental) history.push(draftMessage(supplemental));
     while (!signal.aborted) {
       if (work.exhausted) { this.visibleTurns.push(work.exhausted); return; }
       keepRecentToolImages(history);
       const learn = !work.incomplete && await learner.available();
+      clock.start();
+      this.firstByte = 0;
       const { value: msg, used } = await route.run(signal, selected =>
-        this.fitTurn(client, selected, selected.providers.anthropic.model || model, history, signal, work.guidance, learn, route.compact, work.checkOnly));
+        this.fitTurn(client, selected, selected.providers.anthropic.model || model, history, signal, work.guidance, learn, route.compact, work.checkOnly), work.calm);
+      clock.thought(used, this.firstByte, {
+        input: msg.usage?.input_tokens ?? 0, output: msg.usage?.output_tokens ?? 0,
+        cache: msg.usage?.cache_read_input_tokens ?? 0,
+      });
       if (msg.container?.id) this.containerId = msg.container.id;
       const toolUses = msg.content.filter((b): b is BetaToolUseBlock => b.type === "tool_use");
       if (msg.stop_reason === "tool_use" && toolUses.length === 1 && !toolUses[0].toolset_name && toolUses[0].name === FINISH_SKILL.name) {
@@ -417,7 +489,7 @@ export class Assistant implements IAssistant {
         case "pause_turn":
           continue;
         case "max_tokens":
-          this.visibleTurns.push("(respuesta cortada)");
+          this.visibleTurns.push(CUT_OFF);
           return;
         default:
           break;
@@ -435,14 +507,16 @@ export class Assistant implements IAssistant {
       this.partsSent = emitPart(this.visibleTurns, this.partsSent, this.deps.emit);
       if (work.checkOnly && toolUses.some(call => call.toolset_name || call.name !== PLAN.name))
         throw new Error("Se rechazó una acción ajena a la verificación.");
-      const results = await this.runToolUses(toolUses, settings, signal, work);
+      const report: { skipped: Set<string>; attention: Attention } = { skipped: new Set(), attention: false };
+      const results = await this.runToolUses(toolUses, settings, signal, work, history, report);
       const observations = toolUses.map((call, i) => ({
-        name: call.toolset_name === "computer" || SCREENSHOT_ACTIONS.has(call.name) && !call.toolset_name ? "computer" : call.name,
-        input: call.toolset_name === "computer" || SCREENSHOT_ACTIONS.has(call.name) && !call.toolset_name ? { ...(isRecord(call.input) ? call.input : {}), action: call.name } : call.input,
-        failed: !!results[i].is_error, output: results[i].content,
-      }));
+        name: isComputerCall(call) ? "computer" : call.name,
+        input: isComputerCall(call) ? { ...(isRecord(call.input) ? call.input : {}), action: call.name } : call.input,
+        failed: !!results[i].is_error, output: results[i].content, skipped: report.skipped.has(call.id),
+      })).filter(o => !o.skipped);
       const hasImage = results.some(r => Array.isArray(r.content) && r.content.some(b => b.type === "image"));
-      work.observe(observations, hasImage);
+      clock.acted(screenActions(observations, work.toolName), !!report.attention);
+      work.observe(observations, hasImage, undefined, report.attention);
       learner.observe(observations, hasImage);
       const content = results[0]?.content;
       const images = Array.isArray(content) ? content.filter(b => b.type === "image") : [];
@@ -472,9 +546,21 @@ export class Assistant implements IAssistant {
   }
 
   private buildPrompt(learn: boolean) {
+    const web: BetaToolUnion[] = this.webSearchActive ? [
+      // Herramientas de servidor: Anthropic las ejecuta; sus resultados llegan como bloques en el mensaje.
+      { type: "web_search_20260318", name: "web_search", max_uses: 5 },
+      { type: "web_fetch_20260318", name: "web_fetch", max_uses: 5 },
+    ] : [];
+    if (this.deps.worker) {
+      const own = workerTools(this.deps.worker, this.handsActive, this.mcp, false).map((t): BetaToolUnion => (
+        { name: t.name, description: t.description, input_schema: t.parameters as BetaTool["input_schema"] }));
+      const tools = [...own, ...web];
+      if (tools.length > 0) tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: "ephemeral" } };
+      return { system: workerPrompt(this.deps.worker, [this.handsSection, this.mcp?.section, this.webSearchActive && WEB_SEARCH_PROMPT]), tools };
+    }
     // El prompt de sistema y las herramientas dependen de la memoria fijada al empezar la conversación.
     const system =
-      SYSTEM_PROMPT +
+      SYSTEM_PROMPT + "\n" + NOTE_RULE + this.persona +
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
       (this.screenSection ? `\n\n${this.screenSection}` : "") +
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
@@ -502,7 +588,8 @@ export class Assistant implements IAssistant {
     }
     tools.push({ name: ASK_USER.name, description: ASK_USER.description, input_schema: ASK_USER.parameters });
     if (this.deps.history) {
-      tools.push({ name: HISTORY_TOOL.name, description: HISTORY_TOOL.description, input_schema: HISTORY_TOOL.parameters as BetaTool["input_schema"] });
+      const { name, description, parameters } = historyTool(this.deps);
+      tools.push({ name, description, input_schema: parameters as BetaTool["input_schema"] });
     }
     if (this.memorySection) tools.push(memoryTool);
     // Expresiones de la cara: texto, así que con o sin visión.
@@ -513,9 +600,17 @@ export class Assistant implements IAssistant {
     if (this.deps.voiceCall) {
       tools.push({ name: END_CALL_TOOL_NAME, description: END_CALL_TOOL_DESCRIPTION, input_schema: END_CALL_TOOL_PARAMETERS as unknown as BetaTool["input_schema"] });
     }
+    // Enseñar en el chat una imagen que ya recibió (Claude siempre tiene visión).
+    if (this.deps.showImage) {
+      tools.push({ name: SHOW_IMAGE_TOOL.name, description: SHOW_IMAGE_TOOL.description, input_schema: SHOW_IMAGE_TOOL.parameters });
+    }
     // Cámara del PC: Claude siempre tiene visión.
     if (this.deps.camera) {
       tools.push({ name: CAMERA_TOOL_NAME, description: CAMERA_TOOL_DESCRIPTION, input_schema: CAMERA_TOOL_PARAMETERS });
+    }
+    // Placa ESP32 vinculada a este PC.
+    if (this.deps.board?.isAvailable()) {
+      tools.push({ name: BOARD_TOOL_NAME, description: BOARD_TOOL_DESCRIPTION, input_schema: BOARD_TOOL_PARAMETERS as unknown as BetaTool["input_schema"] });
     }
     // Teléfono del usuario (cerebro del host).
     if (this.deps.phone) {
@@ -531,6 +626,12 @@ export class Assistant implements IAssistant {
     // Tareas programadas y aviso al móvil: texto, así que con o sin visión.
     if (this.tasksActive) {
       tools.push({ name: TASKS_TOOL_NAME, description: TASKS_TOOL_DESCRIPTION, input_schema: TASKS_TOOL_PARAMETERS });
+    }
+    if (this.errandsActive) {
+      tools.push({ name: ERRANDS_TOOL.name, description: ERRANDS_TOOL.description, input_schema: ERRANDS_TOOL.parameters });
+    }
+    if (this.deps.bots) {
+      tools.push({ name: BOTS_TOOL.name, description: BOTS_TOOL.description, input_schema: BOTS_TOOL.parameters });
     }
     if (this.notifyActive) {
       tools.push({ name: NOTIFY_TOOL_NAME, description: NOTIFY_TOOL_DESCRIPTION, input_schema: NOTIFY_TOOL_PARAMETERS });
@@ -554,13 +655,11 @@ export class Assistant implements IAssistant {
         input_schema: tool.parameters as BetaTool["input_schema"],
       });
     }
-    if (this.webSearchActive) {
-      // Herramientas de servidor: Anthropic las ejecuta; sus resultados llegan como bloques en el mensaje.
-      tools.push(
-        { type: "web_search_20260318", name: "web_search", max_uses: 5 },
-        { type: "web_fetch_20260318", name: "web_fetch", max_uses: 5 },
-      );
+    // Subagentes: texto, así que con o sin visión.
+    if (this.deps.subagents?.isAvailable()) {
+      tools.push({ name: SUBAGENTS_TOOL.name, description: SUBAGENTS_TOOL.description, input_schema: SUBAGENTS_TOOL.parameters });
     }
+    tools.push(...web);
     if (learn) tools.push({ name: FINISH_SKILL.name, description: FINISH_SKILL.description, input_schema: FINISH_SKILL.parameters });
     // cache_control va en la última herramienta (la caché cubre todo el bloque de herramientas).
     const lastTool = tools.length - 1;
@@ -580,24 +679,45 @@ export class Assistant implements IAssistant {
     compact: boolean,
     checking: boolean,
   ): Promise<BetaMessage> {
-    const prompt = checking ? {system:CHECK_PROMPT,tools:[{name:CHECK.name,description:CHECK.description,input_schema:CHECK.parameters} as BetaTool]} : compact
-      ? { system: SHORT_PROMPT + (this.memorySection ? "\n" + this.memorySection : ""), tools: [] }
-      : this.buildPrompt(learn);
-    if (guidance) prompt.system += "\n" + guidance;
+    // Las fases de una sola consulta llevan el estado en el prompt; en las demás va al final (ver note.ts).
+    const single = checking || compact;
+    const build = () => {
+      const prompt = checking ? {system:CHECK_PROMPT,tools:[{name:CHECK.name,description:CHECK.description,input_schema:CHECK.parameters} as BetaTool]} : compact
+        ? { system: SHORT_PROMPT + this.persona + (this.memorySection ? "\n" + this.memorySection : ""), tools: [] }
+        : this.buildPrompt(learn);
+      if (guidance && single) prompt.system += "\n" + guidance;
+      return prompt;
+    };
+    let prompt = build();
+    const note = single ? "" : stateNote(guidance);
     return this.compactor.guard(history, {
       signal,
       window: async () => capWindow(await contextWindow("anthropic", model, { anthropic: client }), settings.contextLimit).tokens,
-      promptTokens: estimateTokens([prompt]) + 1500,
+      promptTokens: estimateTokens([prompt, note]) + 1500,
+      restWhenCold: this.deps.longThread?.(),
       onWindow: (tokens) => rememberWindow("anthropic", model, tokens),
-      complete: async (system, user, sig, maxTokens) => {
-        const res = await client.beta.messages.create(
-          { model, max_tokens: maxTokens, system, messages: [{ role: "user", content: user }] },
-          { signal: sig },
-        );
-        return res.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+      onCompacted: () => {
+        if (!this.deps.longThread?.()) return;
+        this.remember(this.requestText);
+        prompt = build();
       },
-      request: () => this.streamTurn(client, settings, prompt, model, this.compactor.withSummary(history), signal),
+      complete: (...query) => this.complete(client, model, ...query),
+      request: () => this.streamTurn(client, settings, prompt, model, this.compactor.withSummary(history), signal, note),
     });
+  }
+
+  private async complete(client: Anthropic, model: string, ...[system, user, signal, maxTokens]: Parameters<CompleteFn>): Promise<string> {
+    const res = await client.beta.messages.create(
+      { model, max_tokens: maxTokens, system, messages: [{ role: "user", content: user }] },
+      { signal },
+    );
+    return res.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+  }
+
+  async ask(...query: Parameters<CompleteFn>): Promise<string> {
+    // La de la última petición: pedir otra avisaría en el chat si falla.
+    if (!this.client) throw new Error("Aún no se ha hablado con Claude.");
+    return this.complete(this.client, this.deps.getSettings().providers.anthropic.model || DEFAULT_MODEL, ...query);
   }
 
   private async streamTurn(
@@ -607,6 +727,7 @@ export class Assistant implements IAssistant {
     model: string,
     history: BetaMessageParam[],
     signal: AbortSignal,
+    note: string,
   ): Promise<BetaMessage> {
     const isHaiku = model.startsWith("claude-haiku");
 
@@ -641,22 +762,26 @@ export class Assistant implements IAssistant {
         ...outputConfig }),
         system,
         tools,
-        messages: history,
-        cache_control: { type: "ephemeral" },
+        ...(note ? { messages: withNote(history, note) } : { messages: history, cache_control: { type: "ephemeral" as const } }),
       },
       { signal },
     );
 
-    stream.on("text", (delta: string) => {
+    const notes = new NoteFilter();
+    const show = (text: string): void => {
+      if (!text) return;
       if (!this.talking) {
         this.talking = true;
         this.setState("talking");
       }
-      this.deps.emit({ type: "text_delta", text: delta });
-    });
+      this.deps.emit({ type: "text_delta", text });
+    };
+    stream.on("text", (delta: string) => show(notes.push(delta)));
 
     // Al empezar una herramienta de servidor (búsqueda o lectura web) se avisa en la línea de estado.
+    const began = Date.now();
     stream.on("streamEvent", (event) => {
+      this.firstByte ||= Date.now() - began || 1;
       if (event.type !== "content_block_start" || event.content_block.type !== "server_tool_use") return;
       const name = event.content_block.name;
       if (name === "web_search") this.deps.emit({ type: "action", label: searchLabel(undefined) });
@@ -666,7 +791,7 @@ export class Assistant implements IAssistant {
     stream.on("contentBlock", (block) => {
       this.talking = false;
       if (block.type === "thinking") {
-        const note = block.thinking.trim();
+        const note = stripNotes(block.thinking).trim();
         if (note) {
           this.lastProgress = note;
           this.deps.emit({ type: "progress", text: note });
@@ -674,7 +799,10 @@ export class Assistant implements IAssistant {
       }
     });
 
-    return stream.finalMessage();
+    const msg = await stream.finalMessage();
+    const answer = msg.stop_reason === "end_turn";
+    show(notes.end(answer));
+    return { ...msg, content: stripNoteBlocks(msg.content, answer) };
   }
 
   /** Ejecuta los tool_use en orden y devuelve un tool_result por cada uno. */
@@ -683,6 +811,9 @@ export class Assistant implements IAssistant {
     settings: Settings,
     signal: AbortSignal,
     work: Work,
+    history: readonly BetaMessageParam[],
+    /** Aquí se anotan las llamadas que no llegaron a ejecutarse y si algo no salió como se esperaba. */
+    report: { skipped: Set<string>; attention: Attention },
   ): Promise<BetaToolResultBlockParam[]> {
     const computer = this.deps.computer;
     const results: BetaToolResultBlockParam[] = [];
@@ -691,9 +822,17 @@ export class Assistant implements IAssistant {
     let lastExecuted: string | null = null;
     // Último resultado de computer use: ahí se adjunta la captura (la memoria no es de pantalla).
     let lastComputerResult: BetaToolResultBlockParam | null = null;
+    // Lote: varias acciones seguidas, con una comprobación de la pantalla entre una y otra (ver batch.ts).
+    const actions = toolUses.map((b): BatchAction | undefined =>
+      isComputerCall(b) ? { name: b.name, input: isRecord(b.input) ? b.input : {} } : undefined);
+    const batch = ActionBatch.of(computer, actions);
+    let halted = false;
 
     const mixed = toolUses.length > 1 && toolUses.some(b => !b.toolset_name && b.name === ASK_USER.name);
-    for (const block of toolUses) {
+    // Los controles van solos, salvo por el plan: así marcar un avance no gasta una consulta.
+    const crowded = toolUses.some(b => !b.toolset_name && b.name === work.toolName) &&
+      toolUses.filter(b => b.toolset_name || b.name !== PLAN.name).length > 1;
+    for (const [index, block] of toolUses.entries()) {
       const input: Record<string, unknown> = isRecord(block.input) ? block.input : {};
       // Herramientas personalizadas (memoria y manos): no son acciones de computer use.
       const historyCall = block.name === HISTORY_TOOL.name && !block.toolset_name && this.deps.history;
@@ -701,22 +840,41 @@ export class Assistant implements IAssistant {
       const screenCall = block.name === SCREEN_TOOL_NAME && !block.toolset_name;
       const browserCall = block.name === BROWSER_TOOL_NAME && !block.toolset_name;
       const tasksCall = isTasksToolName(block.name) && !block.toolset_name;
+      const errandsCall = block.name === ERRANDS_TOOL_NAME && !block.toolset_name ? this.deps.errands : undefined;
+      const botsCall = block.name === BOTS_TOOL_NAME && !block.toolset_name ? this.deps.bots : undefined;
       const mcpCall = !block.toolset_name && (this.mcp?.has(block.name) ?? false);
       const faceCall = block.name === EXPRESSIONS_TOOL_NAME && !block.toolset_name;
       const endCall = block.name === END_CALL_TOOL_NAME && !block.toolset_name && !!this.deps.voiceCall;
       const cameraCall = block.name === CAMERA_TOOL_NAME && !block.toolset_name;
+      const boardCall = block.name === BOARD_TOOL_NAME && !block.toolset_name;
       const phoneCall = block.name === PHONE_TOOL_NAME && !block.toolset_name;
       const pcCall = block.name === PC_TOOL_NAME && !block.toolset_name;
       const formCall = block.name === SECURE_FORM_TOOL_NAME && !block.toolset_name;
+      const subagentsCall = block.name === SUBAGENTS_TOOL_NAME && !block.toolset_name && this.deps.subagents;
+      const showCall = block.name === SHOW_IMAGE_TOOL_NAME && !block.toolset_name && this.deps.showImage;
       const decision = !block.toolset_name && block.name === ASK_USER.name;
       const planning = !block.toolset_name && (block.name === PLAN.name || block.name === work.toolName);
       const prior = this.deps.progress?.()?.priorResult(block.toolset_name === "computer" ? "computer" : block.name,
         block.toolset_name === "computer" ? {...input,action:block.name} : input);
-      const isComputer = block.toolset_name === "computer" || SCREENSHOT_ACTIONS.has(block.name) && !block.toolset_name;
-      const blocked = !prior && !mixed && !signal.aborted && work.before(isComputer ? "computer" : block.name,
+      const isComputer = isComputerCall(block);
+      // Acciones que ya no deben ejecutarse: la pantalla no es la que el modelo vio al pedirlas.
+      let stopped: string | undefined;
+      if (isComputer && !prior && !mixed && !signal.aborted) {
+        if (failed || halted) stopped = EARLIER_FAILED;
+        else if (batch?.started) {
+          stopped = await batch.check(index, signal).catch(() => STOPPED_BY_USER);
+          if (stopped) {
+            halted = true;
+            report.attention = "unfinished";
+            this.deps.emit({ type: "action", label: "Revisando la pantalla antes de seguir" });
+          }
+        }
+      }
+      if (stopped) report.skipped.add(block.id);
+      const blocked = !prior && !stopped && !mixed && !signal.aborted && work.before(isComputer ? "computer" : block.name,
         isComputer ? {...input,action:block.name} : input);
-      const custom = planning || decision ||
-        historyCall || handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || endCall || cameraCall || phoneCall || pcCall || formCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
+      const custom = planning || decision || !!showCall ||
+        historyCall || handsCall || screenCall || browserCall || tasksCall || mcpCall || faceCall || endCall || cameraCall || boardCall || phoneCall || pcCall || formCall || !!subagentsCall || (block.name === MEMORY_TOOL_NAME && !block.toolset_name);
       let version:string | undefined;
       let content: ToolOutput;
       let isError = false;
@@ -727,8 +885,11 @@ export class Assistant implements IAssistant {
       } else if (mixed) {
         content = SEPARATE_DECISION;
         isError = true;
-      } else if (toolUses.length > 1 && toolUses.some(b => !b.toolset_name && b.name === work.toolName)) {
+      } else if (crowded) {
         content = "No ejecutado. Llama " + work.toolName + " sola.";
+        isError = true;
+      } else if (stopped) {
+        content = stopped;
         isError = true;
       } else if (blocked) {
         content = blocked;
@@ -740,6 +901,7 @@ export class Assistant implements IAssistant {
           : await work.run(block.name, input, signal, this.browserApproval, toolUses.length === 1);
         content = result.text;
         isError = result.isError;
+        if ("halted" in result && result.halted) report.attention = "unfinished";
         if ("capture" in result && result.capture && work.onTarget) {
           ranAction = true;
           lastExecuted = work.toolName;
@@ -748,9 +910,22 @@ export class Assistant implements IAssistant {
         const result = await askUser(input, this.deps.requestApproval);
         content = result.text;
         isError = result.isError;
+      } else if (showCall) {
+        // Va al chat del usuario: sin permiso, sin captura y sin contar como fallo.
+        this.deps.emit({ type: "action", label: "Enviando una imagen" });
+        const result = await runShowImage(input, history, showCall, signal);
+        content = result.text;
+        isError = result.isError;
+      } else if (subagentsCall) {
+        // Piden sus propios permisos: sin aprobación, sin captura y sin contar como fallo.
+        this.deps.emit({ type: "action", label: subagentsCall.describe(input) });
+        this.setState("working");
+        const result = await subagentsCall.run(input, signal);
+        content = result.text;
+        isError = result.isError;
       } else if (historyCall) {
-        this.deps.emit({ type: "action", label: "Buscando en esta conversación" });
-        const result = searchHistory(historyCall, input);
+        this.deps.emit({ type: "action", label: historyLabel(input) });
+        const result = searchHistory(historyCall, input, this.deps);
         content = result.text;
         isError = result.isError;
       } else if (screenCall) {
@@ -805,6 +980,19 @@ export class Assistant implements IAssistant {
                 { type: "image", source: { type: "base64", media_type: result.image.mediaType, data: result.image.data } },
               ]
             : result.text;
+        }
+      } else if (boardCall) {
+        // Placa ESP32: su propio permiso (board.run), sin captura y sin contar como fallo.
+        const board = this.deps.board;
+        if (!board) {
+          content = UNKNOWN_TOOL;
+          isError = true;
+        } else {
+          this.deps.emit({ type: "action", label: board.describe(input) });
+          this.setState("working");
+          const result = await board.run(input, signal);
+          content = result.text;
+          isError = result.isError;
         }
       } else if (phoneCall) {
         // Teléfono: su propio permiso (phone.run), sin contar como fallo; la captura va en el resultado.
@@ -872,6 +1060,18 @@ export class Assistant implements IAssistant {
         this.deps.emit({ type: "action", label: result.label });
         content = result.text;
         isError = result.isError;
+      } else if (errandsCall) {
+        // Encargos: solo los deja en marcha. Cada uno pide sus propios permisos en su conversación.
+        this.deps.emit({ type: "action", label: errandsCall.describe(input) });
+        const result = errandsCall.run(input);
+        content = result.text;
+        isError = result.isError;
+      } else if (botsCall) {
+        // Bots: la tarjeta con la propuesta es su permiso.
+        this.deps.emit({ type: "action", label: botsCall.describe(input) });
+        const result = await botsCall.run(input);
+        content = result.text;
+        isError = result.isError;
       } else if (custom) {
         // Sin aprobación, sin estado "trabajando" y sin bloquear por fallos de acciones previas.
         const result = await runMemoryCall(this.deps.memory, input, this.deps.getSettings().memory);
@@ -882,9 +1082,6 @@ export class Assistant implements IAssistant {
         content = UNKNOWN_TOOL;
         isError = true;
         failed = true;
-      } else if (failed) {
-        content = EARLIER_FAILED;
-        isError = true;
       } else {
         const readOnly = READ_ONLY_ACTIONS.has(block.name);
         let allowed = true;
@@ -909,7 +1106,22 @@ export class Assistant implements IAssistant {
             }
             this.deps.emit({ type: "action", label: computer.describe(block.name, input) });
             this.setState("working");
-            content = await computer.execute(block.name, input);
+            if (block.name === "screenshot" && ranAction) {
+              // Tras actuar en esta misma respuesta, la captura espera a que la pantalla se asiente.
+              const shot = await afterInput(computer, signal);
+              const note = shotNote(shot);
+              if (note) report.attention ||= shot.unchanged ? "unfinished" : true;
+              content = [
+                { type: "image", source: { type: "base64", media_type: shot.mediaType, data: shot.data } },
+                ...(note ? [{ type: "text" as const, text: note }] : []),
+              ];
+            } else {
+              if (batch && !batch.started) await batch.check(index, signal);
+              content = await computer.execute(block.name, input, {
+                batched: batch?.started ?? false,
+                noPause: waitsAfter(actions, index),
+              });
+            }
             if (Array.isArray(content)) for (const part of content) {
               if (part.type==="image" && part.source.type==="base64")
                 markScreen(part,part.source.data,part.source.media_type);
@@ -943,6 +1155,7 @@ export class Assistant implements IAssistant {
       try {
         const shot = await afterInput(computer, signal);
         const note = shotNote(shot);
+        if (note) report.attention ||= shot.unchanged ? "unfinished" : true;
         const last = lastComputerResult ?? results[results.length - 1];
         const prev = last.content;
         const before: Array<{ type: "text"; text: string }> =
@@ -958,12 +1171,20 @@ export class Assistant implements IAssistant {
           ...(note ? [{ type: "text" as const, text: note }] : []),
         ];
       } catch {
+        report.attention ||= true;
         if (lastComputerResult) {
           const previous = lastComputerResult.content;
           lastComputerResult.content = typeof previous === "string"
             ? previous + "\n" + MISSING_SHOT
             : [...(previous ?? []), { type: "text", text: MISSING_SHOT }];
         }
+      }
+      if (work.listing(lastExecuted) && lastComputerResult) {
+        const list = await work.relist(signal);
+        const previous = lastComputerResult.content;
+        if (list) lastComputerResult.content = typeof previous === "string"
+          ? previous + list
+          : [...(previous ?? []), { type: "text", text: list.trim() }];
       }
     }
 
@@ -1127,4 +1348,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function truncate(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/** Un mensaje guardado, tal como va en el historial de este motor. */
+function savedMessage(t: SessionTurn): BetaMessageParam {
+  return { role: t.role, content: t.role === "user" ? t.text : stripNotes(t.text) };
 }

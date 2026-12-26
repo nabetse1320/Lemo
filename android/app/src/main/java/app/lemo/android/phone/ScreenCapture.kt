@@ -1,6 +1,7 @@
 package app.lemo.android.phone
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -8,6 +9,8 @@ import android.hardware.display.VirtualDisplay
 import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -34,6 +37,16 @@ fun realScreen(context: Context): Triple<Int, Int, Int> {
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(m)
         Triple(m.widthPixels, m.heightPixels, dpi)
+    }
+}
+
+/** Aviso de Android para dejar ver la pantalla. Desde Android 14 pide la pantalla entera: con una sola app Lemo no vería las demás. */
+fun captureIntent(context: Context): Intent {
+    val mpm = context.getSystemService(MediaProjectionManager::class.java)
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+    } else {
+        mpm.createScreenCaptureIntent()
     }
 }
 
@@ -122,13 +135,13 @@ class ScreenCapture(
     }
 
     /**
-     * Espera un fotograma posterior a `after` (SystemClock.uptimeMillis) como mucho ~0,8 s y lo devuelve
-     * como JPEG. null si no hay ningún fotograma.
+     * Espera un fotograma posterior a `after` (SystemClock.uptimeMillis) y lo devuelve como JPEG. Si en
+     * FRAME_WAIT_MS no llega ninguno, es que la pantalla no ha cambiado y vale el último. null si no hay ninguno.
      */
     suspend fun capture(after: Long): PhoneShot? {
         if (released) return null
         ensureSize()
-        val deadline = SystemClock.uptimeMillis() + 800
+        val deadline = SystemClock.uptimeMillis() + if (lastFrameAt == 0L) FIRST_FRAME_WAIT_MS else FRAME_WAIT_MS
         while (lastFrameAt <= after && SystemClock.uptimeMillis() < deadline) delay(30)
         val bitmap = synchronized(lock) {
             val img = latest ?: return null
@@ -176,5 +189,10 @@ class ScreenCapture(
             // Ya parada.
         }
         thread.quitSafely()
+    }
+
+    private companion object {
+        const val FRAME_WAIT_MS = 300L
+        const val FIRST_FRAME_WAIT_MS = 800L
     }
 }

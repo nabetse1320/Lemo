@@ -135,6 +135,15 @@ class AgentEventParsingTest {
     }
 
     @Test
+    fun memoriesSaved() {
+        assertEquals(
+            AgentEvent.MemoriesSaved(listOf(SavedMemory("m1", "[Zumbi] Usa Laravel", 9), SavedMemory("m2", "Le gusta el té"))),
+            eventOf("""{"type":"memories_saved","items":[{"id":"m1","text":"[Zumbi] Usa Laravel","createdAt":8,"updatedAt":9},{"id":"m2","text":"Le gusta el té"}]}"""),
+        )
+        assertTrue(eventOf("""{"type":"memories_saved"}""") is AgentEvent.Unknown)
+    }
+
+    @Test
     fun resync() {
         assertEquals(AgentEvent.Resync, eventOf("""{"type":"resync"}"""))
     }

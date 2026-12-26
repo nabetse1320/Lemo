@@ -30,34 +30,86 @@
   display: none !important;
 }
 
+/* ---------- Colores ----------
+   Todo sale de unas pocas variables que pone renderer/theme.ts con el color de con quién se habla: violeta con
+   Lemo y el suyo con cada bot. --c es ese color; --fill y --fill-end, el degradado de botones y de lo que escribe el
+   usuario, con la letra --on-fill; --tone, el mismo color cuando es letra o icono. Lo que lleva su propio
+   color dentro de la ventana (la tarjeta de un bot) usa la clase .tinted. */
+
+@property --c { syntax: "<color>"; inherits: true; initial-value: #7a45f0; }
+@property --fill { syntax: "<color>"; inherits: true; initial-value: #7a45f0; }
+@property --fill-end { syntax: "<color>"; inherits: true; initial-value: #a73fd9; }
+@property --tone-light { syntax: "<color>"; inherits: true; initial-value: #7341e2; }
+@property --tone-dark { syntax: "<color>"; inherits: true; initial-value: #b092f6; }
+
 :root {
-  --card: rgba(255, 255, 255, 0.92);
-  --card-border: rgba(20, 60, 110, 0.14);
-  --ink: #0f1b2a;
-  --muted: #55657a;
-  --accent: #b98cff;
-  --accent-deep: #7a45f0;
-  --link: #7a45f0;
-  --user-bubble: #e9ddff;
-  --lemo-bubble: rgba(234, 241, 250, 0.9);
-  --input-bg: rgba(255, 255, 255, 0.7);
+  --on-fill: #ffffff;
+  color-scheme: light dark;
+  /* Al cambiar de bot, la ventana pasa de un color al otro. */
+  transition: --c 0.5s ease, --fill 0.5s ease, --fill-end 0.5s ease, --tone-light 0.5s ease, --tone-dark 0.5s ease;
+}
+
+:root,
+.tinted {
+  --tone: var(--tone-light);
+  --paper: #fdfcfe;
+  --night: #0f0b1a;
+  --ink: #1d1730;
+  --muted: color-mix(in srgb, #625c74 88%, var(--c));
+  --accent: var(--tone);
+  --accent-deep: var(--tone);
+  --accent-grad: linear-gradient(135deg, var(--fill), var(--fill-end));
+  --link: var(--tone);
+  --wash: color-mix(in srgb, var(--c) 9%, transparent);
+  --wash-strong: color-mix(in srgb, var(--c) 17%, transparent);
+  --line: color-mix(in srgb, var(--c) 20%, rgba(40, 24, 80, 0.06));
+  --focus: color-mix(in srgb, var(--tone) 80%, transparent);
+  --card: color-mix(in srgb, var(--c) 4%, #ffffff);
+  --card-border: var(--line);
+  --section-bg: rgba(255, 255, 255, 0.72);
+  --section-edge: color-mix(in srgb, var(--c) 13%, transparent);
+  --lemo-bubble: rgba(255, 255, 255, 0.78);
+  --input-bg: rgba(255, 255, 255, 0.82);
+  --field-line: color-mix(in srgb, var(--c) 28%, transparent);
+  --base-top: color-mix(in srgb, var(--c) 15%, #fbfafd);
+  --base-bottom: color-mix(in srgb, var(--c) 5%, #fbfafd);
+  --glow-a: color-mix(in srgb, var(--c) 30%, transparent);
+  --glow-b: color-mix(in srgb, var(--fill-end) 20%, transparent);
+  --glow-c: color-mix(in srgb, var(--c) 12%, transparent);
+  --rim: color-mix(in srgb, var(--c) 34%, rgba(255, 255, 255, 0.6));
+  --shine: rgba(255, 255, 255, 0.95);
+  --tile-top: color-mix(in srgb, var(--c) 34%, #ffffff);
+  --tile-bottom: color-mix(in srgb, var(--c) 14%, #ffffff);
   --danger: #b3261e;
   --warn: #8a5a00;
   --pill-bg: #1d1d1f;
   --pill-ink: #ffffff;
-  color-scheme: light dark;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
-    --card: #1d222bee;
-    --card-border: rgba(140, 200, 255, 0.12);
-    --ink: #e8f0fa;
-    --muted: #9fb0c4;
-    --link: #c3a4ff;
-    --user-bubble: rgba(167, 123, 255, 0.26);
-    --lemo-bubble: rgba(255, 255, 255, 0.07);
-    --input-bg: rgba(0, 0, 0, 0.22);
+  :root,
+  .tinted {
+    --tone: var(--tone-dark);
+    --ink: #f4f1fb;
+    --muted: color-mix(in srgb, #b7b2c6 88%, var(--c));
+    --wash: color-mix(in srgb, var(--c) 14%, transparent);
+    --wash-strong: color-mix(in srgb, var(--c) 26%, transparent);
+    --line: color-mix(in srgb, var(--c) 24%, rgba(255, 255, 255, 0.07));
+    --card: color-mix(in srgb, var(--c) 12%, #1b1728);
+    --section-bg: color-mix(in srgb, var(--c) 6%, rgba(255, 255, 255, 0.045));
+    --section-edge: color-mix(in srgb, var(--c) 16%, rgba(255, 255, 255, 0.05));
+    --lemo-bubble: color-mix(in srgb, var(--c) 8%, rgba(255, 255, 255, 0.06));
+    --input-bg: rgba(6, 3, 16, 0.42);
+    --field-line: color-mix(in srgb, var(--c) 34%, rgba(255, 255, 255, 0.06));
+    --base-top: color-mix(in srgb, var(--c) 15%, #130f1f);
+    --base-bottom: color-mix(in srgb, var(--c) 4%, #0e0b17);
+    --glow-a: color-mix(in srgb, var(--c) 40%, transparent);
+    --glow-b: color-mix(in srgb, var(--fill-end) 26%, transparent);
+    --glow-c: color-mix(in srgb, var(--c) 14%, transparent);
+    --rim: color-mix(in srgb, var(--tone) 42%, transparent);
+    --shine: rgba(255, 255, 255, 0.2);
+    --tile-top: color-mix(in srgb, var(--c) 42%, #14111d);
+    --tile-bottom: color-mix(in srgb, var(--c) 18%, #14111d);
     --danger: #ff8a80;
     --warn: #ffd27a;
     --pill-bg: #f5f5f7;
@@ -129,6 +181,7 @@ select {
 
 /* Resalta la carcasa sin que el brillo alcance los bordes de la ventana recortada. */
 .lemo-body {
+  stroke: var(--face-edge, #a7b2c1);
   transition: stroke 0.25s ease;
 }
 
@@ -165,6 +218,16 @@ select {
   transform-box: view-box;
   transform-origin: 80px 30px;
   animation: lemo-sway 4.2s ease-in-out infinite;
+}
+
+/* Orejas, cuernos y gorros van pegados a la carcasa. */
+.still-top .lemo-sprout {
+  animation: none;
+}
+
+.lemo-face {
+  transform-box: view-box;
+  transform-origin: 80px 75px;
 }
 
 .lemo-antenna-glow {
@@ -273,7 +336,8 @@ select {
   animation-play-state: running;
 }
 
-.state-talking .mouth-smile {
+.state-talking :is(.mouth-smile, .mouth-more),
+.own-mouth .mouth-more {
   opacity: 0;
 }
 
@@ -324,7 +388,7 @@ select {
   pointer-events: none;
   background: #d6f3ff;
   clip-path: polygon(50% 0%, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0% 50%, 38% 38%);
-  filter: drop-shadow(0 0 3px rgba(167, 123, 255, 0.9));
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 90%, transparent));
 }
 
 @keyframes lemo-bob {
@@ -406,16 +470,19 @@ select {
   max-height: var(--panel-height, 410px);
   display: flex;
   flex-direction: column;
-  border-radius: 18px;
-  background: var(--card);
-  border: 1px solid var(--card-border);
+  isolation: isolate;
+  container-type: inline-size;
+  border-radius: 26px;
+  border: 1px solid var(--rim);
+  /* Los brillos quedan dentro: una sombra exterior se cortaría en la forma nativa de la ventana. */
+  box-shadow: inset 0 1px 0 var(--shine), inset 0 0 22px color-mix(in srgb, var(--c) 9%, transparent);
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
   transform: scale(0.92) translateY(8px);
   /* Se escala desde la punta de la cola (la cola está abajo o arriba según .below). */
   transform-origin: var(--tail-x, 50%) 100%;
-  transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1),
+  transition: opacity 0.22s ease, transform 0.32s cubic-bezier(0.2, 1.2, 0.3, 1),
     visibility 0s linear 0.26s;
 }
 
@@ -424,8 +491,23 @@ select {
   visibility: visible;
   pointer-events: auto;
   transform: none;
-  transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1),
+  transition: opacity 0.22s ease, transform 0.32s cubic-bezier(0.2, 1.2, 0.3, 1),
     visibility 0s;
+}
+
+/* El fondo: de día o de noche, con luz del color de con quién se habla. */
+.chat-panel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(75% 52% at 8% -4%, var(--glow-a), transparent),
+    radial-gradient(60% 46% at 106% 20%, var(--glow-b), transparent),
+    radial-gradient(80% 48% at 16% 106%, var(--glow-c), transparent),
+    linear-gradient(180deg, var(--base-top), var(--base-bottom));
 }
 
 /* Ajustes y conversaciones ocupan siempre el alto máximo: el panel no cambia de tamaño al
@@ -443,37 +525,37 @@ select {
   transform: scale(0.92) translateY(-8px);
 }
 
+.chat-panel > * {
+  position: relative;
+}
+
 /* Cola que apunta hacia Lemo (panel arriba: abajo; panel debajo: arriba) */
-.chat-tail {
+.chat-panel > .chat-tail {
   position: absolute;
-  left: calc(var(--tail-x, 50%) - 7px);
+  z-index: -2;
+  left: calc(var(--tail-x, 50%) - 8px);
   bottom: -7px;
-  width: 14px;
-  height: 14px;
-  background: var(--card);
-  border-right: 1px solid var(--card-border);
-  border-bottom: 1px solid var(--card-border);
-  border-bottom-right-radius: 3px;
+  width: 16px;
+  height: 16px;
+  background: var(--base-bottom);
+  border: 1px solid var(--rim);
+  border-radius: 0 0 5px;
   transform: rotate(45deg);
 }
 
-.chat-panel.below .chat-tail {
+.chat-panel.below > .chat-tail {
   top: -7px;
   bottom: auto;
-  border-right: 0;
-  border-bottom: 0;
-  border-top: 1px solid var(--card-border);
-  border-left: 1px solid var(--card-border);
-  border-bottom-right-radius: 0;
-  border-top-left-radius: 3px;
+  background: var(--base-top);
+  border-radius: 5px 0 0;
 }
 
 .chat-header {
+  z-index: 3;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  padding: 10px 10px 6px 16px;
+  padding: 10px 10px 8px 12px;
 }
 
 /* Si no cabe todo, se recorta el proveedor y el modelo, nunca los botones. */
@@ -482,39 +564,103 @@ select {
   align-items: center;
   flex: 1 1 auto;
   min-width: 0;
-  gap: 8px;
-  font-weight: 600;
-  font-size: 15px;
+  gap: 9px;
+}
+
+/* La cara de con quién se habla, en su ficha, con la luz de estado en la esquina. */
+.chat-face {
+  position: relative;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  background: none;
+  color: inherit;
+  transition: transform 0.15s ease;
+}
+
+.chat-face:enabled {
+  cursor: pointer;
+}
+
+.chat-face:enabled:hover {
+  transform: scale(1.06) rotate(-3deg);
+}
+
+.chat-avatar {
+  display: grid;
+  place-items: center;
+  min-width: 40px;
+  height: 40px;
+  padding: 0 5px;
+  border-radius: 14px;
+  background: linear-gradient(160deg, var(--tile-top), var(--tile-bottom));
+  box-shadow: inset 0 1px 0 var(--shine);
+}
+
+.chat-avatar .bot-face {
+  width: 31px;
+  margin: 0;
+}
+
+.chat-avatar .group-faces {
+  margin: 0;
+}
+
+.chat-avatar .group-faces .bot-face {
+  width: 26px;
+}
+
+.chat-avatar .group-faces .bot-face:not(:first-child) {
+  margin-left: -13px;
+}
+
+.chat-avatar .group-faces .bot-face:nth-child(n + 4) {
+  display: none;
 }
 
 .status-dot {
-  width: 8px;
-  height: 8px;
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--base-top);
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.25);
+  background: #2fbf71;
 }
 
 .chat-panel.busy .status-dot {
+  background: var(--tone);
   animation: pulse 1.1s ease-in-out infinite;
 }
 
 .chat-actions {
   display: flex;
   flex: none;
-  gap: 2px;
+  gap: 1px;
 }
 
 .voice-btn.is-muted {
   color: var(--muted);
 }
 
+.icon {
+  display: grid;
+  place-items: center;
+}
+
+.icon-label {
+  display: none;
+}
+
 .icon-btn {
-  width: 28px;
-  height: 28px;
+  flex: none;
+  width: 29px;
+  height: 29px;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 11px;
   background: transparent;
   color: var(--muted);
   font: inherit;
@@ -523,11 +669,89 @@ select {
   display: grid;
   place-items: center;
   cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
 .icon-btn:hover {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  background: var(--wash-strong);
   color: var(--ink);
+}
+
+.icon-btn:active {
+  transform: scale(0.92);
+}
+
+.back-btn {
+  background: var(--wash);
+  color: var(--ink);
+}
+
+/* En una ventana estrecha, la voz, el portátil y Ajustes van en un menú con su nombre. */
+.chat-more {
+  display: contents;
+}
+
+.more-btn {
+  display: none;
+}
+
+@container (max-width: 459px) {
+  .chat-panel:not(.expanded) .more-btn {
+    display: grid;
+  }
+
+  .chat-panel:not(.expanded) .chat-more {
+    position: absolute;
+    top: calc(100% - 4px);
+    right: 12px;
+    display: none;
+    flex-direction: column;
+    min-width: 200px;
+    padding: 6px;
+    border: 1px solid var(--rim);
+    border-radius: 18px;
+    background: var(--card);
+    box-shadow: 0 14px 34px rgba(12, 5, 34, 0.34);
+  }
+
+  .chat-panel:not(.expanded) .more-open .chat-more {
+    display: flex;
+  }
+
+  .chat-panel:not(.expanded) .chat-more .icon-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 13px;
+    color: var(--ink);
+    font-size: 13.5px;
+    text-align: left;
+  }
+
+  .chat-panel:not(.expanded) .chat-more .icon {
+    color: var(--tone);
+  }
+
+  .chat-panel:not(.expanded) .chat-more .icon-label {
+    display: inline;
+  }
+}
+
+/* En el inicio y en Ajustes, la cabecera es la de la vista: de esta solo quedan sus botones, a la derecha. */
+.chat-panel.expanded > .chat-header {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  height: 60px;
+  padding: 0 10px 0 0;
+}
+
+.chat-panel.expanded > .chat-header :is(.chat-title, .only-chat),
+.chat-panel.expanded > .chat-header > .back-btn {
+  display: none;
 }
 
 .chat-main {
@@ -552,12 +776,12 @@ select {
   min-height: 56px;
   overflow-y: auto;
   /* Los mensajes se desvanecen bajo la cabecera en vez de cortarse en seco. */
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 12px);
-  padding: 4px 14px 8px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+  padding: 6px 14px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
 
 .msg {
@@ -569,11 +793,46 @@ select {
   justify-content: flex-end;
 }
 
+/* En un grupo, quién lo dice. */
+.msg:has(> .msg-who) {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.msg-who {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 7px;
+  margin-bottom: 5px;
+  padding: 3px 11px 3px 5px;
+  border-radius: 999px;
+  background: var(--wash-strong);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.msg-who {
+  --tone: var(--tone-light);
+  --wash-strong: color-mix(in srgb, var(--c) 16%, transparent);
+  color: var(--tone);
+}
+
+@media (prefers-color-scheme: dark) {
+  .msg-who {
+    --tone: var(--tone-dark);
+    --wash-strong: color-mix(in srgb, var(--c) 28%, transparent);
+  }
+}
+
+.msg-who .bot-face {
+  margin: 0;
+}
+
 .msg-body {
-  max-width: 84%;
-  padding: 9px 12px;
-  border-radius: 14px;
-  line-height: 1.45;
+  max-width: 100%;
+  min-width: 0;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
@@ -581,11 +840,24 @@ select {
   white-space: pre-wrap;
 }
 
+/* Lo del usuario, en una burbuja de color; lo de Lemo, texto a todo el ancho. */
 .msg-user .msg-body {
-  background: var(--user-bubble);
-  color: var(--ink);
-  border-bottom-right-radius: 5px;
+  max-width: 84%;
+  padding: 9px 14px;
+  border-radius: 20px 20px 6px;
+  background: var(--accent-grad);
+  color: var(--on-fill);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 5px 16px color-mix(in srgb, var(--fill) 28%, transparent);
   white-space: pre-wrap;
+}
+
+.msg-user .msg-body code {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.msg-lemo > .msg-body {
+  flex: 1;
+  padding: 0 2px;
 }
 
 /* Escrito mientras Lemo trabaja: en cola hasta que lo lee (o no enviado si se detuvo). */
@@ -610,16 +882,12 @@ select {
   opacity: 0.65;
 }
 
-.msg-lemo .msg-body {
-  background: var(--lemo-bubble);
-  border-bottom-left-radius: 5px;
-}
-
 .msg-error .msg-body {
-  background: rgba(214, 48, 39, 0.12);
+  padding: 10px 14px;
   border: 1px solid rgba(214, 48, 39, 0.3);
+  border-radius: 18px;
+  background: rgba(214, 48, 39, 0.1);
   color: var(--danger);
-  border-bottom-left-radius: 5px;
 }
 
 .msg-note.task-plan {
@@ -633,6 +901,211 @@ select {
   border-left: 2px solid currentColor;
 }
 
+/* Reparto de subagentes: una fila por encargo, que cambia en su sitio. */
+.msg-note.subagents {
+  align-self: stretch;
+  text-align: left;
+  font-style: normal;
+  padding: 8px 12px;
+  border-left: 2px solid currentColor;
+}
+
+.subagents-head {
+  margin: 0 0 6px;
+  font-weight: 600;
+}
+
+.subagents ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.subagents li {
+  display: flex;
+  gap: 8px;
+}
+
+.subagent-mark {
+  flex: none;
+  width: 12px;
+  line-height: 1.4;
+  text-align: center;
+}
+
+.subagents li[data-state="working"] .subagent-mark {
+  box-sizing: border-box;
+  height: 12px;
+  margin-top: 2px;
+  border: 2px solid color-mix(in srgb, var(--muted) 35%, transparent);
+  border-top-color: var(--accent-deep);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+.subagents li[data-state="failed"] .subagent-mark {
+  color: var(--danger);
+}
+
+.subagents li[data-state="partial"] .subagent-mark {
+  color: var(--warn);
+}
+
+.subagent-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.subagent-title {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.subagent-model {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.subagent-status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .subagents li[data-state="working"] .subagent-mark,
+  .errands-bar li[data-state="working"] .errand-mark {
+    animation: none;
+  }
+}
+
+/* Encargos en marcha, encima de la caja de escribir. */
+.errands-bar {
+  flex: none;
+  max-height: 132px;
+  margin: 0 12px 8px;
+  padding: 8px 10px;
+  overflow-y: auto;
+  border-radius: 18px;
+  background: var(--wash);
+  font-size: 12.5px;
+}
+
+.errands-bar ul {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.errands-bar li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+
+.errand-mark {
+  box-sizing: border-box;
+  flex: none;
+  width: 12px;
+  line-height: 1;
+  text-align: center;
+}
+
+.errands-bar li[data-state="working"] .errand-mark {
+  height: 12px;
+  border: 2px solid color-mix(in srgb, var(--muted) 35%, transparent);
+  border-top-color: var(--accent-deep);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+.errands-bar li[data-state="asking"] :is(.errand-mark, .errand-status) {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.errand-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.errand-title,
+.errand-status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.errand-title {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.errand-status {
+  color: var(--muted);
+}
+
+/* Resultado de un encargo o de una tarea, o un mensaje entre bots. */
+.msg > .notice-card {
+  display: block;
+  max-width: 100%;
+  padding: 11px 14px 13px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--section-bg);
+  box-shadow: inset 0 1px 0 var(--shine), inset 0 0 0 1px var(--section-edge);
+}
+
+.notice-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--muted) 25%, transparent);
+}
+
+.notice-card-head strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.notice-card-end {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.notice-card[data-end="failed"] .notice-card-end {
+  color: var(--warn);
+}
+
+.notice-card-head .btn {
+  margin-left: auto;
+}
+
+/* Mensajes entre bots: no los escribió ni el usuario ni quien contesta. */
+.msg > .notice-card:is([data-kind="sent"], [data-kind="message"]) {
+  background: var(--wash);
+}
+
+.notice-card-long:not(.is-open) {
+  max-height: 132px;
+  overflow: hidden;
+  mask-image: linear-gradient(#000 70%, transparent);
+}
+
 .msg-note {
   align-self: center;
   padding: 4px 8px;
@@ -640,6 +1113,40 @@ select {
   font-style: italic;
   color: var(--muted);
   text-align: center;
+}
+
+/* Conversación principal: línea entre días, con «Borrar» al pasar por encima o con el teclado. */
+.msg-day {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  margin: 2px 0;
+  padding: 3px 13px;
+  border-radius: 999px;
+  background: var(--wash);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+/* Sin ocupar sitio hasta que hace falta, pero al alcance del teclado. */
+.msg-day .link-btn {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.msg-day:hover .link-btn,
+.msg-day .link-btn:is(:focus-visible, .armed) {
+  position: static;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.msg-older {
+  align-self: center;
 }
 
 .msg-body p {
@@ -677,22 +1184,54 @@ select {
 .status-line {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 16px 6px;
+  gap: 9px;
+  padding: 2px 16px 8px;
   font-size: 12.5px;
-  font-style: italic;
   color: var(--muted);
   min-width: 0;
 }
 
+/* Tres puntos que saltan mientras se piensa. */
 .spinner {
   flex: none;
-  width: 12px;
-  height: 12px;
+  width: 24px;
+  height: 14px;
+  background: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.spinner::before,
+.spinner::after,
+.spinner > i {
+  content: "";
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  border: 2px solid rgba(122, 69, 240, 0.25);
-  border-top-color: var(--accent-deep);
-  animation: spin 0.8s linear infinite;
+  background: var(--tone);
+  animation: hop 1s ease-in-out infinite;
+}
+
+.spinner > i {
+  animation-delay: 0.14s;
+}
+
+.spinner::after {
+  animation-delay: 0.28s;
+}
+
+@keyframes hop {
+  0%,
+  60%,
+  100% {
+    transform: none;
+    opacity: 0.45;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
 }
 
 .status-text {
@@ -703,10 +1242,11 @@ select {
 
 .approval {
   margin: 0 12px 8px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: rgba(167, 123, 255, 0.16);
-  border: 1px solid rgba(122, 69, 240, 0.35);
+  padding: 12px 14px;
+  border-radius: 20px;
+  background: linear-gradient(160deg, var(--wash-strong), var(--wash)), var(--card);
+  border: 1px solid var(--field-line);
+  box-shadow: inset 0 1px 0 var(--shine);
 }
 
 /* Formulario seguro: los valores ocultos no los ve Lemo. */
@@ -720,8 +1260,8 @@ select {
 .secure-form {
   padding: 10px 12px;
   border-radius: 12px;
-  background: rgba(167, 123, 255, 0.16);
-  border: 1px solid rgba(122, 69, 240, 0.35);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 .secure-form-head {
@@ -790,7 +1330,7 @@ select {
   min-width: 0;
   padding: 7px 9px;
   border-radius: 8px;
-  border: 1px solid rgba(122, 69, 240, 0.35);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   background: rgba(0, 0, 0, 0.18);
   color: inherit;
   font: inherit;
@@ -816,6 +1356,8 @@ select {
   margin: 0 0 8px;
   line-height: 1.4;
   white-space: pre-wrap;
+  /* Una ruta larga no tiene dónde partirse y se salía de la tarjeta. */
+  overflow-wrap: anywhere;
 }
 
 /* Tarjetas de archivo compartido, dentro de la respuesta de Lemo (aparte del texto). */
@@ -941,10 +1483,11 @@ select {
   overflow-wrap: anywhere;
   text-align: left;
   justify-content: flex-start;
-  background: rgba(120, 140, 220, .14);
+  background: var(--wash-strong);
+  border-radius: 15px;
 }
 .decision-options .btn:is(:hover, :focus-visible) {
-  background: rgba(120, 140, 220, .32);
+  background: color-mix(in srgb, var(--c) 34%, transparent);
 }
 .approval-actions {
   display: flex;
@@ -1029,9 +1572,8 @@ select {
 .input-row {
   display: flex;
   align-items: flex-end;
-  gap: 8px;
+  gap: 6px;
   padding: 8px 10px 12px;
-  border-top: 1px solid var(--card-border);
 }
 
 .input {
@@ -1045,14 +1587,14 @@ select {
   line-height: 1.4;
   color: var(--ink);
   background: var(--input-bg);
-  border: 1px solid var(--card-border);
-  border-radius: 12px;
+  border: 1px solid var(--field-line);
+  border-radius: 18px;
 }
 
 .input:focus {
   outline: none;
-  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+  border-color: var(--tone);
+  box-shadow: 0 0 0 3px var(--wash-strong);
 }
 
 .input::placeholder {
@@ -1070,15 +1612,21 @@ select {
   display: grid;
   place-items: center;
   cursor: pointer;
+  transition: transform 0.15s ease, filter 0.15s ease;
 }
 
 .send-btn {
-  background: var(--accent);
-  color: #0f1b2a;
+  background: var(--accent-grad);
+  color: var(--on-fill);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
 }
 
-.send-btn:hover {
-  background: #6dd0ff;
+:is(.send-btn, .btn-primary):hover {
+  filter: brightness(1.1);
+}
+
+:is(.send-btn, .stop-btn, .btn):active {
+  transform: scale(0.96);
 }
 
 .stop-btn {
@@ -1099,28 +1647,34 @@ select {
 /* Botones */
 
 .btn {
-  padding: 6px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--card-border);
-  background: transparent;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--wash-strong);
   color: var(--ink);
   font: inherit;
-  cursor: pointer;
-}
-
-.btn-primary {
-  background: var(--accent-deep);
-  border-color: transparent;
-  color: #fff;
   font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease, filter 0.15s ease;
 }
 
+.btn:hover {
+  background: color-mix(in srgb, var(--c) 30%, transparent);
+}
+
+.btn-primary,
 .btn-primary:hover {
-  background: #1879b8;
+  background: var(--accent-grad);
+  color: var(--on-fill);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 4px 14px color-mix(in srgb, var(--fill) 30%, transparent);
+}
+
+.btn-ghost {
+  background: transparent;
 }
 
 .btn-ghost:hover {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  background: var(--wash-strong);
 }
 
 .link-btn {
@@ -1130,9 +1684,14 @@ select {
   color: var(--link);
   font: inherit;
   font-size: 12px;
-  text-decoration: underline;
+  font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
 }
 
 .link-btn:disabled {
@@ -1142,14 +1701,17 @@ select {
 }
 
 .icon-btn:focus-visible,
+.chat-face:focus-visible,
 .btn:focus-visible,
 .btn-pill:focus-visible,
 .link-btn:focus-visible,
 .send-btn:focus-visible,
 .stop-btn:focus-visible,
+.mic-btn:focus-visible,
 .settings-form input:focus-visible,
-.settings-form select:focus-visible {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
+.settings-form select:focus-visible,
+.settings-form textarea:focus-visible {
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 
@@ -1162,63 +1724,100 @@ select {
   min-height: 0;
 }
 
+/* Cabecera de una vista: volver, su título en grande y, a la derecha, el hueco de los botones del panel. */
 .settings-header {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 4px 16px 8px;
+  gap: 11px;
+  min-height: 60px;
+  padding: 10px 112px 8px 12px;
   flex-shrink: 0;
 }
 
-/* Pestañas: control segmentado compacto (4 pestañas en ~328px). */
+.settings-heading {
+  min-width: 0;
+}
+
+/* Pestañas: iconos en una fila; la elegida se abre y enseña su nombre. */
 .settings-tabs {
-  display: grid;
-  grid-template-columns: repeat(8, max-content);
-  justify-content: space-between;
-  gap: 0;
-  /* Ocho pestañas: si en algún tamaño no caben, se desplazan en vez de pisarse. */
+  display: flex;
+  gap: 1px;
+  margin: 0 12px 10px;
+  padding: 4px;
+  border-radius: 19px;
+  background: var(--wash);
   overflow-x: auto;
   scrollbar-width: none;
-  margin: 0 16px 10px;
-  padding: 3px;
-  border-radius: 10px;
-  border: 1px solid var(--card-border);
-  background: var(--input-bg);
   flex-shrink: 0;
 }
 
 .settings-tab {
-  min-width: 0;
-  padding: 5px 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 1 24px;
+  min-width: 24px;
+  gap: 4px;
+  height: 31px;
+  padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 15px;
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 12px;
-  line-height: 1.2;
+  font-size: 12.5px;
+  font-weight: 700;
   white-space: nowrap;
   cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+
+.settings-tab svg {
+  width: 17px;
+  height: 17px;
+}
+
+.settings-tab-label {
+  display: none;
 }
 
 .settings-tab:hover {
+  background: var(--wash-strong);
   color: var(--ink);
 }
 
 .settings-tab.active {
-  background: var(--card);
-  color: var(--ink);
-  font-weight: 600;
-  box-shadow: 0 1px 3px rgba(30, 10, 70, 0.18);
+  flex: none;
+  padding: 0 10px 0 8px;
+  background: var(--accent-grad);
+  color: var(--on-fill);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32);
+}
+
+.settings-tab.active .settings-tab-label {
+  display: inline;
+}
+
+@container (min-width: 780px) {
+  .settings-tab-label {
+    display: inline;
+  }
 }
 
 .settings-tab:focus-visible {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
-  outline-offset: 1px;
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 .settings-title {
-  font-weight: 600;
+  display: block;
+  overflow: hidden;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 /* Formulario: ocupa el resto de la vista; dentro, solo el cuerpo se desplaza. */
@@ -1235,16 +1834,22 @@ select {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 2px 16px 14px;
+  padding: 2px 12px 14px;
 }
 
-.settings-panel {
+.settings-panel,
+.settings-group {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-.settings-form:has(#lemo-panel-skills:not([hidden])) .settings-footer { display: none; }
+/* Sin nada que guardar, estas pestañas (que se guardan solas) no llevan el pie. */
+.settings-form:has(#lemo-panel-skills:not([hidden])) .settings-footer,
+.settings-form:has(#lemo-panel-tasks:not([hidden]), #lemo-panel-connectors:not([hidden]))
+  .settings-footer:has(.dirty-note[hidden]):has(.save-status:empty) {
+  display: none;
+}
 .skill-list, .skill-editor {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -1273,7 +1878,7 @@ select {
 #lemo-panel-skills .save-status:empty { display: none; }
 
 .settings-panel:focus-visible {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
@@ -1290,14 +1895,16 @@ select {
 }
 
 .skill-editor textarea,
+.bot-form textarea,
+.diary-input,
 .settings-form input[type="text"],
 .settings-form input[type="password"],
 .settings-form input[type="number"],
 .settings-form select {
   font: inherit;
-  padding: 7px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--card-border);
+  padding: 8px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--field-line);
   background: var(--input-bg);
   color: var(--ink);
 }
@@ -1311,20 +1918,20 @@ select {
 
 .settings-form select option:checked,
 .settings-form select option:hover {
-  background-color: #e9ddff;
+  background-color: color-mix(in srgb, var(--c) 18%, #ffffff);
   color: #0f1b2a;
 }
 
 @media (prefers-color-scheme: dark) {
   .settings-form select option,
   .settings-form select optgroup {
-    background-color: #1d222b;
-    color: #e8f0fa;
+    background-color: #1c1828;
+    color: #f4f1fb;
   }
 
   .settings-form select option:checked,
   .settings-form select option:hover {
-    background-color: #4a2f8f;
+    background-color: color-mix(in srgb, var(--c) 45%, #14111d);
     color: #ffffff;
   }
 }
@@ -1344,72 +1951,48 @@ select {
 }
 
 /* Línea bajo "Archivos y comandos": dónde actúan las manos (depende del host). */
-.hands-host {
-  margin-top: -6px;
-}
-
-/* Subgrupo "Permisos" de "Archivos y comandos". */
-.hands-perms {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-left: 12px;
-  border-left: 2px solid var(--card-border);
-}
-
-.hands-perms.is-off {
-  opacity: 0.5;
-}
-
 /* Opciones de "Pantalla": el texto de ayuda queda alineado con el de la radio. */
 .screen-hint {
   margin-top: -4px;
   padding-left: 24px;
 }
 
-.check.is-off {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.hands-perms-title {
-  margin: 0;
-  font-weight: 600;
-}
-
 .hands-choices {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
-.hands-choices.esp-method {
+/* Dos o más opciones en una sola barra («Este PC / Portátil», «Wi-Fi / Bluetooth / USB»). */
+.hands-choices.segmented {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   gap: 4px;
   padding: 4px;
-  border: 1px solid var(--card-border);
-  border-radius: 14px;
-  background: var(--input-bg);
+  border-radius: 18px;
+  background: var(--wash);
 }
 
-.esp-method .check {
+.segmented .check {
+  position: relative;
   justify-content: center;
-  padding: 8px 2px;
-  border-radius: 10px;
-  font-weight: 600;
+  padding: 6px 2px;
+  border-radius: 14px;
+  font-weight: 700;
 }
 
-.esp-method .check:has(:checked) {
-  background: var(--accent-deep);
-  color: white;
+.segmented .check:has(:checked) {
+  background: var(--accent-grad);
+  color: var(--on-fill);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32);
 }
 
-.esp-method .check:has(:focus-visible) {
+.segmented .check:has(:focus-visible) {
   outline: 2px solid currentColor;
 }
 
-.esp-method .check input {
+.segmented .check input {
   position: absolute;
   opacity: 0;
   width: 1px;
@@ -1418,15 +2001,16 @@ select {
 
 .check {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   cursor: pointer;
 }
 
 .check input {
+  flex: none;
   width: 16px;
   height: 16px;
-  margin: 0;
+  margin: 2px 0 0;
   accent-color: var(--accent-deep);
 }
 
@@ -1471,14 +2055,91 @@ select {
   gap: 10px;
 }
 
+/* Voces de Lemo: una fila por voz, con su acción a la derecha y la descarga debajo. */
+.local-voices[hidden] {
+  display: none;
+}
+
+.local-voices > .btn {
+  align-self: flex-start;
+}
+
+.local-voice-list:empty {
+  display: none;
+}
+
+.local-voices-more > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--link);
+}
+
+.local-voices-more[open] > summary {
+  margin-bottom: 10px;
+}
+
+.local-voice-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.local-voice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 10px;
+}
+
+.local-voice + .local-voice {
+  border-top: 1px solid var(--card-border);
+}
+
+.local-voice .progress {
+  grid-column: 1 / -1;
+}
+
+.local-voice .btn {
+  white-space: nowrap;
+}
+
+.local-voice-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.local-voice-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.local-voice-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.local-voice-detail {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
 /* Pie fijo con Guardar siempre visible, separado del cuerpo por un borde sutil. */
 .settings-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 16px 12px;
-  border-top: 1px solid var(--card-border);
+  padding: 9px 12px 12px 16px;
+  border-top: 1px solid var(--section-edge);
   flex-shrink: 0;
 }
 
@@ -1509,7 +2170,7 @@ select {
 
 /* Cambios sin guardar: el botón Guardar se resalta. */
 .btn-primary.is-dirty {
-  box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.45);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .save-status {
@@ -1525,29 +2186,93 @@ select {
   display: none;
 }
 
+/* Tarjeta: una por tema. El título y su línea dicen dónde empieza; el borde, dónde termina. */
 .settings-section {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 13px;
+  min-width: 0;
+  padding: 14px 15px 16px;
+  border-radius: 22px;
+  background: var(--section-bg);
+  box-shadow: inset 0 1px 0 var(--shine), inset 0 0 0 1px var(--section-edge);
+}
+
+.section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .section-title {
-  margin: 2px 0 0;
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--muted);
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  color: var(--ink);
 }
 
-.provider-card {
+/* Los botones sueltos no se estiran a todo el ancho de la tarjeta. */
+.settings-section > .btn,
+.settings-section > .link-btn,
+.settings-section .auth-block > .btn,
+.settings-section .auth-block > .link-btn,
+.setting-group > .btn {
+  align-self: flex-start;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  cursor: pointer;
+}
+
+.toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.toggle-title {
+  line-height: 1.35;
+}
+
+/* Dentro de una tarjeta, una línea separa cada interruptor o subgrupo del anterior. */
+.toggle-row + .toggle-row,
+.setting-group:not(.section-head + .setting-group) {
+  padding-top: 12px;
+  border-top: 1px solid var(--section-edge);
+}
+
+.setting-group,
+.depends,
+.quota-backups {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
-  border-radius: 14px;
-  border: 1px solid var(--card-border);
-  background: var(--input-bg);
+}
+
+.depends {
+  gap: 12px;
+}
+
+.setting-group > p {
+  margin: 0;
+}
+
+.toggle-row:has(input:not(:checked)) + .depends {
+  display: none;
+}
+
+/* Los datos del proveedor elegido van en su misma tarjeta. */
+.provider-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .provider-note {
@@ -1587,7 +2312,7 @@ select {
 .memory-list {
   display: flex;
   flex-direction: column;
-  max-height: 180px;
+  max-height: 260px;
   overflow-y: auto;
   border-radius: 10px;
   border: 1px solid var(--card-border);
@@ -1604,6 +2329,29 @@ select {
 
 .memory-row:last-child {
   border-bottom: 0;
+}
+
+.memory-search {
+  width: 100%;
+}
+
+.memory-project {
+  margin: 0;
+  padding: 6px 10px 4px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--link);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  border-bottom: 1px solid var(--card-border);
+}
+
+.memory-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--link);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .memory-text {
@@ -1639,12 +2387,55 @@ select {
 
 .memory-forget:focus-visible,
 .memory-clear:focus-visible {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 
 .memory-empty {
   padding: 8px 10px;
+}
+
+.diary-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diary-list {
+  max-height: 320px;
+}
+
+.diary-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--card-border);
+}
+
+.diary-row:last-child {
+  border-bottom: 0;
+}
+
+.diary-row strong {
+  flex: 1;
+  font-size: 12.5px;
+}
+
+.diary-head,
+.diary-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.diary-row .memory-text {
+  flex: none;
+}
+
+.diary-input {
+  margin: 4px 0;
+  resize: vertical;
 }
 
 .auth-block {
@@ -1691,8 +2482,8 @@ select {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink);
-  background: rgba(167, 123, 255, 0.22);
-  border: 1px solid rgba(122, 69, 240, 0.4);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
 }
 
 .warn {
@@ -1784,7 +2575,7 @@ select {
 }
 
 .model-toggle:focus-visible {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 
@@ -1932,29 +2723,32 @@ select {
   z-index: 50;
   width: max-content;
   max-width: 260px;
-  padding: 5px 8px;
-  border-radius: 8px;
+  padding: 6px 10px;
+  border-radius: 11px;
   font-size: 11.5px;
-  font-weight: 400;
   line-height: 1.35;
   white-space: normal;
   overflow-wrap: anywhere;
-  color: var(--text, #fff);
-  background: rgba(24, 20, 36, 0.96);
-  border: 1px solid rgba(122, 69, 240, 0.4);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--rim);
+  box-shadow: 0 6px 18px rgba(12, 5, 34, 0.35);
   pointer-events: none;
 }
 
 .chat-name {
-  font-weight: 600;
-  font-size: 15px;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 16.5px;
+  font-weight: 800;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .chat-sub {
   max-width: 100%;
   font-size: 11.5px;
-  font-weight: 400;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1982,6 +2776,14 @@ select {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  :root {
+    transition: none;
+  }
+
+  .crew-card:hover {
+    transform: none;
+  }
+
   .lemo-float,
   .lemo-sprout,
   .lemo-antenna-glow,
@@ -1989,7 +2791,13 @@ select {
   .lemo-think .dot,
   .lemo-gear-spin,
   .mouth-open,
-  .spinner,
+  .spinner::before,
+  .spinner::after,
+  .spinner > i,
+  .stage-open .stage-face,
+  .crew-open .bot-face,
+  .portrait > span:first-child,
+  [data-state]::before,
   .chat-panel.busy .status-dot,
   .chat-panel.busy .screen-preview-dot {
     animation: none !important;
@@ -2015,7 +2823,7 @@ select {
   }
 }
 
-/* ---------- Conversaciones guardadas ---------- */
+/* ---------- Inicio: Lemo, su equipo y las conversaciones ---------- */
 
 .sessions-view {
   display: flex;
@@ -2024,76 +2832,435 @@ select {
   min-height: 0;
 }
 
+.sessions-host {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 1px 0 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sessions-host::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2fbf71;
+}
+
+.sessions-host.is-off::before {
+  background: var(--warn);
+}
+
 .sessions-body {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
   flex: 1;
   min-height: 0;
-  padding: 4px 16px 14px;
 }
 
-.sessions-new {
-  width: 100%;
-}
-
-.sessions-search {
-  font: inherit;
-  padding: 7px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--card-border);
-  background: var(--input-bg);
-  color: var(--ink);
-}
-
-.sessions-search:focus-visible {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
-  outline-offset: 1px;
+/* La barra de abajo flota encima: al final de la lista queda sitio para ella. */
+.sessions-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 9px 12px 74px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 46px), transparent calc(100% - 12px));
+  mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 46px), transparent calc(100% - 12px));
 }
 
 .sessions-list {
-  flex: 1;
-  min-height: 120px;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 4px;
-  border-radius: 10px;
-  border: 1px solid var(--card-border);
-  background: var(--input-bg);
+  gap: 3px;
+}
+
+.sessions-section {
+  margin: 0;
+  padding: 13px 4px 6px;
+  font-size: 14.5px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: var(--ink);
 }
 
 .sessions-empty {
-  padding: 8px 10px;
+  padding: 24px 10px;
+  text-align: center;
 }
 
+/* Lemo en su escenario: de noche siempre, como la pantalla de su cara. */
+.stage-card,
+.portrait {
+  position: relative;
+  overflow: hidden;
+  border-radius: 24px;
+  color: #ffffff;
+  background:
+    radial-gradient(circle, rgba(255, 255, 255, 0.075) 0.9px, transparent 1.2px) 0 0 / 13px 13px,
+    radial-gradient(58% 92% at 82% 78%, color-mix(in srgb, var(--c) 78%, transparent), transparent),
+    linear-gradient(140deg, color-mix(in srgb, var(--c) 46%, #160d30), color-mix(in srgb, var(--c) 18%, #0d0720));
+}
+
+.stage-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stage-open {
+  display: flex;
+  align-items: flex-end;
+  width: 100%;
+  min-height: 126px;
+  padding: 14px 0 0 15px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.stage-text {
+  flex: 1;
+  align-self: center;
+  min-width: 0;
+  padding-bottom: 14px;
+}
+
+.stage-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.stage-head strong {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+}
+
+/* Bocadillo con el pico hacia su cara. */
+.stage-says {
+  position: relative;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  padding: 9px 13px;
+  border-radius: 17px 17px 5px;
+  background: rgba(255, 255, 255, 0.95);
+  color: #1b1430;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.stage-says > span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+.stage-says[data-state] {
+  display: flex;
+  align-items: center;
+}
+
+.stage-says::after {
+  content: "";
+  position: absolute;
+  right: -8px;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  background: radial-gradient(circle at 100% 0, transparent 13px, rgba(255, 255, 255, 0.95) 13.5px);
+}
+
+.stage-says[data-state="asking"] {
+  background: #ffe3a6;
+}
+
+.stage-says[data-state="asking"]::after {
+  background: radial-gradient(circle at 100% 0, transparent 13px, #ffe3a6 13.5px);
+}
+
+.stage-open .stage-face {
+  width: 122px;
+  margin: 0 4px -14px 8px;
+  animation: lemo-bob 3.4s ease-in-out infinite;
+}
+
+.stage-open:hover .stage-face,
+.crew-open:hover .bot-face {
+  animation: nod 0.5s ease;
+}
+
+@keyframes nod {
+  30% {
+    transform: translateY(-4px) rotate(-5deg);
+  }
+  65% {
+    transform: rotate(4deg);
+  }
+}
+
+.stage-card:hover,
+.crew-card:hover {
+  filter: brightness(1.06);
+}
+
+.stage-card .session-tokens {
+  position: absolute;
+  top: 11px;
+  right: 11px;
+  background: rgba(255, 255, 255, 0.15);
+  color: #ffffff;
+}
+
+/* El equipo: una tarjeta del color de cada bot, con su cara. */
+.crew-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 8px;
+}
+
+.crew-grid.is-wide {
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+
+.crew-grid > :is(.crew-hint, .session-usage) {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.crew-card {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  border-radius: 20px;
+  background: linear-gradient(180deg, var(--tile-top), var(--tile-bottom));
+  box-shadow: inset 0 1px 0 var(--shine);
+  transition: transform 0.18s ease, filter 0.18s ease;
+}
+
+.crew-card:hover {
+  transform: translateY(-2px);
+}
+
+.is-wide .crew-card {
+  background:
+    linear-gradient(color-mix(in srgb, var(--paper) 72%, transparent), color-mix(in srgb, var(--paper) 78%, transparent)),
+    linear-gradient(100deg, var(--blend));
+}
+
+@media (prefers-color-scheme: dark) {
+  .is-wide .crew-card {
+    background: linear-gradient(rgba(20, 17, 29, 0.6), rgba(20, 17, 29, 0.74)), linear-gradient(100deg, var(--blend));
+  }
+}
+
+/* La que está abierta. */
+.crew-card:has([aria-current]) {
+  box-shadow: inset 0 0 0 2px var(--tone);
+}
+
+.crew-open {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 11px 9px 10px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.crew-open > .bot-face {
+  align-self: center;
+  width: 56px;
+  margin: 0 0 7px;
+}
+
+.crew-open > .group-faces {
+  margin: 0 0 7px;
+}
+
+.crew-open > .group-faces .bot-face {
+  width: 38px;
+}
+
+.crew-open > .group-faces .bot-face:not(:first-child) {
+  margin-left: -9px;
+}
+
+.crew-name {
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 750;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.crew-says {
+  display: -webkit-box;
+  min-height: 2.6em;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.3;
+  color: color-mix(in srgb, var(--ink) 74%, transparent);
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.is-wide .crew-name {
+  font-size: 14px;
+}
+
+.is-wide .crew-says {
+  display: block;
+  min-height: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.crew-says[data-state] {
+  font-weight: 700;
+  color: var(--tone);
+}
+
+:is(.crew-says, .stage-says)[data-state]:not([data-state="asking"])::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulse 1.1s ease-in-out infinite;
+}
+
+.crew-says[data-state="asking"] {
+  color: var(--warn);
+}
+
+/* Editar y los tokens, al señalarla o con el teclado. */
+.crew-card > :is(.crew-edit, .session-tokens) {
+  position: absolute;
+  top: 6px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.crew-card:is(:hover, :focus-within) > :is(.crew-edit, .session-tokens),
+.crew-card > .session-tokens[aria-expanded="true"] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .crew-card > .crew-edit {
+    opacity: 1;
+  }
+}
+
+.crew-edit {
+  right: 6px;
+  width: 26px;
+  height: 26px;
+  background: var(--card);
+  color: var(--ink);
+}
+
+.crew-edit svg {
+  width: 13px;
+  height: 13px;
+}
+
+.crew-card > .session-tokens {
+  left: 6px;
+  padding: 2px 7px;
+  background: var(--card);
+  font-size: 10px;
+}
+
+.crew-new {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 74px;
+  padding: 10px;
+  border: 1.6px dashed var(--field-line);
+  border-radius: 20px;
+  background: none;
+  color: var(--tone);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.crew-new:hover {
+  background: var(--wash);
+}
+
+.crew-new svg {
+  width: 20px;
+  height: 20px;
+}
+
+:is(.stage-open, .crew-open, .crew-new, .session-open, .session-tokens):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* Las demás conversaciones. */
 .session-row {
   display: flex;
   align-items: center;
   gap: 2px;
-  border-radius: 8px;
-  border-left: 3px solid transparent;
+  border-radius: 17px;
+  transition: background 0.15s ease;
 }
 
-.session-row:hover {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+.session-row:is(:hover, :focus-within) {
+  background: var(--wash);
 }
 
 .session-row.current {
-  border-left-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  background: var(--wash-strong);
 }
 
 .session-open {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 7px 8px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 7px;
   border: 0;
-  border-radius: 8px;
+  border-radius: inherit;
   background: transparent;
   color: var(--ink);
   font: inherit;
@@ -2101,77 +3268,89 @@ select {
   cursor: pointer;
 }
 
-.session-open:focus-visible {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
-  outline-offset: -2px;
+.session-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 35px;
+  height: 35px;
+  border-radius: 13px;
+  background: var(--wash-strong);
+  color: var(--tone);
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.session-icon .bot-face {
+  margin: 0;
+}
+
+.session-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-title,
+.session-meta {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .session-title {
-  display: block;
-  width: 100%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
   font-size: 13.5px;
-  font-weight: 600;
+  font-weight: 650;
 }
 
 .session-meta {
-  display: block;
-  width: 100%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
   font-size: 11.5px;
   color: var(--muted);
 }
 
+.session-row > :is(.session-delete, .session-tokens) {
+  opacity: 0;
+}
+
+.session-row:is(:hover, :focus-within) > :is(.session-delete, .session-tokens),
+.session-row > .session-tokens[aria-expanded="true"] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .session-row > .session-delete {
+    opacity: 1;
+  }
+}
+
 .session-row .session-delete {
-  margin-right: 4px;
+  margin-right: 6px;
 }
 
-/* Fila de conversación con su detalle desplegable de gasto de tokens. */
-.session-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-/* Chip con el total de tokens de una conversación. */
+/* Botón con el total de tokens de una conversación. */
 .session-tokens {
   flex: none;
-  margin-right: 2px;
   padding: 3px 9px;
-  border: 1px solid var(--card-border);
+  border: 0;
   border-radius: 999px;
-  background: transparent;
-  color: var(--muted);
+  background: var(--wash-strong);
+  color: var(--ink);
   font: inherit;
   font-size: 11px;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
 
-.session-tokens:hover {
-  color: var(--ink);
-  border-color: var(--accent);
-}
-
-.session-tokens:focus-visible {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
-  outline-offset: 1px;
-}
-
-/* Detalle desplegado bajo la fila: una línea por proveedor y el total. */
+/* Detalle desplegado: una línea por proveedor y el total. */
 .session-usage {
-  margin: 0 8px 4px 11px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--card-border);
-  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  margin: 0 4px 4px;
+  padding: 9px 12px;
+  border-radius: 15px;
+  background: var(--section-bg);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   font-size: 11.5px;
   color: var(--muted);
 }
@@ -2188,15 +3367,353 @@ select {
 }
 
 .session-usage-total {
-  border-top: 1px solid var(--card-border);
-  padding-top: 4px;
+  border-top: 1px solid var(--section-edge);
+  padding-top: 5px;
   font-weight: 600;
   color: var(--ink);
 }
 
+.sessions-more {
+  align-self: center;
+  margin-top: 8px;
+  padding: 8px 24px;
+}
+
 .sessions-footer {
   display: flex;
-  justify-content: flex-end;
+  justify-content: center;
+  padding-top: 14px;
+}
+
+.sessions-body > .save-status {
+  position: absolute;
+  inset: auto 12px 70px;
+  z-index: 1;
+  margin: 0;
+  padding: 9px 13px;
+  border-radius: 15px;
+  background: var(--card);
+}
+
+/* Barra de abajo: buscar y conversación nueva. */
+.sessions-dock {
+  position: absolute;
+  inset: auto 12px 11px;
+  display: flex;
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid var(--rim);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--card) 84%, transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  backdrop-filter: blur(16px) saturate(1.5);
+}
+
+.sessions-find {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-left: 11px;
+  color: var(--muted);
+}
+
+.sessions-find svg {
+  width: 17px;
+  height: 17px;
+}
+
+.sessions-search {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+}
+
+.sessions-search::placeholder {
+  color: var(--muted);
+}
+
+.sessions-dock:has(.sessions-search:focus-visible) {
+  border-color: var(--tone);
+}
+
+.sessions-new {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 17px 8px 12px;
+}
+
+.sessions-new svg {
+  width: 17px;
+  height: 17px;
+}
+
+/* ---------- Caras y fichas de los bots ---------- */
+
+.bot-dot {
+  display: inline-block;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  margin-right: 6px;
+  border-radius: 50%;
+}
+
+.bot-face {
+  display: inline-block;
+  flex: none;
+  width: 24px;
+  margin-right: 7px;
+  vertical-align: -5px;
+}
+
+.mini-face {
+  display: block;
+  width: 100%;
+}
+
+.group-faces {
+  display: inline-flex;
+  margin-right: 7px;
+}
+
+.group-faces .bot-face {
+  width: 22px;
+  margin: 0;
+}
+
+.group-faces .bot-face:not(:first-child) {
+  margin-left: -7px;
+}
+
+/* Cómo queda el bot (o el grupo) mientras se edita. */
+.portrait {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  padding: 14px 16px 12px;
+  background:
+    radial-gradient(circle, rgba(255, 255, 255, 0.075) 0.9px, transparent 1.2px) 0 0 / 13px 13px,
+    radial-gradient(62% 90% at 50% 50%, color-mix(in srgb, var(--c) 80%, transparent), transparent),
+    linear-gradient(140deg, color-mix(in srgb, var(--c) 46%, #160d30), color-mix(in srgb, var(--c) 18%, #0d0720));
+}
+
+.portrait[style*="--blend"] {
+  background:
+    radial-gradient(circle, rgba(255, 255, 255, 0.075) 0.9px, transparent 1.2px) 0 0 / 13px 13px,
+    linear-gradient(rgba(16, 9, 36, 0.42), rgba(16, 9, 36, 0.58)),
+    linear-gradient(100deg, var(--blend));
+}
+
+.portrait > span:first-child {
+  width: 92px;
+  animation: lemo-bob 3.4s ease-in-out infinite;
+}
+
+.portrait > .group-faces:first-child {
+  justify-content: center;
+  width: auto;
+  min-height: 46px;
+  margin: 0;
+}
+
+.portrait > .group-faces .bot-face {
+  width: 54px;
+}
+
+.portrait > .group-faces .bot-face:not(:first-child) {
+  margin-left: -12px;
+}
+
+.portrait strong {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.bot-faces {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(50px, 1fr));
+  gap: 4px;
+}
+
+.bot-face-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 7px 2px 5px;
+  border-radius: 15px;
+  cursor: pointer;
+}
+
+.bot-face-option > span:not(.bot-face-name) {
+  width: 40px;
+}
+
+.bot-face-option input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.bot-face-option:hover {
+  background: var(--wash);
+}
+
+.bot-face-option:has(:checked) {
+  background: var(--wash-strong);
+  box-shadow: inset 0 0 0 2px var(--tone);
+}
+
+.bot-face-option:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.bot-face-name {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.group-members {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.group-member {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 10px 6px 7px;
+  border-radius: 15px;
+  cursor: pointer;
+}
+
+.group-member:hover {
+  background: var(--wash);
+}
+
+.group-member:has(:checked) {
+  background: var(--wash-strong);
+}
+
+.group-member:has(:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.group-member input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--tone);
+}
+
+.group-member .bot-face {
+  width: 32px;
+  margin: 0;
+}
+
+.group-member-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.group-member-order {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tone);
+}
+
+.bot-form-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 14px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 12px 14px;
+}
+
+.bot-form textarea {
+  resize: vertical;
+}
+
+.bot-form > .save-status {
+  margin: 0;
+  padding: 4px 16px;
+}
+
+.bot-colors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bot-color {
+  display: flex;
+  padding: 3px;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.bot-color input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.bot-color .bot-dot {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.bot-color:has(:checked) {
+  border-color: var(--tone);
+}
+
+.bot-color:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+/* Guardar, siempre a la vista. */
+.bot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  flex: none;
+  gap: 8px 10px;
+  padding: 9px 12px 12px;
+  border-top: 1px solid var(--section-edge);
+}
+
+.bot-actions .link-btn.danger {
+  margin-left: auto;
+  white-space: normal;
+  text-align: right;
 }
 
 /* ---------- Voz: dictado y llamadas ---------- */
@@ -2233,8 +3750,8 @@ select {
 
 /* Dictando: anillo que pulsa y crece con el nivel del micrófono (--level, de 0 a 1). */
 .mic-btn.is-recording {
-  background: var(--accent);
-  color: #0f1b2a;
+  background: var(--accent-grad);
+  color: var(--on-fill);
   transform: scale(calc(1 + var(--level, 0) * 0.18));
   transition: transform 0.08s linear, background 0.15s ease;
   animation: mic-ring 1.4s ease-out infinite;
@@ -2242,11 +3759,11 @@ select {
 
 @keyframes mic-ring {
   0% {
-    box-shadow: 0 0 0 0 rgba(167, 123, 255, 0.55);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
   }
   70%,
   100% {
-    box-shadow: 0 0 0 10px rgba(167, 123, 255, 0);
+    box-shadow: 0 0 0 10px transparent;
   }
 }
 
@@ -2272,11 +3789,10 @@ select {
   align-items: center;
   gap: 8px;
   margin: 0 12px 6px;
-  padding: 7px 10px;
-  border-radius: 12px;
+  padding: 7px 8px 7px 13px;
+  border-radius: 18px;
   font-size: 12.5px;
   background: color-mix(in srgb, var(--accent) 14%, transparent);
-  border: 1px solid rgba(122, 69, 240, 0.35);
 }
 
 /* Pantalla que controla Lemo: tira de una línea fijada encima de la conversación. La imagen grande
@@ -2287,11 +3803,10 @@ select {
   align-items: center;
   gap: 10px;
   margin: 0 12px 6px;
-  padding: 6px 6px 6px 6px;
+  padding: 6px;
   min-width: 0;
-  border-radius: 12px;
-  background: var(--input-bg);
-  border: 1px solid var(--card-border);
+  border-radius: 18px;
+  background: var(--wash);
 }
 
 .screen-preview-thumb {
@@ -2396,11 +3911,10 @@ select {
   align-items: center;
   gap: 8px;
   margin: 0 12px 6px;
-  padding: 6px 10px;
-  border-radius: 12px;
+  padding: 7px 8px 7px 13px;
+  border-radius: 18px;
   font-size: 12.5px;
   background: color-mix(in srgb, var(--accent) 10%, transparent);
-  border: 1px solid rgba(122, 69, 240, 0.25);
 }
 
 .speech-text {
@@ -2473,6 +3987,34 @@ select {
   font-style: normal;
 }
 
+/* Recuerdos que Lemo guardó por su cuenta. */
+.memory-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 12px;
+  text-align: left;
+  font-style: normal;
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+}
+
+.memory-card-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.memory-card ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.memory-card li {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 /* Ajustes: motor de reconocimiento como tarjetas con radio. */
 .stt-options {
   display: flex;
@@ -2496,7 +4038,7 @@ select {
 }
 
 .stt-card:focus-within {
-  outline: 2px solid rgba(122, 69, 240, 0.75);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 
@@ -2609,7 +4151,7 @@ select {
 }
 
 .host-dot.online {
-  background: var(--accent-deep);
+  background: #2fbf71;
 }
 
 .host-dot.offline {
@@ -2630,7 +4172,7 @@ select {
   overflow-wrap: anywhere;
 }
 
-/* Ajustes > Memoria > Cerebro en el portátil y Móvil (Lemo Host). */
+/* Ajustes > IA > Portátil y Dispositivos > Móvil (Lemo Host). */
 .brain-status {
   margin: 0;
   color: var(--ink);
@@ -2729,6 +4271,18 @@ select {
   margin-top: 4px;
 }
 
+/* Preparar la placa táctil para usarla sin cable. */
+.wireless-setup {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.wireless-setup > .btn {
+  align-self: flex-start;
+}
+
 .pair-expired {
   margin: 0;
   font-size: 14px;
@@ -2736,16 +4290,51 @@ select {
   color: var(--warn);
 }
 
+/* Programas y reglas de la placa ESP32. */
+.board-list,
+.board-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.board-list {
+  gap: 0;
+}
+
+.board-item {
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+
+.board-item + .board-item {
+  border-top: 1px solid var(--section-edge);
+}
+
+.board-item > p {
+  margin: 0;
+}
+
+.board-name {
+  font-weight: 600;
+}
+
+.board-error {
+  font-size: 13px;
+  color: var(--danger);
+}
+
+.board-item .auth-actions {
+  margin-top: 4px;
+  gap: 8px;
+}
+
 /* Línea bajo el título de Conversaciones: dónde viven. */
 .sessions-host {
   margin: 0 0 4px;
 }
 
-/* Escritorio remoto (Ajustes → General → Pantalla): ruta de TigerVNC y botones. */
-.vnc-block {
-  padding-left: 24px;
-}
-
+/* Escritorio remoto (Ajustes → Dispositivos): ruta de TigerVNC. */
 .vnc-path {
   margin: 0;
   font-size: 12.5px;
@@ -2790,6 +4379,12 @@ select {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.tasks-intro {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .tasks-intro p {
@@ -2840,10 +4435,10 @@ select {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 10px 12px;
-  border: 1px solid var(--card-border);
-  border-radius: 12px;
-  background: var(--input-bg);
+  padding: 13px 14px 12px;
+  border-radius: 22px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--c) 17%, var(--section-bg)), var(--section-bg));
+  box-shadow: inset 0 1px 0 var(--shine), inset 0 0 0 1px var(--section-edge);
 }
 
 .task-card.is-off .task-title,
@@ -2855,6 +4450,11 @@ select {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.task-head .bot-face {
+  width: 34px;
+  margin: 0;
 }
 
 .task-title {
@@ -2882,8 +4482,26 @@ select {
   font-weight: 600;
 }
 
+.task-next.is-bad,
 .task-last.is-bad {
   color: var(--warn);
+}
+
+.task-owner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.task-owner .bot-face {
+  margin: 0;
+}
+
+.settings-form .task-owner select {
+  width: auto;
+  max-width: 60%;
+  padding: 2px 6px;
+  font-size: 12.5px;
 }
 
 .task-actions {
@@ -2996,7 +4614,7 @@ select {
 
 @keyframes run-pulse {
   50% {
-    box-shadow: 0 0 0 4px rgba(167, 123, 255, 0.25);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 25%, transparent);
   }
 }
 
@@ -3225,7 +4843,7 @@ select {
   position: absolute;
   inset: 0;
   border-radius: 999px;
-  background: var(--card-border);
+  background: color-mix(in srgb, var(--muted) 45%, transparent);
   transition: background 0.15s ease;
   pointer-events: none;
 }
@@ -3260,258 +4878,24 @@ select {
   opacity: 0.5;
 }
 
-/* ======================================================================================
-   Cristal líquido morado. Va al final para ganar a las reglas de arriba con la misma
-   especificidad: variables de color, paneles translúcidos con brillos de aurora dentro, canto
-   de vidrio (brillo arriba, reflejo abajo) y acentos en degradado violeta → orquídea.
-   ====================================================================================== */
-
+/* ---------- Caja de escribir de cristal líquido (liquid.ts) ----------
+   La caja y el botón forman una gota que dobla los mensajes. Los mensajes pasan por debajo de ella
+   cuando no hay estado ni permisos a la vista. */
 :root {
-  --accent: #8b5cff;
-  --accent-deep: #7a45f0;
-  --accent-2: #c04ceb;
-  --accent-grad: linear-gradient(135deg, #8b5cff 0%, #b04cf0 100%);
-  --ink: #1e1335;
-  --muted: #6a5c86;
-  --link: #7a45f0;
-  --card: rgba(255, 255, 255, 0.78);
-  --card-border: rgba(122, 69, 240, 0.16);
-  --glass-top: rgba(255, 255, 255, 0.84);
-  --glass-bottom: rgba(243, 234, 255, 0.8);
-  --glass-glow-a: rgba(183, 148, 255, 0.38);
-  --glass-glow-b: rgba(242, 166, 255, 0.28);
-  --glass-edge: rgba(255, 255, 255, 0.95);
-  --glass-tail-top: #fbf8ff;
-  --glass-tail-bottom: #f1e6ff;
-  --glass-edge-low: rgba(183, 155, 255, 0.35);
-  --user-bubble: var(--accent-grad);
-  --lemo-bubble: rgba(255, 255, 255, 0.62);
-  --lemo-bubble-border: rgba(255, 255, 255, 0.9);
-  --input-bg: rgba(255, 255, 255, 0.6);
+  --lens-tint-top: color-mix(in srgb, var(--c) 6%, rgba(255, 255, 255, 0.62));
+  --lens-tint-bottom: color-mix(in srgb, var(--c) 8%, rgba(255, 255, 255, 0.74));
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --accent: #a77bff;
-    --accent-deep: #8b5cff;
-    --accent-2: #d86bff;
-    --ink: #f2ecff;
-    --muted: #b6aad4;
-    --link: #c9adff;
-    --card: rgba(30, 18, 58, 0.86);
-    --card-border: rgba(214, 190, 255, 0.16);
-    --glass-top: rgba(52, 30, 100, 0.84);
-    --glass-bottom: rgba(20, 11, 42, 0.9);
-    --glass-glow-a: rgba(139, 92, 255, 0.42);
-    --glass-glow-b: rgba(216, 107, 255, 0.24);
-    --glass-edge: rgba(255, 255, 255, 0.34);
-    --glass-tail-top: #3a2470;
-    --glass-tail-bottom: #2c1650;
-    --glass-edge-low: rgba(217, 194, 255, 0.14);
-    --lemo-bubble: rgba(255, 255, 255, 0.075);
-    --lemo-bubble-border: rgba(255, 255, 255, 0.12);
-    --input-bg: rgba(10, 4, 26, 0.34);
-  }
-}
-
-/* Panel: vidrio con dos brillos de aurora dentro y un canto que brilla arriba. */
-.chat-panel {
-  border-radius: 22px;
-  background: none;
-  isolation: isolate;
-  border: 1px solid var(--glass-edge-low);
-  /* Los brillos quedan dentro: una sombra exterior se cortaría en la forma nativa de la ventana. */
-  box-shadow:
-    inset 0 1px 0 var(--glass-edge),
-    inset 0 -1px 0 var(--glass-edge-low),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.04);
-}
-
-/* Veta de luz en el tercio de arriba del panel. */
-.chat-panel::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  pointer-events: none;
-  /* El desenfoque del fondo va en su propia capa con recorte redondeado: así las esquinas no
-     enseñan puntas cuadradas sobre la ventana transparente. */
-  clip-path: inset(0 round 22px);
-  -webkit-backdrop-filter: blur(26px) saturate(1.7);
-  backdrop-filter: blur(26px) saturate(1.7);
-}
-
-/* El degradado de cristal va encima del desenfoque (si no, el desenfoque también lo saturaría). */
-.chat-panel::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  pointer-events: none;
-  background:
-    radial-gradient(90% 60% at 100% 100%, var(--glass-glow-b), transparent 60%),
-    linear-gradient(165deg, var(--glass-top), var(--glass-bottom));
-}
-
-.chat-panel > * {
-  position: relative;
-}
-
-.chat-panel > .chat-tail {
-  position: absolute;
-}
-
-.chat-tail {
-  background: var(--glass-tail-bottom);
-  border-color: var(--glass-edge-low);
-}
-
-.chat-panel.below .chat-tail {
-  background: var(--glass-tail-top);
-  border-color: var(--glass-edge);
-}
-
-.status-dot {
-  background: var(--accent-grad);
-  box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.28), 0 0 10px rgba(192, 76, 235, 0.6);
-}
-
-.icon-btn:hover {
-  background: rgba(167, 123, 255, 0.18);
-}
-
-/* Burbujas: la tuya en degradado con canto de vidrio; la de Lemo, cristal claro. */
-.msg-body {
-  border-radius: 16px;
-}
-
-.msg-user .msg-body {
-  background: var(--accent-grad);
-  color: #fff;
-  border-bottom-right-radius: 6px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(122, 69, 240, 0.28);
-}
-
-.msg-user .msg-body code {
-  background: rgba(255, 255, 255, 0.2);
-}
-
-.msg-lemo .msg-body {
-  background: var(--lemo-bubble);
-  border: 1px solid var(--lemo-bubble-border);
-  border-bottom-left-radius: 6px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-}
-
-.spinner {
-  border-color: rgba(167, 123, 255, 0.25);
-  border-top-color: var(--accent);
-}
-
-/* Caja de escribir: cristal hundido; enviar, botón de vidrio en degradado. */
-.input-row {
-  border-top: 1px solid var(--glass-edge-low);
-}
-
-.input {
-  border-radius: 16px;
-  background: var(--input-bg);
-  border: 1px solid var(--glass-edge-low);
-  box-shadow: inset 0 1px 2px rgba(20, 6, 50, 0.18);
-}
-
-.input:focus {
-  border-color: rgba(167, 123, 255, 0.7);
-  box-shadow: inset 0 1px 2px rgba(20, 6, 50, 0.18), 0 0 0 3px rgba(167, 123, 255, 0.22);
-}
-
-.send-btn {
-  background: var(--accent-grad);
-  color: #fff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
-}
-
-.send-btn:hover {
-  background: linear-gradient(135deg, #9b70ff 0%, #c25cf5 100%);
-}
-
-.btn {
-  border-radius: 12px;
-  border-color: var(--glass-edge-low);
-  background: rgba(255, 255, 255, 0.06);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
-}
-
-.btn-primary {
-  background: var(--accent-grad);
-  border-color: transparent;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(139, 92, 255, 0.35);
-}
-
-.btn-primary:hover {
-  background: linear-gradient(135deg, #9b70ff 0%, #c25cf5 100%);
-}
-
-.btn-ghost:hover {
-  background: rgba(167, 123, 255, 0.16);
-}
-
-/* Permisos: cristal teñido de violeta; las peticiones de ayuda, de orquídea. */
-.approval {
-  border-radius: 16px;
-  background: linear-gradient(160deg, rgba(167, 123, 255, 0.2), rgba(167, 123, 255, 0.08));
-  border: 1px solid rgba(167, 123, 255, 0.38);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
-}
-
-.approval.is-handoff {
-  background: linear-gradient(160deg, rgba(216, 107, 255, 0.24), rgba(216, 107, 255, 0.08));
-  border-color: rgba(216, 107, 255, 0.45);
-}
-
-.file-card {
-  border-radius: 14px;
-  border-color: var(--glass-edge-low);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
-}
-
-.settings-tabs {
-  border-radius: 14px;
-  border-color: var(--glass-edge-low);
-  box-shadow: inset 0 1px 2px rgba(20, 6, 50, 0.16);
-}
-
-.settings-tab {
-  border-radius: 10px;
-}
-
-.settings-tab.active {
-  background: var(--accent-grad);
-  color: #fff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 2px 8px rgba(139, 92, 255, 0.35);
-}
-
-/* Cristal líquido (liquid.ts): la caja de escribir y el botón forman una gota que dobla los
-   mensajes. Los mensajes pasan por debajo de ella cuando no hay estado ni permisos a la vista. */
-:root {
-  --lens-tint-top: rgba(255, 255, 255, 0.55);
-  --lens-tint-bottom: rgba(246, 238, 255, 0.66);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --lens-tint-top: rgba(44, 26, 86, 0.5);
-    --lens-tint-bottom: rgba(22, 12, 46, 0.62);
+    --lens-tint-top: color-mix(in srgb, var(--c) 14%, rgba(24, 18, 40, 0.5));
+    --lens-tint-bottom: color-mix(in srgb, var(--c) 7%, rgba(14, 10, 26, 0.68));
   }
 }
 
 .input-row.liquid {
   position: relative;
   z-index: 1;
-  border-top: 0;
-  gap: 6px;
 }
 
 .liquid-lens {
@@ -3540,19 +4924,24 @@ select {
 }
 
 .input-row.liquid .mic-btn:hover {
-  background: rgba(167, 123, 255, 0.2);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
-/* Dictando: el fondo morado vuelve para que el icono oscuro se vea sobre el cristal. */
+/* Dictando: el fondo de color vuelve para que el icono se vea sobre el cristal. */
 .input-row.liquid .mic-btn.is-recording {
-  background: var(--accent);
+  background: var(--accent-grad);
 }
 
-.chat-main:not(.is-camera):has(> .input-row.liquid):not(:has(> .attach-tray:not([hidden]))) > .chat-content:not(:has(> :is(.status-line, .speech-bar, .approval, .secure-forms, .context-panel):not([hidden]))) {
+.chat-main:not(.is-camera):has(> .input-row.liquid):not(:has(> .attach-tray:not([hidden]))) > .chat-content:not(:has(> :is(.status-line, .speech-bar, .errands-bar, .approval, .secure-forms, .context-panel):not([hidden]))) {
   margin-bottom: -52px;
 
   & > .messages {
     padding-bottom: 60px;
+  }
+
+  /* La barra de desplazamiento acaba donde empieza la caja. */
+  & > .messages::-webkit-scrollbar-track {
+    margin-bottom: 56px;
   }
 
   & > .messages:has(> .msg:last-child .msg-attachments) {
@@ -3879,8 +5268,8 @@ select {
   margin: 0 10px 6px;
   padding: 10px 12px;
   border-radius: 16px;
-  background: linear-gradient(160deg, rgba(167, 123, 255, 0.16), rgba(167, 123, 255, 0.06));
-  border: 1px solid rgba(167, 123, 255, 0.32);
+  background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 16%, transparent), color-mix(in srgb, var(--accent) 6%, transparent));
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
   color: var(--ink);
   font-size: 12px;
@@ -3922,7 +5311,7 @@ select {
 }
 
 .context-close:hover {
-  background: rgba(167, 123, 255, 0.2);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
   color: var(--ink);
 }
 
@@ -3996,7 +5385,7 @@ select {
   font-size: 12px;
   padding: 3px 8px;
   border-radius: 8px;
-  border: 1px solid rgba(167, 123, 255, 0.4);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
   background: var(--input-bg);
   color: var(--ink);
 }
@@ -4008,8 +5397,8 @@ select {
 
 @media (prefers-color-scheme: dark) {
   .context-limit-select option {
-    background-color: #1d222b;
-    color: #e8f0fa;
+    background-color: #1c1828;
+    color: #f4f1fb;
   }
 }
 
@@ -4038,7 +5427,7 @@ select {
 }
 
 .input-row .attach-btn.is-open {
-  background: rgba(167, 123, 255, 0.24);
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
 .chat-main {
@@ -4058,7 +5447,7 @@ select {
   border-radius: 14px;
   background: #ffffff;
   color: #0f1b2a;
-  border: 1px solid rgba(122, 69, 240, 0.3);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   box-shadow: 0 10px 28px rgba(20, 6, 50, 0.28);
   animation: attach-menu-in 0.14s ease-out;
 }
@@ -4090,6 +5479,26 @@ select {
   outline: none;
 }
 
+.mentions {
+  left: 12px;
+  right: auto;
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.mentions[hidden] {
+  display: none;
+}
+
+.mention {
+  gap: 0;
+  padding: 6px 10px;
+}
+
+.mention[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
 .attach-menu-icon {
   flex: none;
   display: grid;
@@ -4097,7 +5506,7 @@ select {
   width: 30px;
   height: 30px;
   border-radius: 50%;
-  background: rgba(139, 92, 255, 0.14);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: #6b3fe0;
 }
 
@@ -4126,7 +5535,7 @@ select {
   .attach-menu {
     background: #1d1830;
     color: #ece6ff;
-    border-color: rgba(167, 123, 255, 0.35);
+    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
   }
 
@@ -4136,7 +5545,7 @@ select {
   }
 
   .attach-menu-icon {
-    background: rgba(167, 123, 255, 0.2);
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
     color: #c9b2ff;
   }
 }
@@ -4169,7 +5578,7 @@ select {
   overflow: hidden;
   border-radius: 16px;
   background: #0d0a18;
-  border: 1px solid rgba(167, 123, 255, 0.35);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 .camera-video,
@@ -4194,7 +5603,7 @@ select {
 
 @keyframes camera-watch {
   50% {
-    box-shadow: 0 0 0 3px rgba(167, 123, 255, 0.45);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent);
   }
 }
 
@@ -4306,7 +5715,7 @@ select {
   border-radius: 50%;
   border: 4px solid rgba(255, 255, 255, 0.9);
   background: var(--accent-grad);
-  box-shadow: 0 0 0 2px rgba(122, 69, 240, 0.55), 0 6px 16px rgba(20, 6, 50, 0.3);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent), 0 6px 16px rgba(20, 6, 50, 0.3);
   cursor: pointer;
   transition: transform 0.1s ease;
 }
@@ -4480,5 +5889,154 @@ select {
   user-select: none;
 }
 
-/* Conexiones del portátil, dentro de la pestaña IA */
-.brain-subtitle { display: block; margin: 12px 0 4px; font-size: 12px; }
+/* ---------- Imágenes y vídeos compartidos ---------- */
+.shared-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.media {
+  margin: 0;
+  max-width: 100%;
+}
+
+.media-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--input-bg);
+  border: 1px solid var(--card-border);
+}
+
+.media-zoom,
+.lightbox-zoom {
+  display: flex;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
+.media-zoom {
+  width: 100%;
+  height: 100%;
+}
+
+.media-image,
+.media-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.media-video {
+  background: #000;
+}
+
+.media-zoom:focus-visible,
+.media-play:focus-visible,
+.lightbox-zoom:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.media-wait {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.media-play {
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent-deep);
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.media-caption {
+  margin-top: 3px;
+  max-width: 320px;
+  font-size: 12.5px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.lightbox {
+  width: calc(100vw - 12px);
+  height: calc(100vh - 12px);
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 14px;
+  /* Opaco: el tema es translúcido y se vería el chat detrás de la imagen. */
+  background: linear-gradient(var(--glass-tail-top), var(--glass-tail-bottom));
+  color: var(--ink);
+  border: 1px solid var(--card-border);
+}
+
+.lightbox[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.lightbox::backdrop {
+  background: transparent;
+}
+
+.lightbox-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+}
+
+.lightbox-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+}
+
+.lightbox-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.lightbox-zoom {
+  width: 100%;
+  height: 100%;
+}
+
+.lightbox-zoom img {
+  width: 100%;
+  height: 100%;
+  object-fit: scale-down;
+}
+
+.lightbox-scroll.actual .lightbox-zoom {
+  width: max-content;
+  height: max-content;
+  cursor: grab;
+}
+
+.lightbox-scroll.dragging .lightbox-zoom {
+  cursor: grabbing;
+}
+
+.lightbox-scroll.actual .lightbox-zoom img {
+  width: auto;
+  height: auto;
+  max-width: none;
+}

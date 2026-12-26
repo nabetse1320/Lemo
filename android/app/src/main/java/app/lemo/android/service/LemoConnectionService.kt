@@ -28,10 +28,12 @@ import kotlinx.coroutines.launch
 /**
  * Mantiene la conexión de eventos con el portátil con la app cerrada, para recibir avisos.
  * Mientras vive, el repositorio mantiene el flujo SSE (ver LemoRepository.setServiceActive).
- * Se detiene solo si el usuario lo desactiva o si se desempareja el móvil.
+ * Solo hace falta si los avisos no pueden llegar por FCM (ver push/AlertsRoute.kt). Se detiene cuando
+ * pasan a llegar por FCM, si el usuario los desactiva o si se desempareja el móvil.
  */
 class LemoConnectionService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    /** En el hilo principal, como onDestroy: así ninguna actualización vuelve a poner el aviso fijo después de quitarlo. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var repo: LemoRepository
 
     override fun onCreate() {
@@ -71,6 +73,8 @@ class LemoConnectionService : Service() {
     override fun onDestroy() {
         scope.cancel()
         repo.setServiceActive(false)
+        // Al parar justo tras actualizarlo, Android puede dejar el aviso fijo en la barra.
+        NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID)
         super.onDestroy()
     }
 
@@ -87,6 +91,7 @@ class LemoConnectionService : Service() {
         return when (link) {
             LinkState.Live -> "Conectado a $host · recibirás los avisos"
             is LinkState.Retrying -> "Reconectando…"
+            LinkState.NoNetwork -> "Sin conexión a internet · esperando a que vuelva"
             else -> "Conectando…"
         }
     }

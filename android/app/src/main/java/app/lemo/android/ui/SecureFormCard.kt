@@ -51,6 +51,8 @@ private const val VALUE_MAX = 512
 fun SecureFormCard(
     form: PendingSecureForm,
     onSubmit: (id: String, values: Map<String, String>?) -> Unit,
+    /** Quién lo pide, si no es esta conversación. */
+    errand: String? = null,
 ) {
     val values = remember(form.id) { mutableStateMapOf<String, String>() }
     var reveal by remember(form.id) { mutableStateOf(setOf<String>()) }
@@ -80,6 +82,7 @@ fun SecureFormCard(
                 Spacer(Modifier.width(10.dp))
                 Text("Formulario seguro", style = MaterialTheme.typography.labelLarge, color = accent)
             }
+            if (errand != null) ErrandOrigin(errand)
             Spacer(Modifier.height(10.dp))
             Text(form.title, style = MaterialTheme.typography.titleMedium)
             val about = listOfNotNull(

@@ -12,6 +12,7 @@
 // instalador que, sin avisar, haga computer use con PowerShell.
 //
 // También compila whisper.cpp con Vulkan (scripts/build-whisper.mjs) y comprueba que el exe arranca.
+// Y prepara el motor de las voces de Lemo (scripts/prepare-tts.mjs).
 //
 // Lemo instalado busca las versiones nuevas en esta misma carpeta release/ (queda grabada en su
 // package.json como lemoUpdateDir), así que tras cada cambio basta con ejecutar este script.
@@ -22,6 +23,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildWhisper, whisperExe } from "./build-whisper.mjs";
+import { prepareTts, TTS_DATA_DIR, TTS_ENGINE_DIR, TTS_ENGINE_FILES } from "./prepare-tts.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const releaseDir = path.join(root, "release");
@@ -113,6 +115,13 @@ if (WHISPER) {
   console.warn("\nAviso: --sin-whisper, el dictado con Whisper usará transformers.js.");
 }
 
+// 0c. Motor de las voces de Lemo (sherpa-onnx y los datos de pronunciación de espeak-ng)
+try {
+  await prepareTts();
+} catch (err) {
+  fail(`No pude preparar las voces de Lemo: ${err instanceof Error ? err.message : err}`);
+}
+
 // 1. Versión
 const pkgPath = path.join(root, "package.json");
 const pkg = readJson(pkgPath);
@@ -161,6 +170,8 @@ await build({
       // Helper nativo de computer use, compilado en el paso 0; sin él Lemo usa los .ps1.
       ...(NATIVE ? [{ from: "native/input-host/target/release", to: ".", filter: ["lemo-input.exe"] }] : []),
       ...(WHISPER ? [{ from: "native/whisper/build", to: ".", filter: ["lemo-whisper.exe"] }] : []),
+      { from: TTS_ENGINE_DIR, to: "tts", filter: TTS_ENGINE_FILES },
+      { from: TTS_DATA_DIR, to: "tts/espeak-ng-data" },
     ],
     // Electron ya descargado por npm: no se vuelve a bajar.
     electronDist: path.join(root, "node_modules", "electron", "dist"),
@@ -190,6 +201,12 @@ if (WHISPER && !existsSync(path.join(releaseDir, "win-unpacked", "resources", "l
 }
 if (NATIVE && !existsSync(path.join(releaseDir, "win-unpacked", "resources", "lemo-input.exe"))) {
   fail("El instalador se generó sin lemo-input.exe (release/win-unpacked/resources). No se publica el manifiesto.");
+}
+
+for (const file of [...TTS_ENGINE_FILES, "espeak-ng-data/phontab"]) {
+  if (!existsSync(path.join(releaseDir, "win-unpacked", "resources", "tts", file))) {
+    fail(`El instalador se generó sin tts/${file} (voces de Lemo). No se publica el manifiesto.`);
+  }
 }
 
 // 4. Manifiesto (se escribe al final y de golpe: Lemo nunca ve uno a medias)

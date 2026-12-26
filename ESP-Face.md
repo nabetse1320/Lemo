@@ -1,5 +1,7 @@
 # Lemo para Windows y ESP-Face
 
+Esta guía es de la placa con pantalla (ESP32-D0WD de 4 MB). La placa solo táctil (ESP32-S3-N16R8; USB, Bluetooth o Wi-Fi) está en [README.md](README.md#sensor-táctil-esp32) y lleva otro firmware: no los intercambies.
+
 ## Elegir conexión en Lemo 0.1.49
 
 En **Ajustes → General → ESP-Face** selecciona **Wi-Fi** o **Bluetooth**. El método cambia al instante, queda guardado y muestra solo sus opciones. La clave local es común. Al cambiar se cierra el enlace anterior, se detiene el dictado iniciado por el sensor y se descartan respuestas pendientes. La selección no cambia automáticamente si se pierde la conexión. El ESP32 admite un solo enlace autenticado de Lemo a la vez. La transición puede tardar unos segundos mientras vence la sesión anterior y Windows busca la placa.

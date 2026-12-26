@@ -43,6 +43,24 @@ class SecureStore(context: Context) {
         }
     }
 
+    /** Cifra un archivo (ver HistoryCache) con la misma clave: [largo del IV][IV][cifrado], IV nuevo cada vez. */
+    fun seal(plain: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        val iv = cipher.iv
+        return byteArrayOf(iv.size.toByte()) + iv + cipher.doFinal(plain)
+    }
+
+    /** null si está dañado o no se puede descifrar. */
+    fun open(sealed: ByteArray): ByteArray? = try {
+        val ivSize = sealed[0].toInt()
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(GCM_TAG_BITS, sealed, 1, ivSize))
+        cipher.doFinal(sealed, 1 + ivSize, sealed.size - 1 - ivSize)
+    } catch (e: Exception) {
+        null
+    }
+
     fun remove(key: String) {
         prefs.edit().remove(key).apply()
     }

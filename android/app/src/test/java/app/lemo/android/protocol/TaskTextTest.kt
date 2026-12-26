@@ -106,4 +106,38 @@ class TaskTextTest {
             clear()
             set(year, month, day, hour, minute)
         }.timeInMillis
+
+    // ---------- Vigilancias: mismos textos que src/shared/watch-text.ts ----------
+
+    private fun watch(kind: String, target: String, event: String? = null, text: String? = null) =
+        TaskSchedule(kind = "watch", watch = kind, target = target, event = event, text = text, minutes = 15).describe()
+
+    @Test
+    fun vigilancias() {
+        assertEquals("Cuando cambie tienda.com/zapatos", watch("web", "https://www.tienda.com/zapatos?ref=1", "changes"))
+        assertEquals("Cuando cambie «Precio» en tienda.com", watch("web", "https://tienda.com/", "changes", "Precio"))
+        assertEquals("Cuando deje de funcionar zumbi.co", watch("web", "https://zumbi.co/", "down"))
+        assertEquals("Cuando aparezca «Disponible» en a.co/x", watch("web", "https://a.co/x", "appears", "Disponible"))
+        assertEquals("Cuando llegue un archivo «*.pdf» a Descargas", watch("folder", "/home/ana/Descargas", "appears", "*.pdf"))
+        assertEquals("Cuando salga «ERROR» en app.log", watch("file", "/var/log/app.log", "appears", "ERROR"))
+        assertEquals("Cuando termine el proceso 321", watch("process", "321", "disappears"))
+        assertEquals("cada 15 min", TaskSchedule(kind = "watch", minutes = 15).describeEvery())
+    }
+
+    @Test
+    fun unaVigilanciaDesconocidaNoRompeLaLista() {
+        assertEquals("Horario no reconocido", watch("luna", "llena"))
+        assertEquals("Horario no reconocido", TaskSchedule(kind = "watch").describe())
+    }
+
+    @Test
+    fun leeUnaVigilanciaDelPortatil() {
+        val task = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }.decodeFromString(
+            ScheduledTask.serializer(),
+            """{"id":"a","title":"Web","prompt":"","schedule":{"kind":"watch","watch":"web","target":"https://a.co/","when":"down","minutes":5,"once":false},
+               "notify":"auto","enabled":true,"nextRunAt":5,"watch":{"checkedAt":3,"error":"El portátil no tiene internet."}}""",
+        )
+        assertEquals("Cuando deje de funcionar a.co", task.schedule.describe())
+        assertEquals("El portátil no tiene internet.", task.watch?.error)
+    }
 }

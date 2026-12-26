@@ -2,12 +2,13 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { app } from "electron";
-import type { DesktopResult } from "../agent/work";
+import type { DesktopResult, FieldWrite } from "../agent/work";
 
 /**
  * Controles con nombre de la ventana en primer plano (UI Automation). Con el helper nativo compilado usa un
  * proceso persistente `lemo-input.exe --ui-serve` (una petición por línea); si no arranca o falla, un proceso
- * por consulta (`--ui`); sin el exe, resources/windows-ui.ps1. Mismo contrato y mismas claves.
+ * por consulta (`--ui`); sin el exe, resources/windows-ui.ps1. Mismo contrato y mismas claves, aunque el .ps1
+ * solo lista lo que se pulsa o selecciona: sin casillas, desplegables ni campos de texto.
  * LEMO_INPUT_HOST=ps fuerza PowerShell.
  */
 const TIMEOUT_MS = 5000;
@@ -19,6 +20,9 @@ function nativeExe(): string | null {
     : join(app.getAppPath(), "native", "input-host", "target", "release", "lemo-input.exe");
   return existsSync(exe) ? exe : null;
 }
+
+/** Petición al helper: sin key lista; con key actúa; con text escribe en un campo. */
+type Payload = { key?: string } & Partial<FieldWrite>;
 
 /** Proceso `--ui-serve`: se arranca la primera vez y se reutiliza; si se cuelga, se mata y se rearranca. */
 class UIServer {
@@ -38,7 +42,7 @@ class UIServer {
     this.proc.on("exit", () => this.die(new Error("lemo-input --ui-serve terminó")));
   }
 
-  request(key: string | undefined, signal: AbortSignal): Promise<Record<string, unknown>> {
+  request(payload: Payload, signal: AbortSignal): Promise<Record<string, unknown>> {
     if (!this.alive) return Promise.reject(new Error("lemo-input --ui-serve no está activo"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -55,7 +59,7 @@ class UIServer {
         resolve: (v) => { done(); resolve(v); },
         reject: (e) => { done(); reject(e); },
       });
-      this.proc.stdin.write(JSON.stringify({ id, key }) + "\n");
+      this.proc.stdin.write(JSON.stringify({ id, ...payload }) + "\n");
     });
   }
 
@@ -93,16 +97,16 @@ app.on("will-quit", () => server?.kill());
 /** Error con el mismo texto que daba el proceso por consulta ("No window", "Changed"...). */
 class UIError extends Error {}
 
-async function viaServer(exe: string, key: string | undefined, signal: AbortSignal): Promise<DesktopResult> {
+async function viaServer(exe: string, payload: Payload, signal: AbortSignal): Promise<DesktopResult> {
   if (!server || !server.alive) server = new UIServer(exe);
-  const reply = await server.request(key, signal);
+  const reply = await server.request(payload, signal);
   serverFailures = 0;
   if (reply.ok !== true) throw new UIError(String(reply.error ?? "UI Automation falló"));
   const { id: _id, ok: _ok, ...result } = reply;
   return result as unknown as DesktopResult;
 }
 
-function viaProcess(key: string | undefined, signal: AbortSignal): Promise<DesktopResult> {
+function viaProcess(payload: Payload, signal: AbortSignal): Promise<DesktopResult> {
   const exe = nativeExe();
   const { file, args } = exe
     ? { file: exe, args: ["--ui"] }
@@ -119,16 +123,17 @@ function viaProcess(key: string | undefined, signal: AbortSignal): Promise<Deskt
         try { resolve(JSON.parse(output)); } catch (e) { reject(e); }
       });
     child.stdin?.on("error", reject);
-    child.stdin?.end(JSON.stringify({ key }) + "\n");
+    child.stdin?.end(JSON.stringify(payload) + "\n");
   });
 }
 
-export async function windowsUI(key: string | undefined, signal: AbortSignal): Promise<DesktopResult> {
+export async function windowsUI(key: string | undefined, signal: AbortSignal, write?: FieldWrite): Promise<DesktopResult> {
+  const payload: Payload = { key, ...write };
   const exe = nativeExe();
   // Tras tres fallos seguidos del proceso persistente (no por la consulta en sí), se deja de intentar.
   if (exe && serverFailures < 3) {
     try {
-      return await viaServer(exe, key, signal);
+      return await viaServer(exe, payload, signal);
     } catch (err) {
       if (err instanceof UIError || signal.aborted) throw err;
       serverFailures++;
@@ -137,5 +142,5 @@ export async function windowsUI(key: string | undefined, signal: AbortSignal): P
       console.error("[windows-ui] --ui-serve falló, uso un proceso por consulta:", err);
     }
   }
-  return viaProcess(key, signal);
+  return viaProcess(payload, signal);
 }

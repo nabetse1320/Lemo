@@ -232,11 +232,15 @@ const COMPUTER_NO_PASSWORD =
  * Control de pantalla con formularios seguros: type sustituye los marcadores (salvo contraseñas) y
  * los textos de vuelta no repiten los valores. El resto se usa tal cual.
  */
-export function guardComputer<T extends { execute(name: string, input: Record<string, unknown>): Promise<import("./computer/types").ToolOutput> }>(
+export function guardComputer<T extends Pick<import("./computer/types").IComputer, "execute">>(
   computer: T,
   vault: SecretVault,
 ): T {
-  const execute = async (name: string, input: Record<string, unknown>): Promise<import("./computer/types").ToolOutput> => {
+  const execute = async (
+    name: string,
+    input: Record<string, unknown>,
+    options?: import("./computer/types").ExecuteOptions,
+  ): Promise<import("./computer/types").ToolOutput> => {
     let next = input;
     if (name === "type" && hasPlaceholder(input.text)) {
       const resolved = vault.resolve(input.text);
@@ -245,7 +249,7 @@ export function guardComputer<T extends { execute(name: string, input: Record<st
       next = { ...input, text: resolved.text };
     }
     try {
-      const out = await computer.execute(name, next);
+      const out = await computer.execute(name, next, options);
       if (typeof out === "string") return vault.scrub(out);
       return out.map((b) => (b.type === "text" ? { ...b, text: vault.scrub(b.text) } : b));
     } catch (e) {

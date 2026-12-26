@@ -69,4 +69,21 @@ class EventCursorTest {
         assertEquals(10_000L, ReconnectBackoff.delayMs(3))
         assertEquals(10_000L, ReconnectBackoff.delayMs(50))
     }
+
+    @Test
+    fun backoff_inBackground_keepsGrowing_upToOneMinute() {
+        val delays = (0..8).map { ReconnectBackoff.delayMs(it, foreground = false) }
+        assertEquals(listOf(1_000L, 2_000L, 5_000L, 10_000L, 20_000L, 40_000L, 60_000L, 60_000L, 60_000L), delays)
+    }
+
+    @Test
+    fun backoff_withoutNetwork_onlyKeepsASlowSafetyRetry() {
+        for (attempt in listOf(0, 3, 50)) {
+            assertEquals(ReconnectBackoff.OFFLINE_FOREGROUND_MS, ReconnectBackoff.delayMs(attempt, hasNetwork = false))
+            assertEquals(
+                ReconnectBackoff.OFFLINE_BACKGROUND_MS,
+                ReconnectBackoff.delayMs(attempt, hasNetwork = false, foreground = false),
+            )
+        }
+    }
 }

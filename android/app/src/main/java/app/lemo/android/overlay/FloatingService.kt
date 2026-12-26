@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -99,9 +100,26 @@ class FloatingService : Service() {
             }
 
             override fun stopWork() = this@FloatingService.stopWork()
+
+            override fun setSee(on: Boolean) {
+                if (!on) return stopCapture()
+                // Android no acepta la respuesta a su aviso si hay una ventana flotante tapándolo.
+                window?.stepAside()
+                startActivity(CaptureRequestActivity.intent(this@FloatingService))
+            }
+
+            override fun openAccessibility() {
+                window?.minimize()
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: ActivityNotFoundException) {
+                    // Sin pantalla de accesibilidad: el aviso de la burbuja ya dice dónde activarlo.
+                }
+            }
         })
         w.show()
         window = w
+        app.floatingWindow = w
         PhoneMode.overlay = w
         PhoneMode.setOverlay(true)
     }
@@ -171,6 +189,7 @@ class FloatingService : Service() {
         scope.cancel()
         (application as LemoApp).phoneAgent.stopLocal()
         stopCapture()
+        (application as LemoApp).floatingWindow = null
         window?.remove()
         window = null
         PhoneMode.overlay = null

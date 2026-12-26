@@ -21,6 +21,7 @@ import {
   type ProviderId,
   type Settings,
   type SettingsPatch,
+  SUBAGENTS_LIMITS,
 } from "../shared/types";
 import type { ISecretStore } from "./auth/types";
 
@@ -141,6 +142,9 @@ function applyProviderFields(config: ProviderConfig, fields: Raw, strict: boolea
           next.reasoningEffort = level ?? "auto";
           break;
         }
+        case "subagentModel":
+          next.subagentModel = parseModel(value) || undefined;
+          break;
         default:
           break;
       }
@@ -257,6 +261,10 @@ function applyKey(s: Settings, key: string, value: unknown, strict: boolean): vo
       if (value !== "primary" && value !== "local" && value !== "cost") throw new Error("Selección de proveedores no válida.");
       s[key] = value;
       break;
+    case "subagentsMax":
+      s.subagentsMax = parseInteger(key, value, SUBAGENTS_LIMITS);
+      break;
+    case "subagents":
     case "autoModel":
     case "hostAutoModel":
       s[key] = parseBool(key, value);
@@ -431,6 +439,8 @@ export class SettingsStore {
       hostProviderRouting: s.hostProviderRouting,
       autoModel: s.autoModel,
       hostAutoModel: s.hostAutoModel,
+      subagents: s.subagents,
+      subagentsMax: s.subagentsMax,
       webSearch: s.webSearch,
       hostAlerts: s.hostAlerts,
       acceptHostTasks: s.acceptHostTasks,

@@ -68,8 +68,10 @@ import app.lemo.android.protocol.normalizePairCode
 @Composable
 fun PairingScreen(vm: AppViewModel) {
     val ui by vm.pairing.collectAsStateWithLifecycle()
+    val address = rememberSyncedText(vm.pairing, { it.address }, vm::onAddressChange)
+    val code = rememberSyncedText(vm.pairing, { it.code }, vm::onCodeChange)
     val busy = ui.probing || ui.pairing
-    val codeReady = normalizePairCode(ui.code).length == PAIR_CODE_LENGTH
+    val codeReady = normalizePairCode(code.text).length == PAIR_CODE_LENGTH
     val probe = ui.probe
     val context = LocalContext.current
 
@@ -101,7 +103,7 @@ fun PairingScreen(vm: AppViewModel) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Column(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                LemoAvatar(size = 112.dp, busy = busy, description = "Lemo")
+                LemoAvatar(size = 156.dp, modifier = Modifier.bobbing(7.dp), busy = busy, description = "Lemo")
                 Spacer(Modifier.height(18.dp))
                 Text(
                     "Conecta Lemo con tu portátil",
@@ -150,10 +152,10 @@ fun PairingScreen(vm: AppViewModel) {
 
             StepCard(number = 1, title = "Dirección del portátil", done = probe != null) {
                 OutlinedTextField(
-                    value = ui.address,
-                    onValueChange = vm::onAddressChange,
+                    value = address.value,
+                    onValueChange = address.onValueChange,
                     placeholder = { Text("192.168.1.20") },
-                    supportingText = { Text("Aparece en tu PC, en Ajustes → Memoria → Emparejar un móvil.") },
+                    supportingText = { Text("Aparece en tu PC, en Ajustes → Dispositivos → Emparejar un móvil.") },
                     singleLine = true,
                     enabled = !busy,
                     shape = RoundedCornerShape(14.dp),
@@ -166,7 +168,7 @@ fun PairingScreen(vm: AppViewModel) {
                     WideButton(
                         text = "Buscar el portátil",
                         loading = ui.probing,
-                        enabled = !busy && ui.address.isNotBlank(),
+                        enabled = !busy && address.text.isNotBlank(),
                         onClick = vm::probeHost,
                     )
                 }
@@ -199,8 +201,8 @@ fun PairingScreen(vm: AppViewModel) {
                     }
                     Spacer(Modifier.height(6.dp))
                     OutlinedTextField(
-                        value = ui.code,
-                        onValueChange = vm::onCodeChange,
+                        value = code.value,
+                        onValueChange = code.onValueChange,
                         placeholder = {
                             Text(
                                 "XXXX-XXXX",

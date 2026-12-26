@@ -6,6 +6,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
+import app.lemo.android.share.ACTION_SHARE_IN
+import app.lemo.android.share.SharedContent
+import app.lemo.android.share.readShared
 import app.lemo.android.ui.AppViewModel
 import app.lemo.android.ui.LemoRoot
 import app.lemo.android.ui.theme.LemoTheme
@@ -24,6 +27,14 @@ class MainActivity : ComponentActivity() {
 
     /** Pantalla del portátil a abrir desde una petición de ayuda (EXTRA_OPEN_REMOTE: conversación o ""). */
     private val remoteLinks = Channel<String>(Channel.UNLIMITED)
+
+    /** Lo compartido desde otras apps (ver share/ShareActivity); la interfaz lo consume. */
+    private val shares = Channel<SharedContent>(Channel.UNLIMITED)
+
+    override fun onStart() {
+        super.onStart()
+        (application as LemoApp).appViewModel.onChatShown()
+    }
 
     override fun onResume() {
         super.onResume()
@@ -58,6 +69,7 @@ class MainActivity : ComponentActivity() {
             queueSession(intent)
             queueTask(intent)
             queueRemote(intent)
+            queueShare(intent)
         }
         setContent {
             LemoTheme {
@@ -75,6 +87,9 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     for (sessionId in remoteLinks) vm.openRemoteFromNotification(sessionId)
                 }
+                LaunchedEffect(Unit) {
+                    for (content in shares) vm.receiveShared(content)
+                }
                 LemoRoot(vm)
             }
         }
@@ -88,6 +103,14 @@ class MainActivity : ComponentActivity() {
         queueSession(intent)
         queueTask(intent)
         queueRemote(intent)
+        queueShare(intent)
+    }
+
+    /** Desde recientes llega otra vez el mismo intent: no se añade dos veces. */
+    private fun queueShare(intent: Intent?) {
+        if (intent?.action != ACTION_SHARE_IN) return
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) shares.trySend(readShared(intent, packageName))
+        intent.action = Intent.ACTION_MAIN
     }
 
     private fun queueRemote(intent: Intent?) {

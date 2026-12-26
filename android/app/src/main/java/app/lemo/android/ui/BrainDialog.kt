@@ -15,7 +15,7 @@ import app.lemo.android.protocol.BrainModel
 import app.lemo.android.protocol.BrainStatus
 import kotlinx.coroutines.launch
 
-private fun effortLabel(value: String) = when (value) {
+internal fun effortLabel(value: String) = when (value) {
     "auto" -> "Automático"
     "none" -> "Sin razonamiento"
     "minimal" -> "Mínimo"
@@ -38,7 +38,7 @@ private fun tokensLabel(tokens: Long): String = when {
 }
 
 @Composable
-private fun Selector(current: String, choices: List<Pair<String, String>>, enabled: Boolean, select: (String) -> Unit) {
+internal fun Selector(current: String, choices: List<Pair<String, String>>, enabled: Boolean, select: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(onClick = { open = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
@@ -163,7 +163,7 @@ fun BrainDialog(vm: AppViewModel, status: BrainStatus?, dismiss: () -> Unit) {
                     Text("Con un tope menor Lemo resume antes la conversación y cada mensaje gasta menos tokens. Nunca pasa del máximo del modelo.",
                         style = MaterialTheme.typography.bodySmall)
                 }
-                Text("Para añadir proveedores, abre Ajustes → IA → Cerebro en el portátil desde el PC.",
+                Text("Para añadir proveedores, abre Ajustes → IA → Portátil en el PC.",
                     style = MaterialTheme.typography.bodySmall)
                 if (ai.override) TextButton(onClick = { apply(true) }, enabled = !saving) { Text("Volver a los ajustes del PC") }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -176,31 +176,34 @@ fun BrainDialog(vm: AppViewModel, status: BrainStatus?, dismiss: () -> Unit) {
         },
         dismissButton = { TextButton(onClick = dismiss, enabled = !saving) { Text("Cancelar") } },
     )
-    if (picking) {
-        var query by remember { mutableStateOf("") }
-        val filtered = models.filter { it.id.contains(query, true) || it.label.contains(query, true) }
-        AlertDialog(onDismissRequest = { picking = false }, title = { Text("Elegir modelo") },
-            text = {
-                Column {
-                    OutlinedTextField(query, { query = it }, label = { Text("Buscar") }, singleLine = true)
-                    if (filtered.isEmpty()) Text("Sin coincidencias")
-                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                        items(filtered, key = { it.id }) { item ->
-                            DropdownMenuItem(text = {
-                                Column {
-                                    Text(item.label)
-                                    if (item.label != item.id) Text(item.id, style = MaterialTheme.typography.bodySmall)
-                                }
-                            }, onClick = {
-                                if (model != item.id) effort = "auto"
-                                model = item.id
-                                picking = false
-                                error = null
-                            })
-                        }
+    if (picking) ModelPicker(models, onPick = {
+        if (model != it.id) effort = "auto"
+        model = it.id
+        error = null
+    }, onDismiss = { picking = false })
+}
+
+/** Elegir un modelo de los que publica el proveedor. */
+@Composable
+internal fun ModelPicker(models: List<BrainModel>, onPick: (BrainModel) -> Unit, onDismiss: () -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val filtered = models.filter { it.id.contains(query, true) || it.label.contains(query, true) }
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Elegir modelo") },
+        text = {
+            Column {
+                OutlinedTextField(query, { query = it }, label = { Text("Buscar") }, singleLine = true)
+                if (filtered.isEmpty()) Text("Sin coincidencias")
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(filtered, key = { it.id }) { item ->
+                        DropdownMenuItem(text = {
+                            Column {
+                                Text(item.label)
+                                if (item.label != item.id) Text(item.id, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }, onClick = { onDismiss(); onPick(item) })
                     }
                 }
-            },
-            confirmButton = { TextButton(onClick = { picking = false }) { Text("Cerrar") } })
-    }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Cerrar") } })
 }

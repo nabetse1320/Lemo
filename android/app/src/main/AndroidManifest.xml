@@ -17,6 +17,11 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Pedido desde los ajustes de avisos (ui/SessionsScreen.kt) para que Android no corte la conexión. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Encender y apagar el servicio de accesibilidad desde Lemo (phone/AccessibilitySwitch.kt). Android no
+         lo concede al instalar ni lo pide en pantalla: solo lo tiene si el usuario lo da una vez por adb. -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
     <!-- Escanear el QR de emparejamiento. La cámara es opcional: se puede emparejar a mano. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature
@@ -72,6 +77,29 @@
             </intent-filter>
         </activity>
 
+        <!-- «Lemo» en el menú Compartir: sin interfaz, entrega lo compartido a MainActivity. -->
+        <activity
+            android:name=".share.ShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- Aviso de Android para ver la pantalla, pedido desde la burbuja (overlay/CaptureRequestActivity.kt). -->
+        <activity
+            android:name=".overlay.CaptureRequestActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Escáner del QR con la pantalla fija en vertical (lo usa ui/PairingScreen.kt). -->
         <activity
             android:name=".PortraitCaptureActivity"
@@ -82,7 +110,19 @@
             android:theme="@style/zxing_CaptureTheme"
             android:windowSoftInputMode="stateAlwaysHidden" />
 
-        <!-- Conexión de eventos con el portátil mientras la app está cerrada (service/LemoConnectionService.kt). -->
+        <!-- Avisos por FCM (push/LemoMessagingService.kt). El token se pide solo con los avisos activados. -->
+        <service
+            android:name=".push.LemoMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+
+        <!-- Conexión de eventos con el portátil cuando no hay FCM (service/LemoConnectionService.kt). -->
         <service
             android:name=".service.LemoConnectionService"
             android:exported="false"
@@ -116,12 +156,13 @@
                 android:resource="@xml/accessibility_service" />
         </service>
 
-        <!-- Tras reiniciar el móvil vuelven los avisos si estaban activados. -->
+        <!-- Tras reiniciar el móvil o actualizar Lemo vuelven los avisos si estaban activados. -->
         <receiver
             android:name=".service.BootReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

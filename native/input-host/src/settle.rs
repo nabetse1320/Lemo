@@ -25,9 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_
 
 const FP_W: i32 = 160;
 const FP_H: i32 = 90;
-const CELLS: usize = (FP_W * FP_H) as usize;
+pub(crate) const CELLS: usize = (FP_W * FP_H) as usize;
 /// Diferencia mínima (suma de |ΔR|+|ΔG|+|ΔB|) para que una celda cuente como cambiada.
-const CELL_DIFF: i32 = 36;
+pub(crate) const CELL_DIFF: i32 = 36;
 /// Una muestra es quieta si cambian menos celdas que esto o que 1,5 veces el fondo (+ margen).
 const QUIET_CELLS: usize = CELLS / 100;
 /// Celdas cambiadas respecto a la huella previa para dar la acción por surtida (además del fondo).
@@ -37,6 +37,10 @@ const REACT_MAX_CELLS: usize = CELLS * 5 / 100;
 /// Máximo de celdas cambiadas que todavía cuentan como "quieta" por mucho ruido de fondo que haya.
 const QUIET_MAX_CELLS: usize = CELLS / 3;
 const SAMPLE: Duration = Duration::from_millis(40);
+/// Cuántas celdas pueden cambiar entre dos huellas para seguir contando como quieta, con ese ruido de fondo.
+pub(crate) fn quiet_limit(noise: usize) -> usize {
+    QUIET_CELLS.max(noise * 3 / 2 + 8).min(QUIET_MAX_CELLS)
+}
 const QUIET_SPAN: Duration = Duration::from_millis(200);
 const MARK_GAP: Duration = Duration::from_millis(20);
 const MARK_SAMPLES: usize = 4;
@@ -50,12 +54,12 @@ struct Baseline {
 
 static BASELINE: Mutex<Option<Baseline>> = Mutex::new(None);
 
-fn fingerprint() -> Result<Vec<u8>, String> {
+pub(crate) fn fingerprint() -> Result<Vec<u8>, String> {
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     capture_scaled(0, 0, w, h, FP_W, FP_H)
 }
 
-fn changed_cells(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn changed_cells(a: &[u8], b: &[u8]) -> usize {
     a.chunks_exact(4)
         .zip(b.chunks_exact(4))
         .filter(|(p, q)| (0..3).map(|i| (p[i] as i32 - q[i] as i32).abs()).sum::<i32>() > CELL_DIFF)
@@ -64,6 +68,13 @@ fn changed_cells(a: &[u8], b: &[u8]) -> usize {
 
 pub(crate) fn mark(req: &Value, reply: &mut Map<String, Value>) -> CmdResult {
     let clear = req.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let (_, noise) = take_mark(clear)?;
+    reply.insert("noise".into(), noise.into());
+    Ok(())
+}
+
+/// Guarda la marca para el siguiente `settle` y devuelve la última huella y el ruido de fondo.
+pub(crate) fn take_mark(clear: bool) -> Result<(Vec<u8>, usize), String> {
     let mut last = fingerprint()?;
     let mut noise = 0;
     for _ in 1..MARK_SAMPLES {
@@ -73,10 +84,8 @@ pub(crate) fn mark(req: &Value, reply: &mut Map<String, Value>) -> CmdResult {
         noise = noise.max(changed_cells(&last, &fp));
         last = fp;
     }
-    let c = last;
-    reply.insert("noise".into(), noise.into());
-    *BASELINE.lock().map_err(|_| "Estado bloqueado".to_string())? = Some(Baseline { fp: (!clear).then_some(c), noise });
-    Ok(())
+    *BASELINE.lock().map_err(|_| "Estado bloqueado".to_string())? = Some(Baseline { fp: (!clear).then(|| last.clone()), noise });
+    Ok((last, noise))
 }
 
 pub(crate) fn settle(req: &Value, reply: &mut Map<String, Value>) -> CmdResult {
@@ -93,7 +102,7 @@ pub(crate) fn settle(req: &Value, reply: &mut Map<String, Value>) -> CmdResult {
     let noise = baseline.as_ref().map_or(0, |b| b.noise);
     // Tope: con un fondo que cambia más de un tercio de la pantalla (p. ej. la cámara de un juego en
     // movimiento) no se puede distinguir una animación; mejor esperar a max_ms y avisar.
-    let quiet_limit = QUIET_CELLS.max(noise * 3 / 2 + 8).min(QUIET_MAX_CELLS);
+    let quiet_limit = quiet_limit(noise);
     let react_limit = REACT_CELLS.max(noise * 2 + REACT_CELLS);
 
     let start = Instant::now();

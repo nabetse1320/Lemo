@@ -1,0 +1,22 @@
+# Perfil de arranque de Lemo: Android compila estas clases por adelantado en vez de interpretarlas las
+# primeras veces. AGP lo une con los perfiles de Compose y demás librerías, y R8 traduce los nombres.
+# Formato: https://developer.android.com/topic/performance/baselineprofiles/manually-create-measure
+# H = se usa mucho, S = en el arranque, P = justo después.
+
+# Arranque: proceso, actividad, avisos y conexión con el portátil.
+HSPLapp/lemo/android/LemoApp*;->**(**)**
+HSPLapp/lemo/android/MainActivity*;->**(**)**
+HSPLapp/lemo/android/data/**;->**(**)**
+HSPLapp/lemo/android/net/**;->**(**)**
+HSPLapp/lemo/android/protocol/**;->**(**)**
+HSPLapp/lemo/android/notify/**;->**(**)**
+Lapp/lemo/android/LemoApp*;
+Lapp/lemo/android/MainActivity*;
+Lapp/lemo/android/data/**;
+Lapp/lemo/android/net/**;
+Lapp/lemo/android/protocol/**;
+Lapp/lemo/android/notify/**;
+
+# Pantallas principales (emparejamiento, conversaciones, chat, tareas) y su tema.
+HSPLapp/lemo/android/ui/**;->**(**)**
+Lapp/lemo/android/ui/**;

@@ -147,15 +147,35 @@ function renderText(text: string): DocumentFragment {
   return frag;
 }
 
+/**
+ * Las líneas de un Markdown en una sola, sin marcas de lista, título, cita ni tabla. Cada punto de una lista
+ * y cada título termina en punto: si no, al leerlos se dicen de corrido.
+ */
+function joinLines(text: string): string {
+  let out = "";
+  let gap = false;
+  for (const raw of text.split("\n")) {
+    const table = /^\s*\|.*\|\s*$/.test(raw);
+    if (raw.trim() === "" || /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(raw) || (table && /^[\s|:-]+$/.test(raw))) {
+      gap = true;
+      continue;
+    }
+    const line = raw.replace(/^(?:\s*>)+\s?/, "").replace(/^\s*(?:#{1,6}|[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, "");
+    const clean = (table ? line.trim().slice(1, -1).split("|").map((c) => c.trim()).filter(Boolean).join(", ") : line).trim();
+    if (!clean) continue;
+    // Una línea que sigue en minúscula es la misma frase, partida.
+    const same = !gap && line === raw && !table && /^\s*\p{Ll}/u.test(raw);
+    out += (out === "" ? "" : same || /[.,:;!?…]["»”’)\]*_]*$/.test(out) ? " " : ". ") + clean;
+    gap = false;
+  }
+  return out;
+}
+
 /** Quita los símbolos de Markdown para que el TTS no los lea. */
 export function stripMarkdown(text: string): string {
-  return text
-    .replace(/```[\s\S]*?```/g, " ")
+  return joinLines(text.replace(/```[\s\S]*?```/g, "\n\n"))
     .replace(/`([^`]*)`/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/^\s*[-*]\s+/gm, "")
-    .replace(/^\s*\d+[.)]\s+/gm, "")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/__([^_]+)__/g, "$1")
     .replace(/\*([^*]+)\*/g, "$1")

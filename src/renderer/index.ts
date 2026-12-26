@@ -6,7 +6,7 @@ import { SettingsPanel } from "./settings";
 import { Dictation, SttHolder } from "./dictation";
 import { setLayout } from "./layout";
 import { trackOverlayRegions } from "./overlay";
-import { cancelSpeech, isSpeaking, queuedSpeech, setSpeechListener, skipSpeech, speak, speakQueued } from "./voice";
+import { cancelSpeech, isSpeaking, queuedSpeech, setSpeechListener, skipSpeech, speak, speakQueued, warmUpSpeech } from "./voice";
 
 /** Entrada del renderer: conecta el personaje, el chat, la voz (lectura, dictado y llamadas) y los eventos de main. */
 
@@ -25,6 +25,19 @@ function setCharState(next: CharacterState): void {
 
 /** true cuando ya sonó (o espera) algún mensaje de la respuesta en curso. */
 let replySpeaking = false;
+/** En un grupo, quién va a hablar: al leerlo se dice antes su nombre. */
+let speaker = "";
+
+/** Un mensaje terminado mientras se sigue trabajando: burbuja propia y se lee ya. */
+function partDone(text: string): void {
+  chat.finishMessage(text);
+  if (text.trim() === "") return;
+  character.reactToReply(text, call.isActive() || settings?.voice === true);
+  const spoken = speaker ? `${speaker}: ${text}` : text;
+  speaker = "";
+  if (call.isActive()) call.onMessagePart(spoken);
+  else if (settings?.voice) speakReply(spoken, settings);
+}
 
 /**
  * Lee un mensaje de la respuesta con la voz y velocidad de los ajustes; el personaje habla mientras
@@ -78,9 +91,12 @@ const chat = new ChatPanel(stage, {
     dictation.abort();
     character.resetReply();
     setCharState("thinking");
+    if (settings?.voice) warmUpSpeech(settings.voiceName);
   },
+  onReplay: (events) => events.forEach(onAssistantEvent),
   onStop: () => {
     cancelSpeech();
+    speaker = "";
     call.hangUp();
     dictation.abort();
     setCharState("idle");
@@ -129,6 +145,7 @@ const chat = new ChatPanel(stage, {
     call.hangUp();
   },
   onNewConversation: () => call.onUserNewConversation(),
+  onWho: (bot) => character.setLook(bot),
   onApprovalAnswered: () => call.onApprovalAnswered(),
 });
 
@@ -232,7 +249,7 @@ window.lemo.onCameraRequest((req) => {
     .then((result) => window.lemo.cameraResult(req.id, result));
 });
 
-window.lemo.onAssistantEvent((e: AssistantEvent) => {
+function onAssistantEvent(e: AssistantEvent): void {
   switch (e.type) {
     case "state":
       // En una llamada, al terminar el turno el personaje sigue el estado de la llamada (hablar, escuchar).
@@ -249,12 +266,15 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
     case "action":
       chat.setStatus(`⚙ ${e.label}`);
       break;
+    case "subagents":
+      chat.showSubagents(e.id, e.agents);
+      break;
     case "message_part":
-      // Un mensaje terminado mientras Lemo sigue trabajando: burbuja propia y se lee ya.
-      chat.finishMessage(e.text);
-      character.reactToReply(e.text, call.isActive() || settings?.voice === true);
-      if (call.isActive()) call.onMessagePart(e.text);
-      else if (settings?.voice) speakReply(e.text, settings);
+      partDone(e.text);
+      break;
+    case "speaker":
+      speaker = e.name;
+      chat.setSpeaker(e);
       break;
     case "end_call":
       // Lemo cuelga cuando el usuario se lo pide: al terminar de leer la despedida.
@@ -263,6 +283,11 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
     case "message_done": {
       // Solo lo que no llegó antes como message_part (rest); el resto ya está en su burbuja.
       const rest = e.rest ?? e.text;
+      if (e.more) {
+        partDone(rest);
+        break;
+      }
+      speaker = "";
       chat.finishMessage(rest);
       // En una llamada la respuesta se lee siempre; si no, solo con la lectura activada.
       character.reactToReply(rest, call.isActive() || settings?.voice === true);
@@ -316,15 +341,21 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       cancelSpeech();
       replySpeaking = false;
       character.resetReply();
-      chat.reset(e.reason);
+      chat.reset(e.reason, e.aside);
       call.onConversationReset();
       break;
     case "notice":
       chat.showNotice(e.text);
       break;
+    case "memories_saved":
+      chat.showSavedMemories(e.items);
+      break;
     case "external_message":
       if (!chat.isOpen()) chat.open(false);
       chat.showExternalMessage(e.text, e.tag);
+      break;
+    case "bot_message":
+      chat.showBotMessage(e);
       break;
     case "context_usage":
       chat.setContextUsage(e.usage);
@@ -340,10 +371,15 @@ window.lemo.onAssistantEvent((e: AssistantEvent) => {
       setCharState("error");
       call.onAssistantError();
       break;
+    case "errands":
+      chat.setErrands(e.list, e.host === true);
+      break;
     default:
       break;
   }
-});
+}
+
+window.lemo.onAssistantEvent(onAssistantEvent);
 
 async function hideAnimated(): Promise<void> {
   chat.close();
@@ -388,7 +424,13 @@ window.lemo.onWindowEvent((e: WindowEvent) => {
       else chat.showSettings();
       break;
     case "open_session":
-      chat.openSessionById(e.sessionId);
+      chat.openSessionById(e.sessionId, e.quiet === true);
+      break;
+    case "main_changed":
+      chat.mainChanged();
+      break;
+    case "bots_changed":
+      chat.botsChanged();
       break;
     case "stop":
       // Atajo global de detener: también calla a Lemo, cuelga la llamada y corta el dictado.
@@ -428,7 +470,7 @@ async function init(): Promise<void> {
   window.lemo.getExpressions().then(setCustomExpressions, () => undefined);
   try {
     settings = await window.lemo.getSettings();
-    chat.showWelcome(settings);
+    chat.start(await window.lemo.startSession().catch(() => null), settings);
     // El estado del host llega también por evento; esta lectura inicial no debe bloquear ni dar error.
     window.lemo.checkForUpdate().then(
       (status) => chat.setUpdateStatus(status),

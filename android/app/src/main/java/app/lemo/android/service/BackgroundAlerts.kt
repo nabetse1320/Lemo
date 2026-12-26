@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import app.lemo.android.data.appRepository
 
 /** Preferencia «Avisos con la app cerrada» y arranque/parada del servicio. */
 object BackgroundAlerts {
@@ -27,8 +28,12 @@ object BackgroundAlerts {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY, on).apply()
     }
 
-    /** Arranca el servicio en primer plano. Si el sistema no lo permite ahora, se reintenta al abrir la app. */
+    /**
+     * Arranca el servicio en primer plano, salvo que los avisos ya lleguen por FCM. Si el sistema no lo
+     * permite ahora, se reintenta al abrir la app.
+     */
     fun start(context: Context) {
+        if (appRepository(context).config.value?.pushReady == true) return
         try {
             ContextCompat.startForegroundService(context, Intent(context, LemoConnectionService::class.java))
         } catch (e: IllegalStateException) {
@@ -45,6 +50,14 @@ object BackgroundAlerts {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
+
+    /** Xiaomi, Redmi y POCO no dejan que un aviso abra una app cerrada sin «Inicio automático». */
+    fun needsAutostart(): Boolean = Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)
+
+    /** Abre la ficha de Lemo en los ajustes del móvil. */
+    fun openAppSettings(context: Context) {
+        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+    }
 
     /** true si Android ya no restringe la batería de Lemo. */
     fun batteryUnrestricted(context: Context): Boolean =

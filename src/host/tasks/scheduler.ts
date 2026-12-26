@@ -1,4 +1,5 @@
-// Planificador de tareas programadas: cada 30 s revisa las vencidas y las lanza en el cerebro.
+// Planificador de tareas programadas: cada 30 s revisa las vencidas y las lanza en el cerebro. También
+// lleva las vigilancias: pide a watcher.ts que mire y, si ha pasado algo, lanza la tarea o solo avisa.
 // No conoce el cerebro: recibe un TaskRunner (lo implementa Brain), así no hay dependencias circulares.
 // Nunca loguea textos de tareas ni de respuestas.
 import type { ScheduledTask } from "../../shared/host-protocol";
@@ -6,6 +7,8 @@ import { BrainError } from "../brain/types";
 import { computeNextRunAt } from "./schedule";
 import type { TaskRunRecorder } from "./runs";
 import type { TaskStore } from "./store";
+import type { WatchEvent } from "./watch";
+import { watchOf, type TaskWatcher } from "./watcher";
 
 export interface TaskRunOutcome {
   ok: boolean;
@@ -24,13 +27,13 @@ export interface TaskRunStart {
 }
 
 export interface TaskRunner {
-  /** Hay una IA conectada para el cerebro. */
-  isConfigured(): boolean;
+  /** Hay una IA conectada para quien hace esa tarea. */
+  isConfigured(task: ScheduledTask): boolean;
   /**
    * Empieza la ejecución en la conversación de la tarea (la crea la primera vez). Lanza BrainError
-   * busy si el cerebro está ocupado, o brain_not_configured.
+   * busy si el cerebro está ocupado, o brain_not_configured. `event`: lo que activó una vigilancia.
    */
-  startTask(task: ScheduledTask): Promise<TaskRunStart>;
+  startTask(task: ScheduledTask, event?: WatchEvent): Promise<TaskRunStart>;
   /** Publica un aviso para el móvil. */
   notify(sessionId: string, title: string, text: string, taskId?: string): void;
 }
@@ -41,6 +44,8 @@ export interface TaskSchedulerOptions {
   log: (msg: string) => void;
   /** Historial de ejecuciones (opcional): registra cada ejecución y cada omisión. */
   runs?: TaskRunRecorder;
+  /** Vigilancias (opcional): sin él, esas tareas no hacen nada. */
+  watcher?: TaskWatcher;
   /** Reloj (epoch ms). Por defecto Date.now; las pruebas lo cambian. */
   now?: () => number;
 }
@@ -58,6 +63,10 @@ const MSG_NOT_CONFIGURED = "El cerebro no tiene una IA conectada. Conéctala des
 const MSG_FAILED = "Falló la ejecución. Revisa la conexión con la IA en Ajustes.";
 const MSG_START_FAILED = "No se pudo empezar la ejecución.";
 const NOTIFY_REPLY_MAX = 300;
+/** Elementos de la lista (archivos, líneas) que caben en un aviso. */
+const NOTIFY_ITEMS = 5;
+
+type Trigger = "scheduled" | "manual" | "event";
 
 interface Retry {
   since: number;
@@ -71,7 +80,7 @@ function setLastError(task: ScheduledTask, message: string | undefined): void {
 
 /** Reprograma tras una ejecución o una omisión. Las de «una vez» quedan desactivadas. */
 function reschedule(task: ScheduledTask, now: number): void {
-  if (task.schedule.kind === "once") {
+  if (task.schedule.kind === "once" || (task.schedule.kind === "watch" && task.schedule.once)) {
     task.enabled = false;
     task.nextRunAt = null;
     return;
@@ -83,6 +92,14 @@ function summarize(reply: string): string {
   const flat = reply.replace(/\s+/g, " ").trim();
   if (flat === "") return "He terminado la tarea.";
   return flat.length > NOTIFY_REPLY_MAX ? `${flat.slice(0, NOTIFY_REPLY_MAX - 1)}…` : flat;
+}
+
+/** Lo que pasó, para un aviso: la frase y, si son varias cosas, las primeras. */
+function eventText(event: WatchEvent): string {
+  const items = (event.detail ?? "").split("\n").filter((line) => line.startsWith("- "));
+  if (items.length < 2) return event.headline;
+  const more = items.length > NOTIFY_ITEMS ? [`… y ${items.length - NOTIFY_ITEMS} más`] : [];
+  return [event.headline, ...items.slice(0, NOTIFY_ITEMS).map((l) => (l.length > 90 ? `${l.slice(0, 89)}…` : l)), ...more].join("\n");
 }
 
 function lowerFirst(text: string): string {
@@ -120,6 +137,9 @@ export class TaskScheduler {
     if (task.running || this.active.has(id)) {
       throw new BrainError("busy", 409, "Esa tarea ya se está ejecutando.");
     }
+    if (task.prompt === "") {
+      throw new BrainError("bad_request", 400, "Esa vigilancia solo avisa cuando pasa algo: no tiene nada que ejecutar.");
+    }
     this.active.add(id);
     let started: TaskRunStart;
     try {
@@ -128,7 +148,7 @@ export class TaskScheduler {
       this.active.delete(id);
       throw err;
     }
-    this.attach(id, started, false);
+    this.attach(id, started, "manual");
     return { sessionId: started.sessionId };
   }
 
@@ -136,7 +156,12 @@ export class TaskScheduler {
   tick(): void {
     const now = this.now();
     for (const task of this.opts.store.list()) {
-      if (!task.enabled || task.nextRunAt === null || task.running || this.active.has(task.id)) continue;
+      if (!task.enabled || task.running || this.active.has(task.id)) continue;
+      if (task.schedule.kind === "watch") {
+        this.tickWatch(task);
+        continue;
+      }
+      if (task.nextRunAt === null) continue;
       if (task.nextRunAt > now) continue;
       if (now - task.nextRunAt > TASK_LATE_MS) {
         this.closeWithoutRun(task.id, "skipped", MSG_LATE, now);
@@ -144,7 +169,7 @@ export class TaskScheduler {
       }
       const retry = this.retries.get(task.id);
       if (retry && now < retry.nextTry) continue;
-      if (!this.opts.runner.isConfigured()) {
+      if (!this.opts.runner.isConfigured(task)) {
         this.closeWithoutRun(task.id, "error", MSG_NOT_CONFIGURED, now);
         continue;
       }
@@ -152,49 +177,122 @@ export class TaskScheduler {
     }
   }
 
-  private async launch(task: ScheduledTask, now: number): Promise<void> {
+  /** Una vigilancia: si hay algo sin atender, se atiende; si no, se mira cuando toca. */
+  private tickWatch(task: ScheduledTask): void {
+    const watcher = this.opts.watcher;
+    const watch = watchOf(task.schedule);
+    if (!watcher || !watch) return;
+    if (watcher.pending(task.id)) {
+      this.fire(task);
+      return;
+    }
+    if (!watcher.isDue(task, watch)) return;
+    void watcher.check(task.id, watch).then(({ fired, warning }) => {
+      const current = this.opts.store.get(task.id);
+      if (!current?.enabled) return;
+      if (warning) {
+        this.opts.runner.notify(current.sessionId ?? "", current.title, `Llevo un rato sin poder mirarlo: ${lowerFirst(warning)} Lo sigo intentando.`, task.id);
+      }
+      if (fired && !current.running && !this.active.has(task.id)) this.fire(current);
+    });
+  }
+
+  /** Ha pasado lo que se esperaba: solo avisa (sin instrucción) o lanza la tarea contándole qué fue. */
+  private fire(task: ScheduledTask): void {
+    const watcher = this.opts.watcher;
+    const event = watcher?.pending(task.id);
+    if (!watcher || !event) return;
+    const now = this.now();
+    if (watcher.tooOften(task.id)) {
+      if (watcher.warnOften(task.id)) {
+        this.opts.runner.notify(
+          task.sessionId ?? "",
+          task.title,
+          "Se ha activado demasiadas veces en un día, así que espero antes de seguir. Pídele a Lemo que vigile solo la parte que te interesa.",
+          task.id,
+        );
+      }
+      return;
+    }
+    if (task.prompt === "") {
+      this.announce(task, event, now);
+      return;
+    }
+    const retry = this.retries.get(task.id);
+    if (retry && now < retry.nextTry) return;
+    if (!this.opts.runner.isConfigured(task)) {
+      this.closeWithoutRun(task.id, "error", MSG_NOT_CONFIGURED, now, event);
+      return;
+    }
+    void this.launch(task, now, event);
+  }
+
+  /** Vigilancia sin instrucción: el aviso es todo lo que hay que hacer. */
+  private announce(task: ScheduledTask, event: WatchEvent, now: number): void {
+    const text = eventText(event);
+    const runId = this.opts.runs?.begin(task.id, "event", "") ?? "";
+    this.opts.runs?.finish(task.id, runId, { status: "ok", summary: text, notified: true });
+    const after = this.opts.store.mutate(task.id, (t) => {
+      t.lastRunAt = now;
+      t.lastStatus = "ok";
+      setLastError(t, undefined);
+      reschedule(t, now);
+    });
+    this.attended(task.id, after);
+    this.opts.log("Vigilancia activada: aviso enviado.");
+    this.opts.runner.notify(task.sessionId ?? "", task.title, text, task.id);
+  }
+
+  /** Lo que activó la vigilancia ya está atendido; si era de una sola vez, deja de mirar. */
+  private attended(id: string, task: ScheduledTask | undefined): void {
+    this.opts.watcher?.settle(id);
+    if (task && !task.enabled) this.opts.watcher?.forget(id);
+  }
+
+  private async launch(task: ScheduledTask, now: number, event?: WatchEvent): Promise<void> {
     const id = task.id;
     this.active.add(id);
     let started: TaskRunStart;
     try {
-      started = await this.opts.runner.startTask(task);
+      started = await this.opts.runner.startTask(task, event);
     } catch (err) {
       this.active.delete(id);
       if (err instanceof BrainError && err.code === "busy") {
-        this.waitBusy(id, now);
+        this.waitBusy(id, now, event);
         return;
       }
-      this.closeWithoutRun(id, "error", MSG_START_FAILED, now);
+      this.closeWithoutRun(id, "error", err instanceof BrainError ? err.message : MSG_START_FAILED, now, event);
       return;
     }
     this.retries.delete(id);
-    this.attach(id, started, true);
+    if (event) this.opts.watcher?.settle(id);
+    this.attach(id, started, event ? "event" : "scheduled");
   }
 
   /** El cerebro está ocupado: reintenta cada minuto y, pasados 10 minutos, omite la ejecución. */
-  private waitBusy(id: string, now: number): void {
+  private waitBusy(id: string, now: number, event?: WatchEvent): void {
     const retry = this.retries.get(id) ?? { since: now, nextTry: now };
     if (now - retry.since >= TASK_BUSY_GIVE_UP_MS) {
-      this.closeWithoutRun(id, "skipped", MSG_BUSY, now);
+      this.closeWithoutRun(id, "skipped", MSG_BUSY, now, event);
       return;
     }
     this.retries.set(id, { since: retry.since, nextTry: now + TASK_BUSY_RETRY_MS });
   }
 
   /** Marca la tarea como en curso y, al terminar el turno, registra el resultado y avisa si toca. */
-  private attach(id: string, started: TaskRunStart, scheduled: boolean): void {
-    const runId = this.opts.runs?.begin(id, scheduled ? "scheduled" : "manual", started.sessionId) ?? "";
+  private attach(id: string, started: TaskRunStart, trigger: Trigger): void {
+    const runId = this.opts.runs?.begin(id, trigger, started.sessionId) ?? "";
     this.opts.store.mutate(id, (t) => {
       t.running = true;
       t.sessionId = started.sessionId;
     });
     void started.done.then(
-      (outcome) => this.finish(id, outcome, scheduled, started.sessionId, runId),
-      () => this.finish(id, { ok: false, reply: "", notified: false, error: MSG_FAILED }, scheduled, started.sessionId, runId),
+      (outcome) => this.finish(id, outcome, trigger, started.sessionId, runId),
+      () => this.finish(id, { ok: false, reply: "", notified: false, error: MSG_FAILED }, trigger, started.sessionId, runId),
     );
   }
 
-  private finish(id: string, outcome: TaskRunOutcome, scheduled: boolean, sessionId: string, runId: string): void {
+  private finish(id: string, outcome: TaskRunOutcome, trigger: Trigger, sessionId: string, runId: string): void {
     const now = this.now();
     const error = outcome.ok ? undefined : (outcome.error ?? MSG_FAILED);
     const task = this.opts.store.mutate(id, (t) => {
@@ -202,8 +300,9 @@ export class TaskScheduler {
       t.lastRunAt = now;
       t.lastStatus = outcome.ok ? "ok" : "error";
       setLastError(t, error);
-      if (scheduled) reschedule(t, now);
+      if (trigger !== "manual") reschedule(t, now);
     });
+    if (trigger === "event" && task && !task.enabled) this.opts.watcher?.forget(id);
     this.active.delete(id);
     this.opts.log(outcome.ok ? "Tarea programada completada." : "Tarea programada con error.");
     // Avisa el planificador si envía un aviso en esta ejecución (fallo, o «siempre» sin aviso de la IA).
@@ -221,17 +320,22 @@ export class TaskScheduler {
     }
   }
 
-  /** Omite o da por fallida una ejecución programada que no llegó a empezar. Siempre avisa. */
-  private closeWithoutRun(id: string, status: "skipped" | "error", reason: string, now: number): void {
+  /**
+   * Omite o da por fallida una ejecución programada que no llegó a empezar. Siempre avisa; si venía de
+   * una vigilancia, cuenta también lo que ha pasado, que es lo que se estaba esperando.
+   */
+  private closeWithoutRun(id: string, status: "skipped" | "error", reason: string, now: number, event?: WatchEvent): void {
     this.retries.delete(id);
     const task = this.opts.store.mutate(id, (t) => {
       t.lastStatus = status;
       setLastError(t, reason);
       reschedule(t, now);
     });
+    if (event) this.attended(id, task);
     this.opts.log(status === "skipped" ? "Tarea programada omitida." : "Tarea programada no pudo empezar.");
     if (!task) return;
-    this.opts.runs?.skip(id, status, reason, task.sessionId);
-    this.opts.runner.notify(task.sessionId ?? "", task.title, `No pude hacer la tarea «${task.title}»: ${lowerFirst(reason)}`, id);
+    this.opts.runs?.skip(id, status, event ? `${event.headline} ${reason}` : reason, task.sessionId);
+    const failed = `No pude hacer la tarea «${task.title}»: ${lowerFirst(reason)}`;
+    this.opts.runner.notify(task.sessionId ?? "", task.title, event ? `${eventText(event)}\n${failed}` : failed, id);
   }
 }

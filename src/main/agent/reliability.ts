@@ -6,7 +6,17 @@ export function fingerprint(value:unknown) {
       ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v)).digest("hex");
 }
 
-export function observation(name:string, action:unknown) {
+/** El reparto encarga cambios a alguno de sus subagentes. */
+export function changesSomething(task:unknown) {
+  const changes = (task as {changes?:unknown} | null)?.changes;
+  return changes === true || changes === "true";
+}
+
+export function observation(name:string, input:Record<string,unknown> = {}) {
+  const action = input.action;
+  // Si todos miran, repetir el reparto tras un reinicio no duplica ningún efecto.
+  if (name === "subagents") return Array.isArray(input.tasks) && !input.tasks.some(changesSomething);
+  if (name === "background_task" || name === "bots") return action === "list";
   if (name === "files") return ["read","list","stat"].includes(String(action));
   if (name === "computer") return ["screenshot","zoom","cursor_position"].includes(String(action));
   if (name === "browser") return ["tabs","read","screenshot"].includes(String(action));
@@ -31,7 +41,7 @@ export class CycleGuard {
     this.trail.push(key);
     if (this.trail.length > 32) this.trail.shift();
     if (this.budget >= 0) {
-      if (fresh && !failed && (observation(name,input.action) || name === "run_command" && String(text).startsWith("Código de salida: 0 "))) {
+      if (fresh && !failed && (observation(name,input) || name === "run_command" && String(text).startsWith("Código de salida: 0 "))) {
         this.budget = -1;
         this.trail = [key];
       } else if (--this.budget <= 0) this.blocked = true;

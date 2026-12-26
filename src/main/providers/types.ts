@@ -1,5 +1,6 @@
 // Contrato de los motores de conversación. Todos exponen la misma interfaz a main.
-import type { AssistantEvent, ProviderId, RequestApproval, SessionTurn, Settings } from "../../shared/types";
+import type { ShowImage } from "../agent/show-image";
+import type { AssistantEvent, ProviderId, RequestApproval, Session, SessionTurn, Settings } from "../../shared/types";
 import type { IMemory } from "../memory/types";
 import type { IHands } from "../hands/types";
 import type { IBrowser } from "../browser/browser";
@@ -8,12 +9,14 @@ import type { NotifyFn } from "../tasks/tool";
 import type { IScreenRouter } from "../screen/types";
 import type { IMcp } from "../mcp/toolset";
 import type { IExpressions } from "../expressions";
+import type { IBoard } from "../board/board";
 import type { ICamera } from "../camera";
 import type { IPhone } from "../phone";
 import type { IPc } from "../pc";
 import type { EngineAttachment } from "./attachments";
 import type { Interjection } from "./interject";
 import type { HistoryReader } from "../context/history";
+import type { CompleteFn } from "../context/compact";
 
 /** Credenciales resueltas para una petición. */
 export interface Credentials {
@@ -31,16 +34,31 @@ export interface EngineDeps {
   secureForm?: import("../secure-form").ISecureForm;
   progress?: () => import("./quota").TurnProgress | undefined;
   quotaFailure?: (error:unknown) => void;
+  /** Guarda los tiempos de cada paso (ver agent/pace.ts). */
+  pace?: (row: import("../agent/pace").PaceRow) => void;
   configuredProvider?: (id: ProviderId) => boolean;
   modelCatalog?: (s: Settings) => Promise<import("../../shared/types").ModelInfo[]>;
   linuxUI?: EngineDeps["windowsUI"];
-  windowsUI?: (key: string | undefined, signal: AbortSignal) => Promise<import("../agent/work").DesktopResult>;
+  /** Sin key lista los controles; con key actúa sobre uno; con write pone texto en un campo (solo Windows). */
+  windowsUI?: (key: string | undefined, signal: AbortSignal, write?: import("../agent/work").FieldWrite) => Promise<import("../agent/work").DesktopResult>;
   skillOptOut?: () => AbortSignal;
   skills?: Pick<import("../skills").SkillLibrary, "resolve" | "learningEnabled" | "learn"> & Partial<Pick<import("../skills").SkillLibrary,"lessons"|"saveLessons">>;
   /** Solo el texto visible de la conversación en curso. */
   history?: HistoryReader;
   getSummary?: () => string | undefined;
   saveCheckpoint?: (summary: string, previous?: SessionTurn[]) => void;
+  /** Hilo sin fin (la principal o un bot): lo hablado en el otro equipo que el motor aún no tiene. Pedirlo lo da por leído. */
+  news?: () => SessionTurn[];
+  /** Es un hilo que no se acaba: la conversación principal o la de un bot. */
+  longThread?: () => boolean;
+  /** Diario del hilo: los últimos días o los pedidos («20261224»). Vacío fuera de uno. */
+  diary?: (from?: string, to?: string) => string;
+  /** Las demás conversaciones guardadas, para buscar en ellas desde la principal si el usuario lo pide. */
+  otherSessions?: () => Iterable<Session>;
+  /** En la conversación de un bot, su trabajo (shared/bots.ts). Va en las instrucciones, antes que los recuerdos. */
+  persona?: () => string;
+  /** Crear bots (herramienta bots, ver main/bots.ts). La ofrecen como los encargos. */
+  bots?: import("../bots").IBots;
   getSettings: () => Settings;
   /**
    * Control de la pantalla: el router reparte entre este PC y el host emparejado (IComputer +
@@ -84,6 +102,8 @@ export interface EngineDeps {
    * cuentan para sus fallos.
    */
   hands: IHands;
+  /** Manda al chat una imagen que el modelo ya recibió (herramienta show_image). */
+  showImage?: ShowImage;
   /**
    * Navegador del Lemo Host (herramienta browser, ver browser/browser.ts). Los motores, al empezar
    * cada conversación (y en loadHistory), fijan si está activo con browser.isAvailable() (hay host
@@ -103,6 +123,11 @@ export interface EngineDeps {
    * de cada petición; sin él, la herramienta no se ofrece. Lo fijan los motores como tasks.
    */
   notify?: NotifyFn;
+  /**
+   * Encargos (herramienta background_task, ver errands/errands.ts): trabajos largos en una conversación aparte. Solo
+   * se ofrece en la conversación principal, que es donde isAvailable() lo permite. Lo fijan los motores como tasks.
+   */
+  errands?: import("../errands/errands").IErrands;
   /**
    * Servicios conectados por MCP (ver mcp/toolset.ts, contrato de McpToolset). Los motores, al empezar
    * cada conversación (y tras loadHistory, en la siguiente petición), toman `await mcp.toolset()` una
@@ -130,6 +155,12 @@ export interface EngineDeps {
    */
   camera?: ICamera;
   /**
+   * Placa ESP32 vinculada a este PC (herramienta esp32_board, ver board/tool.ts). Los motores la ofrecen
+   * con o sin visión mientras board.isAvailable(), y ejecutan sus llamadas con board.run, que pide su propio
+   * permiso. Opcional: sin él (cerebro del host), no se ofrece.
+   */
+  board?: IBoard;
+  /**
    * Teléfono del usuario (herramienta phone, ver phone.ts). Solo lo define el cerebro del host. Los
    * motores la ofrecen solo con visión y ejecutan sus llamadas con phone.run, que pide su propio
    * permiso; no cuenta para la aprobación ni los fallos del computer use. La captura vuelve como imagen.
@@ -147,6 +178,17 @@ export interface EngineDeps {
    * Opcional: sin él (cerebro del host), no se recogen.
    */
   takeInterjections?: () => Interjection[];
+  /**
+   * Subagentes (herramienta subagents, ver agent/subagents.ts). Los pone el router; los
+   * motores la ofrecen con o sin visión mientras subagents.isAvailable() y ejecutan sus llamadas con
+   * subagents.run. No cuenta para la aprobación ni los fallos del computer use.
+   */
+  subagents?: import("../agent/subagents").ISubagents;
+  /**
+   * Este motor es un subagente: usa el prompt de worker y solo las herramientas de workerTools, sin
+   * plan, preguntas al usuario ni delegación. Las demás capacidades de EngineDeps no se le pasan.
+   */
+  worker?: import("../agent/subagents").Worker;
 }
 
 /** Interfaz común de todos los motores (y del router que los elige). */
@@ -169,4 +211,6 @@ export interface IAssistant {
    * de esta conversación igual que al empezar una nueva, porque el historial ya no estará vacío.
    */
   loadHistory(turns: readonly SessionTurn[]): void;
+  /** Consulta suelta al modelo, sin herramientas y sin tocar la conversación. Lanza si falla. */
+  ask: CompleteFn;
 }

@@ -12,12 +12,21 @@ import {
   type Session,
   type SessionSummary,
   type SessionTurn,
+  type SharedFile,
 } from "../../shared/types";
-import { TOMBSTONE_TTL_MS, wins, type IndexEntry } from "../../shared/host-protocol";
+import { TOMBSTONE_TTL_MS, wins, type IndexEntry, type SessionFileEntry } from "../../shared/host-protocol";
+import { mergeSessions, mergeTurns, sameTurn } from "../../shared/merge-sessions";
+import { botIn, readBot, type Bot } from "../../shared/bots";
+import { isGroupId, readGroup, type Group } from "../../shared/groups";
+import { diaryId, diaryOf, readDiaryEntry, type DiaryEntry } from "../../shared/diary";
+import { MAIN_ID, segmentOf } from "../../shared/main-thread";
+import { RecordTable, type RecordDatabase } from "./record-table";
 import type { Checkpoint } from "../context/history";
 
 /** Máximo de conversaciones guardadas; al superarlo se borran las más antiguas. */
 export const MAX_SESSIONS = 200;
+/** Archivos que se recuerdan por conversación. */
+const MAX_SHARED_FILES = 100;
 
 const FILE_VERSION = 1;
 const ID_PATTERN = /^[a-z0-9-]{1,40}$/;
@@ -116,28 +125,6 @@ export interface SessionView {
   deleted?: boolean;
 }
 
-function sameTurn(a: SessionTurn | undefined, b: SessionTurn | undefined): boolean {
-  return !!a && !!b && a.at === b.at && a.role === b.role && a.text === b.text;
-}
-
-/** Conserva ambos lados si el chat se siguió en dos equipos durante una sincronización. */
-function mergeTurns(saved: readonly SessionTurn[], incoming: readonly SessionTurn[]): SessionTurn[] {
-  const counts = new Map<string, number>();
-  const key = (t: SessionTurn) => JSON.stringify([t.at, t.role, t.text]);
-  for (const t of saved) {
-    const id = key(t);
-    counts.set(id, (counts.get(id) ?? 0) + 1);
-  }
-  const merged = [...saved];
-  for (const t of incoming) {
-    const id = key(t);
-    const count = counts.get(id) ?? 0;
-    if (count) counts.set(id, count - 1);
-    else merged.push(t);
-  }
-  return merged.sort((a, b) => a.at - b.at);
-}
-
 import { RecoveryStore } from "../agent/recovery";
 export class SessionStore {
   recovery() {
@@ -145,10 +132,36 @@ export class SessionStore {
     return new RecoveryStore(path.join(this.dir(),"pending"),this.key);
   }
   private db?: DatabaseSync;
-  private active?: WeakRef<SessionView>;
+  /** Conversaciones abiertas: la que está delante y las de los encargos. */
+  private readonly active = new Set<WeakRef<SessionView>>();
   private key?: Buffer;
   private listeners: Array<() => void> = [];
+  private removedListeners: Array<(id: string) => void> = [];
+  private segmentListeners: Array<(id: string, removed: boolean) => void> = [];
+  private botListeners: Array<(gone: readonly string[]) => void> = [];
+  private goneBots: string[] = [];
+  private removed: string[] = [];
   private queue: Promise<void> = Promise.resolve();
+  private readonly base: RecordDatabase = {
+    open: () => this.db,
+    seal: (value, identity) => this.seal(value, identity),
+    unseal: (value, identity) => this.unseal(value, identity),
+    enqueue: (fn) => this.enqueue(fn),
+    changed: () => this.notify(),
+  };
+  /** El de la conversación principal. */
+  readonly diary = new RecordTable<DiaryEntry>(this.base, "diary", readDiaryEntry);
+  /** Los de los bots, cada entrada con el id del suyo. */
+  readonly botDiary = new RecordTable<DiaryEntry>(this.base, "bot_diary", readDiaryEntry);
+  readonly bots = new RecordTable<Bot>(
+    { ...this.base, enqueue: (fn) => this.enqueue(fn).then(() => this.tellBots()) },
+    "bots", readBot, (id, at) => this.forgetBot(id, at),
+  );
+  readonly groupDiary = new RecordTable<DiaryEntry>(this.base, "group_diary", readDiaryEntry);
+  readonly groups = new RecordTable<Group>(
+    { ...this.base, enqueue: (fn) => this.enqueue(fn).then(() => this.tellBots()) },
+    "groups", readGroup, (id, at) => this.forgetBot(id, at),
+  );
 
   private dir(): string {
     return path.join(app.getPath("userData"), "sessions");
@@ -179,7 +192,18 @@ export class SessionStore {
           PRIMARY KEY (session_id, position)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS tombstones (id TEXT PRIMARY KEY, deleted_at REAL NOT NULL);
+        -- Archivos que Lemo puso en el chat. Van aparte: el formato sincronizado no admite campos nuevos.
+        CREATE TABLE IF NOT EXISTS shared_files (
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          id TEXT NOT NULL, at REAL NOT NULL, body BLOB NOT NULL,
+          PRIMARY KEY (session_id, id)
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS imported (id TEXT PRIMARY KEY);
+        ${this.diary.schema}
+        ${this.botDiary.schema}
+        ${this.bots.schema}
+        ${this.groupDiary.schema}
+        ${this.groups.schema}
       `);
       const wrapped = db.prepare("SELECT value FROM settings WHERE name = 'key'").get()?.value as Uint8Array | undefined;
       if (wrapped) {
@@ -249,11 +273,128 @@ export class SessionStore {
     return (rows as unknown as SessionRow[]).map(row => this.summary(row));
   }
 
-  /** Solo hay un grabador de escritorio. Cerrar la vista libera también cualquier copia temporal. */
+  // ---------- La conversación principal, las de los bots y las de los grupos (ver shared/main-thread.ts) ----------
+
+  segments(thread = MAIN_ID): Array<{ id: string; count: number }> {
+    const rows = this.db?.prepare("SELECT id, message_count AS count FROM sessions WHERE id LIKE ?").all(`${thread}-%`) ?? [];
+    return (rows as Array<{ id: string; count: number }>).filter((row) => segmentOf(row.id)?.thread === thread);
+  }
+
+  /** Cambió la lista de bots o la de grupos, aquí o en otro equipo. `gone`: los que se borraron. */
+  onBots(cb: (gone: readonly string[]) => void): void {
+    this.botListeners.push(cb);
+  }
+
+  private tellBots(): void {
+    const gone = this.goneBots.splice(0);
+    for (const cb of this.botListeners) {
+      try { cb(gone); } catch { /* Un oyente no debe romper el almacén. */ }
+    }
+  }
+
+  /** El diario en el que escribe un hilo. */
+  diaryOf(thread: string): RecordTable<DiaryEntry> {
+    return thread === MAIN_ID ? this.diary : isGroupId(thread) ? this.groupDiary : this.botDiary;
+  }
+
+  /** Con el bot o el grupo se van su hilo, su diario y las conversaciones de sus tareas. Sus recuerdos los borra quien escucha onBots. */
+  private forgetBot(id: string, at: number): void {
+    this.goneBots.push(id);
+    this.transaction(() => {
+      for (const chat of this.ids()) if ((segmentOf(chat)?.thread ?? botIn(chat)) === id) this.delete(chat, at);
+      const diary = this.diaryOf(id);
+      for (const e of diary.index()) if (diaryOf(e.id)?.thread === id) diary.forget(e.id, at);
+    });
+  }
+
+  readSegment(id: string, from: number, to: number): SessionTurn[] {
+    return Array.from(this.readMessages(id, from, to));
+  }
+
+  /** Nombre con el que este PC escribe sus tramos. Propio de cada uno: puede haber varios con el mismo portátil. */
+  writer(): string {
+    const db = this.db;
+    // Sin base de datos no se guarda nada y el nombre da igual.
+    if (!db) return "pc";
+    const saved = db.prepare("SELECT value FROM settings WHERE name = 'writer'").get()?.value as Uint8Array | undefined;
+    if (saved) return Buffer.from(saved).toString("utf8");
+    let name = "pc";
+    for (let i = 0; i < 4; i++) name += ID_ALPHABET[crypto.randomInt(ID_ALPHABET.length)];
+    db.prepare("INSERT INTO settings (name, value) VALUES ('writer', ?)").run(Buffer.from(name));
+    return name;
+  }
+
+  threadCheckpoint(thread: string): unknown {
+    const saved = this.db?.prepare("SELECT value FROM settings WHERE name = ?").get(thread)?.value as Uint8Array | undefined;
+    if (!saved) return undefined;
+    try {
+      return this.unseal(saved, `${thread}:checkpoint`);
+    } catch {
+      console.warn("No pude recuperar el resumen de una conversación.");
+      return undefined;
+    }
+  }
+
+  saveThreadCheckpoint(thread: string, value: unknown): Promise<void> {
+    return this.enqueue(() => {
+      this.database().prepare("INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)")
+        .run(thread, this.seal(value, `${thread}:checkpoint`));
+    });
+  }
+
+  /** Encargos sin terminar y los últimos terminados (main/errands). */
+  openWork(kind: "encargos" | "mensajes"): unknown {
+    const saved = this.db?.prepare("SELECT value FROM settings WHERE name = ?").get(kind)?.value as Uint8Array | undefined;
+    if (!saved) return undefined;
+    try {
+      return this.unseal(saved, kind);
+    } catch {
+      console.warn(`No pude leer los ${kind} guardados.`);
+      return undefined;
+    }
+  }
+
+  /** undefined: borra lo que hubiera. */
+  saveOpenWork(kind: "encargos" | "mensajes", value: unknown): Promise<void> {
+    return this.enqueue(() => {
+      const db = this.database();
+      if (value === undefined) db.prepare("DELETE FROM settings WHERE name = ?").run(kind);
+      else db.prepare("INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)").run(kind, this.seal(value, kind));
+    });
+  }
+
+  has(id: string): boolean {
+    return this.row(id) !== undefined;
+  }
+
+  /** Avisa de cada tramo que cambió desde fuera (llegó del otro equipo) o que se borró. */
+  onSegment(cb: (id: string, removed: boolean) => void): void {
+    this.segmentListeners.push(cb);
+  }
+
+  private tellSegment(id: string, removed: boolean): void {
+    if (!segmentOf(id)) return;
+    for (const cb of this.segmentListeners) {
+      try { cb(id, removed); } catch { /* Un oyente no debe romper el almacén. */ }
+    }
+  }
+
+  /** Cerrar la vista libera también cualquier copia temporal. */
   track(session: Session): SessionView {
     const view = { id: session.id, offset: session.messageCount - session.messages.length, initialCount: session.messageCount };
-    this.active = new WeakRef(view);
+    this.active.add(new WeakRef(view));
     return view;
+  }
+
+  /** Las vistas abiertas de una conversación. */
+  private views(id: string): SessionView[] {
+    const found: SessionView[] = [];
+    for (const ref of this.active) {
+      const view = ref.deref();
+      if (!view) this.active.delete(ref);
+      else if (view.id === id) found.push(view);
+    }
+    return found;
   }
 
   *readPrefix(view: SessionView, start: number, end: number, reverse = false): Generator<SessionTurn> {
@@ -365,7 +506,7 @@ export class SessionStore {
       ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, message_count = excluded.message_count,
         details = excluded.details, checkpoint = excluded.checkpoint
     `).run(id, updatedAt, messageCount, details, compacted);
-    if (start === 0) db.prepare("DELETE FROM messages WHERE session_id = ?").run(id);
+    db.prepare("DELETE FROM messages WHERE session_id = ? AND position >= ?").run(id, start);
     const insert = db.prepare("INSERT INTO messages (session_id, position, body) VALUES (?, ?, ?)");
     for (let i = start; i < messageCount; i++) {
       insert.run(id, i, this.seal(messages[i - offset], id + ":" + i));
@@ -394,16 +535,58 @@ export class SessionStore {
     });
   }
 
+  /** Apunta un archivo en una conversación ya guardada (si no lo está, no hace nada). */
+  addSharedFile(sessionId: string, file: SharedFile, at: number): Promise<void> {
+    return this.enqueue(() => {
+      if (!this.row(sessionId)) return;
+      const db = this.database();
+      db.prepare("INSERT OR REPLACE INTO shared_files VALUES (?, ?, ?, ?)")
+        .run(sessionId, file.id, at, this.seal(file, sessionId + ":file:" + file.id));
+      db.prepare(`DELETE FROM shared_files WHERE session_id = ? AND id IN (
+        SELECT id FROM shared_files WHERE session_id = ? ORDER BY at DESC LIMIT -1 OFFSET ?)`)
+        .run(sessionId, sessionId, MAX_SHARED_FILES);
+    });
+  }
+
+  async sharedFiles(sessionId: string): Promise<SessionFileEntry[]> {
+    await this.queue;
+    const rows = this.db?.prepare("SELECT id, at, body FROM shared_files WHERE session_id = ? ORDER BY at").all(sessionId) ?? [];
+    const out: SessionFileEntry[] = [];
+    for (const row of rows) {
+      try {
+        out.push({ file: this.unseal<SharedFile>(row.body as Uint8Array, sessionId + ":file:" + String(row.id)), at: Number(row.at) });
+      } catch {
+        // Una fila estropeada no debe esconder las demás.
+      }
+    }
+    return out;
+  }
+
+  ids(): string[] {
+    return (this.db?.prepare("SELECT id FROM sessions").all() ?? []).map((row) => String(row.id));
+  }
+
+  /** Avisa de cada conversación borrada (para quitar lo que guarda fuera de la base). */
+  onRemoved(cb: (id: string) => void): void {
+    this.removedListeners.push(cb);
+  }
+
   private delete(id: string, at: number): void {
-    this.recovery().clear(id);
+    const segment = segmentOf(id);
+    this.recovery().clear(segment?.thread ?? id);
     const db = this.database();
+    // El resumen del hilo y el diario de ese día podían hablar de lo borrado.
+    if (segment) {
+      db.prepare("DELETE FROM settings WHERE name = ?").run(segment.thread);
+      this.diaryOf(segment.thread).forget(diaryId(segment.thread, segment.day), at);
+    }
     db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+    this.removed.push(id);
     db.prepare(`
       INSERT INTO tombstones VALUES (?, ?)
       ON CONFLICT(id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
     `).run(id, at);
-    const active = this.active?.deref();
-    if (active?.id === id) active.deleted = true;
+    for (const view of this.views(id)) view.deleted = true;
   }
 
   index(): IndexEntry[] {
@@ -421,28 +604,31 @@ export class SessionStore {
     if (typeof at === "number") return { id, deletedAt: at };
   }
 
+  /**
+   * Aplica la versión del host. Lo que solo tenía este PC se conserva: una versión más reciente
+   * puede no traerlo (se siguió el chat en los dos sitios, o un host antiguo mandó solo los últimos 1000).
+   */
   applyRemote(value: Session): Promise<void> {
     return this.enqueue(() => {
       const clean = sanitizeSession(value);
-      if (!clean || !wins({ id: clean.id, updatedAt: clean.updatedAt }, this.entryOf(clean.id))) return;
+      if (!clean) return;
       const local = this.get(clean.id);
-      const checkpoint = this.checkpoint(clean.id);
-      let prefix = local?.messages.every((t, i) => sameTurn(t, clean.messages[i])) ?? false;
-      // Un host antiguo puede enviar una versión reciente que solo contiene los últimos 1000.
-      // Una copia recortada no debe sustituir el historial completo del PC.
-      if (local && local.messageCount >= 1000 && clean.messageCount === 1000 && !prefix) {
-        clean.messages = mergeTurns(local.messages, clean.messages);
-        clean.messageCount = clean.messages.length;
-        prefix = local.messages.every((t, i) => sameTurn(t, clean.messages[i]));
-      }
+      const next = local ? mergeSessions(local, clean) : clean;
+      if (!wins({ id: next.id, updatedAt: next.updatedAt }, this.entryOf(next.id))) return;
+      // Hasta aquí no cambia nada de lo que ya había.
+      let common = 0;
+      while (local && sameTurn(local.messages[common], next.messages[common])) common++;
+      const checkpoint = this.checkpoint(next.id);
       this.transaction(() => {
-        this.write(clean, prefix ? local!.messageCount : 0, prefix ? checkpoint : undefined);
+        this.write(next, common, checkpoint && checkpoint.through <= common ? checkpoint : undefined);
         this.prune();
       });
-      const active = this.active?.deref();
-      if (local && !prefix && active?.id === clean.id && !active.deleted) {
-        active.replacedPrefix ??= local.messages.slice(0, active.offset);
+      if (local && common < local.messageCount) {
+        for (const view of this.views(next.id)) if (!view.deleted) view.replacedPrefix ??= local.messages.slice(0, view.offset);
       }
+      this.tellSegment(next.id, false);
+      // El host aún no tiene lo de aquí: hay que mandarle la unión.
+      if (next.updatedAt > clean.updatedAt) this.notify();
     });
   }
 
@@ -467,9 +653,11 @@ export class SessionStore {
   private prune(): void {
     const db = this.database();
     const now = Date.now();
-    const excess = db.prepare("SELECT id FROM sessions ORDER BY updated_at DESC, id LIMIT -1 OFFSET ?").all(MAX_SESSIONS);
+    // Los tramos de los hilos sin fin no cuentan ni se borran por antiguos.
+    const excess = db.prepare("SELECT id FROM sessions WHERE id NOT GLOB 'principal-[0-9]*' AND id NOT GLOB 'bot-??????-[0-9]*' AND id NOT GLOB 'grupo-??????-[0-9]*' ORDER BY updated_at DESC, id LIMIT -1 OFFSET ?").all(MAX_SESSIONS);
     for (const { id } of excess) this.delete(String(id), now);
     db.prepare("DELETE FROM tombstones WHERE deleted_at < ?").run(now - TOMBSTONE_TTL_MS);
+    for (const table of [this.diary, this.botDiary, this.bots, this.groupDiary, this.groups]) table.prune(now);
   }
 
   private transaction(fn: () => void): void {
@@ -485,7 +673,16 @@ export class SessionStore {
   }
 
   private enqueue(fn: () => void): Promise<void> {
-    const result = this.queue.then(fn, fn);
+    const run = () => {
+      this.removed = [];
+      fn();
+      // Solo si todo fue bien: si la transacción se deshizo, la conversación sigue y sus imágenes también.
+      for (const id of this.removed) {
+        for (const cb of this.removedListeners) cb(id);
+        this.tellSegment(id, true);
+      }
+    };
+    const result = this.queue.then(run, run);
     this.queue = result.catch(() => undefined);
     return result;
   }

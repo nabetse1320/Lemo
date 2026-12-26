@@ -6,5 +6,12 @@ out/
 .env.*
 release/
 native/*/target/
+native/tts/
+firmware/*/build/
 native/whisper/build/
 native/whisper/whisper.cpp/
+
+# Firebase (avisos por FCM): la configuración de la app y cualquier clave de cuenta de servicio.
+android/app/google-services.json
+*firebase-adminsdk*.json
+fcm-key.json

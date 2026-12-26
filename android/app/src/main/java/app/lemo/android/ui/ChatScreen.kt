@@ -1,10 +1,16 @@
 package app.lemo.android.ui
 
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.FloatingActionButtonDefaults
 import app.lemo.android.ui.theme.glass
+import app.lemo.android.ui.theme.LocalGlass
 import app.lemo.android.ui.theme.accentFill
 import app.lemo.android.ui.theme.GlassSurface
-import app.lemo.android.ui.theme.LocalGlass
 import app.lemo.android.ui.theme.BackdropSource
 import app.lemo.android.ui.theme.LocalBackdrop
 import app.lemo.android.ui.theme.backdropSource
@@ -24,7 +30,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -32,8 +37,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,7 +50,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,6 +61,12 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import app.lemo.android.protocol.MAIN_ID
+import app.lemo.android.protocol.isThread
+import app.lemo.android.protocol.joinNames
+import app.lemo.android.protocol.membersOf
+import app.lemo.android.protocol.errandsIn
+import app.lemo.android.protocol.pendingFor
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -99,7 +108,7 @@ private val SUGGESTIONS = listOf(
 /** Conversación: cabecera, vista previa de la pantalla del host, historial, permisos y entrada. */
 @Composable
 fun ChatScreen(vm: AppViewModel) {
-    val chat by vm.chat.collectAsStateWithLifecycle()
+    val chat = shownChat(vm)
     val approvals by vm.approvals.collectAsStateWithLifecycle()
     val speak by vm.speakReplies.collectAsStateWithLifecycle()
     val config by vm.config.collectAsStateWithLifecycle()
@@ -108,11 +117,24 @@ fun ChatScreen(vm: AppViewModel) {
     val scope = rememberCoroutineScope()
     var followBottom by remember { mutableStateOf(true) }
 
-    BackHandler(onBack = vm::backToSessions)
+    BackHandler(onBack = vm::leaveOpenChat)
+
+    // Lo que se ve en la caja: su propio estado, no la copia que vuelve de «chat».
+    val input = rememberSyncedText(vm.chat, { it.input }, vm::onInputChange)
 
     val sessionsUi by vm.sessions.collectAsStateWithLifecycle()
     var brainOpen by remember { mutableStateOf(false) }
     if (brainOpen) BrainDialog(vm, sessionsUi.brain) { brainOpen = false }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val openId = chat.sessionId
+    val bots by vm.bots.collectAsStateWithLifecycle()
+    val bot = bots?.find { it.bot.id == openId }?.bot
+    val groups by vm.groups.collectAsStateWithLifecycle()
+    val group = groups?.find { it.group.id == openId }?.group
+    val members = remember(group, bots) { group?.membersOf(bots.orEmpty().map { it.bot }).orEmpty() }
+    if (confirmDelete && openId != null) {
+        DeleteSessionDialog(chat.title, onDelete = { vm.deleteSession(openId) }, onDismiss = { confirmDelete = false })
+    }
     // Adjuntar: cualquier archivo (fotos, videos, documentos…).
     val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         vm.addAttachments(uris)
@@ -123,6 +145,7 @@ fun ChatScreen(vm: AppViewModel) {
         if (granted) vm.startDictation() else vm.showMessage("Necesito permiso del micrófono para dictar.")
     }
     val call by vm.call.collectAsStateWithLifecycle()
+    val offline by vm.offline.collectAsStateWithLifecycle()
     val callMicLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) vm.startCall() else vm.showMessage("Necesito permiso del micrófono para la llamada.")
     }
@@ -137,10 +160,16 @@ fun ChatScreen(vm: AppViewModel) {
         if (chat.items.isNotEmpty() && followBottom) listState.scrollToItem(chat.items.lastIndex)
     }
 
+    LoadOlderDays(listState, chat.older, vm::loadOlderDays)
+    var dayToDelete by remember { mutableStateOf<String?>(null) }
+    dayToDelete?.let { day -> DeleteDayDialog(day, onDelete = { vm.deleteDay(day) }, onDismiss = { dayToDelete = null }) }
+    val hasMain by vm.hasMain.collectAsStateWithLifecycle()
+
     val hostName = config?.hostName?.takeIf { it.isNotBlank() } ?: "el portátil"
-    val sessionApprovals = chat.sessionId?.let { id -> approvals.values.filter { it.sessionId == id } }.orEmpty()
+    val errands by vm.errands.collectAsStateWithLifecycle()
+    val sessionApprovals = pendingFor(approvals.values, chat.sessionId, errands) { it.sessionId }
     val secureForms by vm.secureForms.collectAsStateWithLifecycle()
-    val sessionForms = chat.sessionId?.let { id -> secureForms.values.filter { it.sessionId == id } }.orEmpty()
+    val sessionForms = pendingFor(secureForms.values, chat.sessionId, errands) { it.sessionId }
     // Con un formulario seguro abierto, Android no deja capturar la pantalla de la app.
     val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
     androidx.compose.runtime.DisposableEffect(activity, sessionForms.isNotEmpty()) {
@@ -169,11 +198,17 @@ fun ChatScreen(vm: AppViewModel) {
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topInset + 12.dp, bottom = bottomInset + 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            items(chat.items, key = { it.key }) { item ->
+            itemsIndexed(chat.items, key = { _, item -> item.key }) { i, item ->
                 ChatItemView(
                     item = item,
                     onDownload = vm::downloadFile,
                     onOpen = vm::openFile,
+                    media = vm.media,
+                    onDeleteDay = { dayToDelete = it },
+                    onUndoMemories = vm::undoMemories,
+                    onOpenChat = vm::openLinked,
+                    who = chat.items.nameAt(i),
+                    bots = bots,
                 )
             }
         }
@@ -181,8 +216,19 @@ fun ChatScreen(vm: AppViewModel) {
         Box(modifier = Modifier.fillMaxSize().padding(top = topInset, bottom = bottomInset)) {
             when {
                 chat.loading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                chat.loadingOlder -> CircularProgressIndicator(
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp).size(22.dp),
+                    strokeWidth = 2.dp,
+                )
                 chat.items.isEmpty() -> EmptyChat(
-                    hostName = hostName,
+                    looks = members.map { it.look },
+                    title = group?.name ?: if (bot == null) "¿En qué te ayudo?" else "Soy ${bot.name}",
+                    about = when {
+                        group != null -> "Aquí hablas con ${joinNames(members)}. Escribe @ y un nombre para llamar a uno."
+                        else -> bot?.instructions ?: "Trabajo desde $hostName: puedo usar sus archivos, sus comandos y su pantalla."
+                    },
+                    // Una sugerencia sustituiría lo escrito o lo compartido.
+                    suggest = bot == null && group == null && chat.input.isBlank() && chat.attachments.isEmpty() && !chat.preparing,
                     onSuggestion = { text ->
                         vm.onInputChange(text)
                         vm.sendMessage()
@@ -200,18 +246,39 @@ fun ChatScreen(vm: AppViewModel) {
         ) {
         ChatHeader(
             title = chat.title,
+            looks = members.map { it.look },
             subtitle = when {
-                chat.busy -> "Pensando…"
-                sessionsUi.brain?.model?.isNotBlank() == true -> sessionsUi.brain!!.let { it.provider + " · " + it.model }
+                chat.busy -> chat.speaker?.let { "Turno de ${it.name}" } ?: "Pensando…"
+                group != null -> joinNames(members)
+                bot?.model != null -> bot.model
+                !sessionsUi.brain?.model.isNullOrBlank() -> sessionsUi.brain?.model.orEmpty()
                 chat.subtitle.isNotBlank() -> chat.subtitle
                 else -> "En $hostName"
             },
             busy = chat.busy,
+            offline = offlineText(offline, chat.stale),
             speak = speak,
             inCall = call.active,
-            onBack = vm::backToSessions,
-            onBrain = { brainOpen = true },
-            onToggleSpeak = { vm.setSpeakReplies(!speak) },
+            onBack = vm::leaveOpenChat,
+            backLabel = vm.backLabel(chat.trail.lastOrNull()),
+            menu = { close ->
+                if (hasMain && chat.sessionId != MAIN_ID) {
+                    MenuItem("Ir a Lemo", Icons.Filled.Home) { close(); vm.openMain() }
+                }
+                if (chat.sessionId != null) {
+                    MenuItem("Nueva conversación", Icons.Filled.Add) { close(); vm.openChat(null) }
+                }
+                MenuItem("Leer las respuestas", LemoIcons.VolumeUp, checked = speak) { vm.setSpeakReplies(!speak) }
+                MenuItem("Pantalla del portátil", LemoIcons.Screen) { close(); vm.openRemoteScreen(chat.sessionId) }
+                MenuItem("IA del portátil", Icons.Filled.Settings) { close(); brainOpen = true }
+                if (bot != null) MenuItem("Editar bot", Icons.Filled.Edit) { close(); vm.editBot(bot) }
+                if (group != null) MenuItem("Editar grupo", Icons.Filled.Edit) { close(); vm.editGroup(group) }
+                // Las que no se acaban se borran por días.
+                if (chat.sessionId != null && !isThread(chat.sessionId)) {
+                    MenuItem("Borrar conversación", Icons.Filled.Delete) { close(); confirmDelete = true }
+                }
+            },
+            onMuteReplies = { vm.setSpeakReplies(false) },
             onCall = {
                 if (call.active) {
                     vm.hangUpCall()
@@ -266,42 +333,55 @@ fun ChatScreen(vm: AppViewModel) {
         ) {
             val speaking by vm.speaking.collectAsStateWithLifecycle()
             if (call.active) {
-                CallBar(call, onInterrupt = vm::interruptCall, onHangUp = { vm.hangUpCall() })
+                CallBar(call, onInterrupt = vm::interruptCall, onVoiceInterrupt = vm::setVoiceInterrupt, onHangUp = { vm.hangUpCall() })
             } else {
                 SpeechBar(speaking, onSkip = vm::skipSpeech, onMute = vm::muteSpeech)
             }
-            val status = chat.status ?: if (chat.busy && sessionApprovals.isEmpty() && sessionForms.isEmpty()) "Lemo está pensando…" else null
-            if (status != null) StatusLine(status)
-
-            sessionApprovals.forEach { approval ->
+            val status = chat.status ?: when {
+                chat.preparing -> "Preparando los archivos…"
+                chat.busy && sessionApprovals.none { it.second == null } && sessionForms.none { it.second == null } -> chat.speaker?.let { "Turno de ${it.name}" } ?: "Pensando…"
+                else -> null
+            }
+            ErrandsBar(errandsIn(chat.sessionId, errands), onOpen = { vm.openLinked(it.chat) }, onStop = vm::stopErrand)
+            sessionApprovals.forEach { (approval, errand) ->
                 ApprovalCard(
                     approval = approval,
                     onAnswer = vm::respondApproval,
                     onOpenScreen = { vm.openRemoteScreen(approval.sessionId) },
+                    errand = errand,
                 )
             }
 
-            sessionForms.forEach { form ->
-                SecureFormCard(form = form, onSubmit = { id, values -> vm.submitSecureForm(id, values) })
+            sessionForms.forEach { (form, errand) ->
+                SecureFormCard(form = form, onSubmit = { id, values -> vm.submitSecureForm(id, values) }, errand = errand)
             }
 
             if (chat.attachments.isNotEmpty()) {
                 AttachmentTray(
                     attachments = chat.attachments,
-                    supported = sessionsUi.brain?.attachments,
+                    // De un modelo propio no se sabe qué admite: decide el portátil.
+                    supported = sessionsUi.brain?.attachments.takeIf { bot?.provider == null && group == null },
                     model = sessionsUi.brain?.model.orEmpty(),
                     onRemove = vm::removeAttachment,
                 )
             }
 
+            MentionBar(input, members)
+            // Quien trabaja se asoma por detrás de la caja de escribir.
+            WhoWorks(
+                status,
+                look = chat.speaker?.let { who -> members.find { it.id == who.id } }?.look ?: LocalLook.current,
+                talking = chat.status == null && (chat.items.lastOrNull() as? ChatItem.Lemo)?.let { it.streaming && it.text.isNotEmpty() } == true,
+            )
             Composer(
-                input = chat.input,
+                input = input,
+                placeholder = writeTo(bot, group),
                 hasAttachments = chat.attachments.isNotEmpty(),
                 onAttach = { pickLauncher.launch("*/*") },
                 busy = chat.busy,
                 sending = chat.sending,
+                preparing = chat.preparing,
                 listening = chat.listening,
-                onInputChange = vm::onInputChange,
                 onSend = vm::sendMessage,
                 onStop = vm::stopGeneration,
                 onMic = {
@@ -324,18 +404,24 @@ fun ChatScreen(vm: AppViewModel) {
 @Composable
 private fun ChatHeader(
     title: String,
+    /** Los de un grupo. Si no lo es, sale con quien se habla (LocalLook). */
+    looks: List<Look>,
     subtitle: String,
     busy: Boolean,
+    offline: String?,
     speak: Boolean,
     inCall: Boolean,
     onBack: () -> Unit,
-    onBrain: () -> Unit,
-    onToggleSpeak: () -> Unit,
+    backLabel: String,
+    onMuteReplies: () -> Unit,
     onCall: () -> Unit,
+    /** Opciones de «⋮»; recibe cómo cerrarlo. */
+    menu: @Composable (close: () -> Unit) -> Unit,
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
     // Barra de cristal con las esquinas de abajo redondeadas: los mensajes pasan por debajo.
     GlassSurface(
-        shape = RoundedCornerShape(bottomStart = 26.dp, bottomEnd = 26.dp),
+        shape = RoundedCornerShape(bottomStart = 30.dp, bottomEnd = 30.dp),
         strong = true,
         elevation = 8.dp,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -343,21 +429,16 @@ private fun ChatHeader(
     ) {
         Column(Modifier.statusBarsPadding()) {
             Row(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 4.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 66.dp).padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver a las conversaciones")
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = backLabel)
                 }
-                LemoAvatar(size = 36.dp, busy = busy)
+                if (looks.isEmpty()) LemoAvatar(size = 46.dp, busy = busy) else Faces(looks.take(4), 34.dp)
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(
-                        title,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         subtitle,
                         style = MaterialTheme.typography.labelMedium,
@@ -366,6 +447,12 @@ private fun ChatHeader(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                // Solo mientras está encendida: así se sabe que Lemo va a hablar y se apaga de un toque.
+                if (speak) {
+                    IconButton(onClick = onMuteReplies) {
+                        Icon(LemoIcons.VolumeUp, contentDescription = "Dejar de leer las respuestas", tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
                 IconButton(onClick = onCall) {
                     Icon(
                         Icons.Filled.Call,
@@ -373,55 +460,46 @@ private fun ChatHeader(
                         tint = if (inCall) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onBrain) {
-                    Icon(Icons.Filled.Settings, contentDescription = "IA del portátil")
-                }
-                IconButton(onClick = onToggleSpeak) {
-                    Icon(
-                        imageVector = if (speak) LemoIcons.VolumeUp else LemoIcons.VolumeOff,
-                        contentDescription = if (speak) "Dejar de leer las respuestas" else "Leer respuestas en voz alta",
-                        tint = if (speak) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                Box {
+                    IconButton(onClick = { menuOpen = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = "Más opciones")
+                    }
+                    LemoMenu(menuOpen, onDismiss = { menuOpen = false }) { menu { menuOpen = false } }
                 }
             }
+            // Debajo y a todo lo ancho: junto al título no cabe.
+            if (offline != null) OfflineNote(offline, modifier = Modifier.padding(start = 20.dp, end = 16.dp, bottom = 8.dp))
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EmptyChat(hostName: String, onSuggestion: (String) -> Unit) {
+private fun EmptyChat(looks: List<Look>, title: String, about: String, suggest: Boolean, onSuggestion: (String) -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize().padding(horizontal = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        LemoAvatar(size = 88.dp)
-        Spacer(Modifier.size(16.dp))
-        Text("¿En qué te ayudo?", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        if (looks.isEmpty()) LemoAvatar(size = 156.dp, modifier = Modifier.bobbing(7.dp)) else Faces(looks.take(5), 88.dp, Modifier.bobbing())
+        Spacer(Modifier.size(18.dp))
+        Text(title, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
         Spacer(Modifier.size(6.dp))
         Text(
-            "Trabajo desde $hostName: puedo usar sus archivos, sus comandos y su pantalla.",
+            about,
             style = MaterialTheme.typography.bodyMedium,
+            maxLines = 8,
+            overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.size(20.dp))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SUGGESTIONS.forEach { text ->
-                GlassSurface(
-                    onClick = { onSuggestion(text) },
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    Text(
-                        text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    )
-                }
+        for (text in if (suggest) SUGGESTIONS else emptyList()) {
+            GlassSurface(
+                onClick = { onSuggestion(text) },
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            ) {
+                Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp))
             }
         }
     }
@@ -430,13 +508,14 @@ private fun EmptyChat(hostName: String, onSuggestion: (String) -> Unit) {
 /** Caja de escritura en forma de píldora, con dictado dentro y botón de enviar/detener al lado. */
 @Composable
 private fun Composer(
-    input: String,
+    input: SyncedText,
+    placeholder: String,
     hasAttachments: Boolean,
     onAttach: () -> Unit,
     busy: Boolean,
     sending: Boolean,
+    preparing: Boolean,
     listening: Boolean,
-    onInputChange: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
     onMic: () -> Unit,
@@ -459,9 +538,9 @@ private fun Composer(
         val field: @Composable () -> Unit = {
             Row(verticalAlignment = Alignment.Bottom) {
                 TextField(
-                    value = input,
-                    onValueChange = onInputChange,
-                    placeholder = { Text(if (listening) "Te escucho…" else "Pídele algo a Lemo…") },
+                    value = input.value,
+                    onValueChange = input.onValueChange,
+                    placeholder = { Text(if (listening) "Te escucho…" else placeholder) },
                     maxLines = 6,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     colors = TextFieldDefaults.colors(
@@ -506,7 +585,7 @@ private fun Composer(
         // En la gota, el botón va dentro de un círculo de cristal un poco mayor.
         val slot = if (liquid) with(group) { Modifier.size(58.dp).part(1, CircleShape).padding(6.dp) } else Modifier.size(52.dp)
         // Con Lemo trabajando: si hay algo escrito, Enviar (va en cola); si no, Detener.
-        if (busy && input.isBlank() && !hasAttachments && !sending) {
+        if (busy && input.text.isBlank() && !hasAttachments && !sending) {
             FilledIconButton(
                 onClick = onStop,
                 modifier = slot,
@@ -518,7 +597,7 @@ private fun Composer(
                 Icon(LemoIcons.Stop, contentDescription = "Detener")
             }
         } else {
-            val canSend = (input.isNotBlank() || hasAttachments) && !sending
+            val canSend = (input.text.isNotBlank() || hasAttachments) && !sending && !preparing
             FilledIconButton(
                 onClick = onSend,
                 enabled = canSend,

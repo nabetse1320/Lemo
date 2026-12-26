@@ -21,6 +21,18 @@ if (process.platform === "win32") {
       .map(name => "/r:" + join(root, "System32", "WinMetadata", name + ".winmd")),
     "scripts\\esp-ble.cs",
   ], { stdio: "inherit", windowsHide: true });
+  // Lector de la placa táctil por USB (firmware/esp-tactil).
+  execFileSync(join(framework, "csc.exe"), ["/nologo", "/target:exe", "/out:dist\\esp-usb.exe", "scripts\\esp-usb.cs"],
+    { stdio: "inherit", windowsHide: true });
+  // Sucesos de Windows para las reglas de la placa (src/main/board).
+  execFileSync(join(framework, "csc.exe"), [
+    "/nologo", "/target:exe", "/out:dist\\pc-events.exe",
+    ...["System.Runtime", "System.Runtime.WindowsRuntime", "System.Runtime.InteropServices.WindowsRuntime"]
+      .map(name => "/r:" + join(framework, name + ".dll")),
+    ...["Windows.Foundation", "Windows.UI", "Windows.ApplicationModel", "Windows.Storage"]
+      .map(name => "/r:" + join(root, "System32", "WinMetadata", name + ".winmd")),
+    "scripts\\pc-events.cs",
+  ], { stdio: "inherit", windowsHide: true });
 }
 
 const common = { bundle: true, sourcemap: true, logLevel: "info", target: "es2022" };
@@ -62,6 +74,14 @@ await Promise.all([
     outfile: "dist/renderer.js",
     platform: "browser",
     format: "iife",
+  }),
+  // Proceso de voz (sherpa-onnx), aparte de main: src/main/tts/engine.ts lo arranca.
+  build({
+    ...common,
+    entryPoints: ["src/main/tts/worker.ts"],
+    outfile: "dist/tts-worker.js",
+    platform: "node",
+    format: "cjs",
   }),
   // Ventana «Pantalla de <host>»: su preload (solo VIEWER_IPC) y su página.
   build({

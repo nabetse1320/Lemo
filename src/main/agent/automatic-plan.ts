@@ -73,6 +73,11 @@ export function listedRequirements(text:string) {
   return items.length>=2 && items.length<=10 ? items.map((_,i)=>"Requisito "+(i+1)+" de la lista del usuario") : [];
 }
 
+/** Habla de subagentes o pide desplegar agentes. No distingue si los pide o pregunta por ellos: eso lo decide el modelo. */
+export function mentionsSubagents(text:string) {
+  return /\bsub[- ]?agent(?:e|es|s)?\b|\b(?:desplieg\w*|desplegar|lanza\w*|usa\w*|pon|reparte\w*|deploy|spawn|use)\s+(?:\S+\s+){0,3}?(?:agentes|agents)\b/.test(normalize(text));
+}
+
 export function needsPlan(text:string) {
   const q = normalize(text.replace(literal," "));
   if (/^(?:¿?como |que es |what is )|sin plan|no planifiques|solo (?:un |el )?plan|solo explica/.test(q)) return false;

@@ -243,12 +243,14 @@ for (const provider of ["custom", "openai", "anthropic"] as const) {
     const input = n === 8 || n === 19 ? 80_000 : 2000;
     return { call, id: "c" + n, name, input, args: JSON.stringify(inputArgs) };
   }
+  // Casi todo sale de la caché del proveedor, y a veces todo: también ocupa contexto.
+  const cachedOf = (input: number) => input >= 80_000 ? input : input - 100;
   const client = {
     chat: { completions: { create: async (body: any) => {
       if (!body.stream) return { choices: [{ message: { content: summary(body) } }] };
       const { call, id, name, args, input } = respond(body);
       const delta = call ? { tool_calls: [{ index: 0, id, function: { name, arguments: args } }] } : { content: "fin" };
-      return [{ choices: [{ delta, finish_reason: call ? "tool_calls" : "stop" }], usage: { prompt_tokens: input, completion_tokens: 1 } }];
+      return [{ choices: [{ delta, finish_reason: call ? "tool_calls" : "stop" }], usage: { prompt_tokens: input, completion_tokens: 1, prompt_tokens_details: { cached_tokens: cachedOf(input) } } }];
     } } },
     responses: { create: async (body: any) => {
       if (!body.tools) return [{ type: "response.output_text.delta", delta: summary(body) }, {type: "response.completed"}];
@@ -256,7 +258,7 @@ for (const provider of ["custom", "openai", "anthropic"] as const) {
       return [
         call ? { type: "response.output_item.done", item: { type: "function_call", call_id: id, name, arguments: args } }
           : { type: "response.output_text.delta", delta: "fin" },
-        { type: "response.completed", response: { usage: { input_tokens: input, output_tokens: 1 } } },
+        { type: "response.completed", response: { usage: { input_tokens: input, output_tokens: 1, input_tokens_details: { cached_tokens: cachedOf(input) } } } },
       ];
     } },
     beta: { messages: {
@@ -267,7 +269,7 @@ for (const provider of ["custom", "openai", "anthropic"] as const) {
           const { call, id, name, args, input } = respond(body);
           return {
             content: [call ? { type: "tool_use", name, id, input: JSON.parse(args) } : { type: "text", text: "fin" }],
-            stop_reason: call ? "tool_use" : "end_turn", usage: { input_tokens: input, output_tokens: 1 },
+            stop_reason: call ? "tool_use" : "end_turn", usage: { input_tokens: input - cachedOf(input), cache_read_input_tokens: cachedOf(input), output_tokens: 1 },
           };
         },
       }),
@@ -278,6 +280,10 @@ for (const provider of ["custom", "openai", "anthropic"] as const) {
   const check = () => assert.deepEqual(events.filter(e => e.type === "error" || e.type === "conversation_reset"), []);
   check();
   assert.equal(executed, 183);
+  const used = events.flatMap(e => e.type === "context_usage" ? [e.usage.used] : []);
+  const near = (tokens: number) => used.filter(u => Math.abs(u - tokens) <= 8).length;
+  assert.ok(used.length > 180 && near(80_001) === 2 && near(80_001) + near(2001) === used.length,
+    `${provider}: el medidor no cuenta la caché (${[...new Set(used)].slice(0, 6)})`);
   assert.equal(summaries.length, 2);
   assert.match(summaries[0], /archivo-1 listo/);
   assert.match(summaries[1], /avance-1/);

@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -32,6 +33,9 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
     private val handled = ArrayDeque<String>()
     private var heartbeat: Job? = null
 
+    /** Vuelve a dormir el servicio de accesibilidad cuando Lemo deja de usar el teléfono. */
+    private var rest: Job? = null
+
     fun start() {
         scope.launch { repo.events.collect { onEvent(it) } }
         // Cualquier cambio de lo encendido se avisa enseguida; con Lemo flotante, además, cada 30 s.
@@ -39,6 +43,9 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
             PhoneMode.state
                 .map { Triple(it.overlay, it.see, it.control) }
                 .distinctUntilChanged()
+                // Al arrancar sin Lemo flotante no hay nada que contar: si estaba encendido cuando Android
+                // cerró la app, el portátil lo da por apagado al faltar los latidos.
+                .dropWhile { (overlay, _, _) -> !overlay }
                 .collect { (overlay, _, _) ->
                     heartbeat?.cancel()
                     heartbeat = if (overlay) {
@@ -85,6 +92,7 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
             // Detenida o terminada: la burbuja deja de mostrar «usando el teléfono».
             is AgentEvent.State -> if (e.state == "idle" && PhoneMode.state.value.workingSession == live.sessionId) {
                 PhoneMode.setWorking(null)
+                restHands()
             }
             else -> Unit
         }
@@ -95,6 +103,24 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
         val all = synchronized(jobs) { jobs.values.toList().also { jobs.clear() } }
         all.forEach { it.cancel() }
         PhoneMode.setWorking(null)
+        restHands()
+    }
+
+    /** Despierta el servicio de accesibilidad para usarlo. null si Android no lo tiene activo. */
+    private suspend fun wakeHands(): LemoAccessibilityService? {
+        val hands = LemoAccessibilityService.instance ?: return null
+        // Por si el «terminado» del portátil no llega nunca (sin conexión): se duerme solo al rato.
+        restHands(HANDS_IDLE_MS)
+        hands.wake()
+        return hands
+    }
+
+    private fun restHands(afterMs: Long = 0) = synchronized(this) {
+        rest?.cancel()
+        rest = scope.launch {
+            delay(afterMs)
+            LemoAccessibilityService.instance?.sleep()
+        }
     }
 
     private suspend fun run(sessionId: String, id: String, request: PhoneRequest?) {
@@ -106,8 +132,7 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
                 request.action == "screenshot" && !s.see -> Result(false, "«Ver la pantalla» está apagado en el teléfono.")
                 request.needsControl && !s.control -> Result(
                     false,
-                    "«Controlar el teléfono» está apagado: el usuario tiene que activar «Lemo · Controlar el teléfono» en " +
-                        "Lemo flotante (o en Ajustes → Accesibilidad del teléfono).",
+                    "«Controlar el teléfono» está apagado: el usuario tiene que encenderlo en Lemo flotante.",
                 )
                 else -> {
                     PhoneMode.setWorking(sessionId, label(request))
@@ -134,7 +159,7 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
 
     private suspend fun execute(id: String, r: PhoneRequest): Result {
         val scale = currentScale(app)
-        val hands = LemoAccessibilityService.instance
+        val hands = if (r.needsControl) wakeHands() else null
         return when (r.action) {
             "screenshot" -> {
                 val shot = shot() ?: return Result(false, "No pude hacer la captura. Vuelve a encender «Ver la pantalla».")
@@ -147,27 +172,13 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
             "tap", "long_press", "swipe" -> {
                 hands ?: return Result(false, NO_HANDS)
                 val (x, y) = scale.toScreen(r.x ?: 0, r.y ?: 0)
-                val (x2, y2) = if (r.action == "swipe") scale.toScreen(r.x2 ?: 0, r.y2 ?: 0) else x to y
-                val duration = when (r.action) {
-                    "tap" -> 60L
-                    "long_press" -> 800L
-                    else -> r.durationMs
+                val (ok, text) = if (r.action == "swipe") {
+                    val (x2, y2) = scale.toScreen(r.x2 ?: 0, r.y2 ?: 0)
+                    hands.swipe(x, y, x2, y2)
+                } else {
+                    hands.press(x.toInt(), y.toInt(), long = r.action == "long_press")
                 }
-                // La ventana flotante no debe recibir el toque.
-                hideOverlay(true)
-                val ok = try {
-                    hands.gesture(x, y, x2, y2, duration)
-                } finally {
-                    hideOverlay(false)
-                }
-                if (!ok) return Result(false, "Android no completó el gesto.")
-                after(
-                    when (r.action) {
-                        "tap" -> "Toqué (${r.x}, ${r.y})."
-                        "long_press" -> "Mantuve pulsado en (${r.x}, ${r.y})."
-                        else -> "Deslicé de (${r.x}, ${r.y}) a (${r.x2}, ${r.y2})."
-                    },
-                )
+                if (!ok) Result(false, text) else after(text)
             }
             "type" -> {
                 hands ?: return Result(false, NO_HANDS)
@@ -214,19 +225,26 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
     /** Captura sin la ventana flotante delante. */
     private suspend fun shot(): PhoneShot? {
         val capture = PhoneMode.capture ?: return null
-        hideOverlay(true)
+        // Quitar la ventana ya produce una imagen nueva: basta con que haya una desde aquí. Pedirla más
+        // tarde dejaba la burbuja (y su «Detener») escondida casi un segundo con la pantalla quieta.
+        val since = SystemClock.uptimeMillis()
         return try {
-            capture.capture(after = SystemClock.uptimeMillis() + 40)
+            hideOverlay(true)
+            capture.capture(after = since)
         } finally {
             hideOverlay(false)
         }
     }
 
-    /** Oculta o muestra la ventana flotante y espera a que el sistema lo dibuje. */
+    /**
+     * Oculta o muestra la ventana flotante y espera a que el sistema lo dibuje. setHidden va sin
+     * withContext: si se pulsa «Detener» a mitad, este se saltaría y la burbuja quedaría invisible.
+     * Por lo mismo, ocultarla va dentro del try que la vuelve a mostrar.
+     */
     private suspend fun hideOverlay(hidden: Boolean) {
         val overlay = PhoneMode.overlay ?: return
-        withContext(Dispatchers.Main) { overlay.setHidden(hidden) }
-        if (hidden) delay(80)
+        overlay.setHidden(hidden)
+        if (hidden) delay(HIDE_MS)
     }
 
     private fun label(r: PhoneRequest): String = when (r.action) {
@@ -243,6 +261,8 @@ class PhoneAgent(context: Context, private val repo: LemoRepository, private val
 
     private companion object {
         const val STATUS_INTERVAL_MS = 30_000L
+        const val HANDS_IDLE_MS = 60_000L
+        const val HIDE_MS = 120L
         const val NO_HANDS = "El servicio de accesibilidad de Lemo no está activo en el teléfono."
     }
 }

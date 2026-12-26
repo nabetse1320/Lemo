@@ -79,8 +79,10 @@ class SpeechInput(private val context: Context) {
         }
 
         override fun onResults(results: Bundle?) {
-            firstResult(results)?.let { callbacks?.onResult(it) }
-            callbacks?.onEnd()
+            // Los de esta escucha: quien recibe el resultado puede empezar otra enseguida.
+            val current = callbacks
+            firstResult(results)?.let { current?.onResult(it) }
+            current?.onEnd()
         }
 
         override fun onError(error: Int) {
@@ -98,8 +100,9 @@ class SpeechInput(private val context: Context) {
                     "El reconocimiento de voz necesita conexión."
                 else -> "No se pudo usar el micrófono."
             }
-            callbacks?.onError(message, error)
-            callbacks?.onEnd()
+            val current = callbacks
+            current?.onError(message, error)
+            current?.onEnd()
         }
     }
 
@@ -172,15 +175,18 @@ class Speaker(context: Context) {
         playNext()
     }
 
-    /** Calla y olvida lo que esperaba. */
-    fun stop() {
-        synchronized(this) {
+    /** Calla y olvida lo que esperaba; devuelve lo que quedaba (entero el mensaje que sonaba). */
+    fun stop(): List<String> {
+        val pending = synchronized(this) {
+            val left = listOfNotNull(current) + queue
             queue.clear()
             current = null
             seq += 1
+            left
         }
         tts?.stop()
         publish()
+        return pending
     }
 
     fun shutdown() {

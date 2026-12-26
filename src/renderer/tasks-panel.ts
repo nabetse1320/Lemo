@@ -1,6 +1,9 @@
 // Pestaña «Tareas» de Ajustes: las tareas programadas que ejecuta el portátil (Lemo Host). Se crean
 // hablando con Lemo; aquí se ven, se pausan, se ejecutan al momento o se borran.
 import type { ScheduledTask, TaskRun, TaskSchedule, TasksResponse } from "../shared/host-protocol";
+import { watchText } from "../shared/watch-text";
+import { botFace, knownBots, loadBots } from "./bots";
+import { tint } from "./theme";
 
 const REFRESH_MS = 20_000;
 /** Con el historial abierto y una ejecución en curso, se refresca más a menudo. */
@@ -16,6 +19,7 @@ const EXAMPLES = [
   "Todos los días a las 8 resúmeme las noticias de tecnología.",
   "Cada lunes a las 9 revisa el precio de los vuelos a Medellín y avísame si baja.",
   "Mañana a las 3 de la tarde recuérdame llamar al banco.",
+  "Avísame si se cae mi web, o si cambia el precio de esta página.",
 ];
 
 function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text?: string): HTMLElementTagNameMap[K] {
@@ -50,13 +54,19 @@ export function scheduleText(s: TaskSchedule): string {
       const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} y ${names[names.length - 1]}`;
       return `Los ${list} a las ${s.time}`;
     }
-    case "interval": {
-      const m = s.minutes;
-      if (m % 1440 === 0) return m === 1440 ? "Cada día" : `Cada ${m / 1440} días`;
-      if (m % 60 === 0) return m === 60 ? "Cada hora" : `Cada ${m / 60} h`;
-      return `Cada ${m} min`;
+    case "interval":
+      return everyText(s.minutes);
+    case "watch": {
+      const text = watchText(s);
+      return `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
     }
   }
+}
+
+function everyText(m: number): string {
+  if (m % 1440 === 0) return m === 1440 ? "Cada día" : `Cada ${m / 1440} días`;
+  if (m % 60 === 0) return m === 60 ? "Cada hora" : `Cada ${m / 60} h`;
+  return `Cada ${m} min`;
 }
 
 /** «hoy 07:00», «mañana 07:00», «ayer 07:00» o «jue 11/12 07:00». */
@@ -119,25 +129,26 @@ export class TasksPanel {
   private viewer: { el: HTMLElement; shots: ShotRef[]; index: number; onKey: (e: KeyboardEvent) => void } | null = null;
 
   constructor(
-    private readonly hooks: { goToStorage: () => void; openSession: (id: string) => void },
+    private readonly hooks: { goToPairing: () => void; openSession: (id: string) => void },
   ) {
     this.el = make("div", "tasks-panel");
     this.introEl = make("div", "tasks-intro");
     this.introEl.append(
-      make("p", "tasks-lead", "Pídeselas a Lemo en el chat."),
+      make("h3", "section-title", "Tareas programadas"),
       make(
         "p",
         "hint",
-        "Se ejecutan en el portátil aunque este PC esté apagado, y los avisos te llegan al móvil.",
+        "Pídeselas a Lemo en el chat. Se ejecutan en el portátil aunque este PC esté apagado, y los avisos te llegan al móvil. " +
+          "Las de un bot las hace él, con su modelo y su memoria.",
       ),
     );
     this.unpairedEl = make("div", "tasks-empty");
     const goBtn = make("button", "btn interactive", "Emparejar el portátil");
     goBtn.type = "button";
-    goBtn.addEventListener("click", () => this.hooks.goToStorage());
+    goBtn.addEventListener("click", () => this.hooks.goToPairing());
     this.unpairedEl.append(
       make("p", "tasks-empty-title", "Las tareas viven en el portátil"),
-      make("p", "hint", "Empareja Lemo Host en Memoria → Dónde se guardan para programar tareas."),
+      make("p", "hint", "Empareja Lemo Host en Dispositivos → Portátil para programar tareas."),
       goBtn,
     );
     this.listEl = make("div", "tasks-list");
@@ -191,7 +202,7 @@ export class TasksPanel {
     if (!this.paired) return;
     const seq = ++this.seq;
     try {
-      const data = await window.lemo.listTasks();
+      const [data] = await Promise.all([window.lemo.listTasks(), loadBots().catch(() => undefined)]);
       if (seq !== this.seq) return;
       this.data = data;
       this.loaded = true;
@@ -246,6 +257,10 @@ export class TasksPanel {
     card.setAttribute("role", "listitem");
     card.classList.toggle("is-off", !t.enabled);
 
+    // Con la cara y el color de quien la hace.
+    const bot = knownBots().find((b) => b.id === t.bot);
+    card.classList.add("tinted");
+    tint(card, bot?.color);
     const head = make("div", "task-head");
     const title = make("p", "task-title", t.title);
     const toggle = make("label", "switch");
@@ -257,21 +272,31 @@ export class TasksPanel {
     input.setAttribute("aria-label", `${t.enabled ? "Pausar" : "Activar"} «${t.title}»`);
     input.addEventListener("change", () => void this.setEnabled(t, input.checked));
     toggle.append(input, make("span", "switch-track"));
-    head.append(title, toggle);
+    head.append(botFace(bot), title, toggle);
 
+    const watch = t.schedule.kind === "watch" ? t.schedule : null;
     const sched = make("p", "task-line", scheduleText(t.schedule));
+    if (watch) sched.title = watch.target;
     const next = make("p", "task-line task-next");
     if (t.running) {
       next.classList.add("is-running");
       next.textContent = "Ejecutándose ahora…";
+    } else if (watch && t.enabled) {
+      const every = everyText(watch.minutes);
+      next.textContent = t.watch?.error ? `No puede mirar: ${t.watch.error}` : `Vigilando · ${every.charAt(0).toLowerCase()}${every.slice(1)}`;
+      next.classList.toggle("is-bad", t.watch?.error !== undefined);
     } else if (t.enabled && t.nextRunAt !== null) {
       next.textContent = `Próxima: ${whenText(t.nextRunAt)}`;
-    } else if (t.schedule.kind === "once" && t.lastRunAt !== null) {
+    } else if ((t.schedule.kind === "once" || watch?.once) && t.lastRunAt !== null) {
       next.textContent = "Hecha";
     } else {
       next.textContent = "En pausa";
     }
-    const meta = make("p", "task-line task-meta", t.notify === "always" ? "Avisa siempre" : "Avisa si hay algo que contar");
+    const meta = make(
+      "p",
+      "task-line task-meta",
+      t.prompt === "" ? "Solo avisa, sin usar la IA" : t.notify === "always" ? "Avisa siempre" : "Avisa si hay algo que contar",
+    );
 
     const nodes: Node[] = [head, sched, next];
     if (t.lastRunAt !== null && t.lastStatus) {
@@ -282,6 +307,8 @@ export class TasksPanel {
       nodes.push(last);
     }
     nodes.push(meta);
+    const owner = this.owner(t, busy);
+    if (owner) nodes.push(owner);
 
     const actions = make("div", "task-actions");
     const run = make("button", "btn btn-small interactive", t.running ? "Ejecutándose…" : "Ejecutar ahora");
@@ -298,11 +325,28 @@ export class TasksPanel {
     hist.type = "button";
     hist.setAttribute("aria-expanded", String(open));
     hist.addEventListener("click", () => this.toggleHistory(t.id));
-    actions.append(run, del, hist);
+    // Una vigilancia que solo avisa no tiene nada que ejecutar.
+    actions.append(...(t.prompt === "" ? [] : [run]), del, hist);
     nodes.push(actions);
     if (open) nodes.push(this.history(t));
     card.append(...nodes);
     return card;
+  }
+
+  /** Quién la hace. Sin bots no hay nada que elegir. */
+  private owner(t: ScheduledTask, busy: boolean): HTMLElement | null {
+    const bots = knownBots();
+    if (bots.length === 0 && t.bot === undefined) return null;
+    const bot = bots.some((b) => b.id === t.bot);
+    const label = make("label", "task-line task-owner", "La hace");
+    const select = make("select", "interactive");
+    select.append(new Option("Lemo", ""), ...bots.map((b) => new Option(b.name, b.id)));
+    if (t.bot !== undefined && !bot) select.append(new Option("Un bot que ya no está", t.bot));
+    select.value = t.bot ?? "";
+    select.disabled = busy;
+    select.addEventListener("change", () => void this.setOwner(t, select.value));
+    label.append(select);
+    return label;
   }
 
   // ---------- Historial ----------
@@ -530,6 +574,13 @@ export class TasksPanel {
     await this.mutate(t.id, async () => {
       await window.lemo.updateTask(t.id, { enabled });
       this.setStatus(enabled ? `«${t.title}» activada.` : `«${t.title}» en pausa.`, false);
+    });
+  }
+
+  private async setOwner(t: ScheduledTask, bot: string): Promise<void> {
+    await this.mutate(t.id, async () => {
+      await window.lemo.updateTask(t.id, { bot });
+      this.setStatus(`«${t.title}» la hará ${knownBots().find((b) => b.id === bot)?.name ?? "Lemo"}, en una conversación nueva.`, false);
     });
   }
 

@@ -108,7 +108,7 @@ export class RecoveryRun {
     if (!keep) this.slot.store.clear(this.row.id);
   }
   before(name:string,input:Record<string,unknown>) {
-    if (name==="update_plan" || observation(name,input.action)) return;
+    if (name==="update_plan" || observation(name,input)) return;
     if (name==="ask_user") {
       this.deciding=true;
       if (this.active) this.slot.store.clear(this.row.id);
@@ -134,7 +134,7 @@ export class RecoveryRun {
       this.deciding=false;
       return;
     }
-    if (!failed && observation(name,input.action)) this.observed=true;
+    if (!failed && observation(name,input)) this.observed=true;
     const key=fingerprint([name,input]);
     if (!this.inflight.delete(key) || failed) return;
     this.row.uncertain=this.row.uncertain.filter(x=>x!==key);

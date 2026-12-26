@@ -11,7 +11,11 @@ import { parseCombo, type KeyCode } from "./keys";
 import {
   READ_ONLY_ACTIONS,
   type AfterInputShot,
+  type BatchProbe,
+  type BatchStart,
+  type BatchWait,
   type ComputerHooks,
+  type ExecuteOptions,
   type IComputer,
   type ToolOutput,
   type ToolOutputBlock,
@@ -21,13 +25,13 @@ import {
 const MAX_SHOT_SIDE = 1366;
 const JPEG_QUALITY = 80;
 const HOST_TIMEOUT_MS = 15_000;
-/** Pause after each input action so the UI can settle. */
+/** Pause after each input action so the UI can settle, unless the caller waits by itself (ExecuteOptions.noPause). */
 const SETTLE_MS = 120;
 /**
- * Espera nativa tras una acción (después de SETTLE_MS): al menos SETTLE_MIN_MS, por si la app tarda en
- * reaccionar, y como mucho SETTLE_MAX_MS si la pantalla sigue cambiando (animaciones, juegos).
+ * Espera nativa tras una acción: al menos SETTLE_MIN_MS, por si la app tarda en reaccionar, y como mucho
+ * SETTLE_MAX_MS si la pantalla sigue cambiando (animaciones, juegos).
  */
-const SETTLE_MIN_MS = 150;
+const SETTLE_MIN_MS = 250;
 const SETTLE_MAX_MS = 1500;
 const CLICK_GAP_MS = 60;
 const KEY_REPEAT_GAP_MS = 30;
@@ -426,7 +430,44 @@ export class Computer implements IComputer {
     };
   }
 
-  async execute(name: string, input: Record<string, unknown>): Promise<ToolOutput> {
+  async beginBatch(points: Array<[number, number]>, signal: AbortSignal): Promise<BatchStart | undefined> {
+    if (!this.host.native) return undefined;
+    // La ventana de Lemo se aparta antes: si no, podría ser ella la que está bajo el destino.
+    await this.hooks.beforeAction?.();
+    try {
+      const g = this.geometry();
+      const reply = await this.host.request({ cmd: "begin", w: g.physW, h: g.physH, width: g.shotW, height: g.shotH, points });
+      signal.throwIfAborted();
+      if (typeof reply.front !== "string" || !Array.isArray(reply.under)) return undefined;
+      return { front: reply.front, under: reply.under.map(String) };
+    } catch (err) {
+      signal.throwIfAborted();
+      console.error("[computer] no se pudo vigilar el lote de acciones:", err);
+      return undefined;
+    } finally {
+      await this.hooks.afterAction?.();
+    }
+  }
+
+  async probe(point: [number, number] | undefined, wait: BatchWait, signal: AbortSignal): Promise<BatchProbe> {
+    await this.hooks.beforeAction?.();
+    try {
+      const reply = await this.host.request({
+        cmd: "probe", min_ms: wait.min, quiet_ms: wait.quiet, max_ms: wait.max,
+        ...(point ? { x: point[0], y: point[1] } : {}),
+      });
+      signal.throwIfAborted();
+      return {
+        front: String(reply.front ?? ""),
+        screen: Number(reply.screen ?? 1),
+        ...(point ? { under: String(reply.under ?? ""), target: Number(reply.target ?? 1) } : {}),
+      };
+    } finally {
+      await this.hooks.afterAction?.();
+    }
+  }
+
+  async execute(name: string, input: Record<string, unknown>, options: ExecuteOptions = {}): Promise<ToolOutput> {
     if (!ACTIONS.has(name)) {
       throw new Error(`Acción no soportada: ${name}`);
     }
@@ -435,9 +476,10 @@ export class Computer implements IComputer {
     }
     await this.hooks.beforeAction?.();
     try {
-      await this.markBefore(name);
+      if (!options.batched) await this.markBefore(name);
       const output = await this.dispatch(name, input);
-      await sleep(SETTLE_MS);
+      // El helper nativo espera midiendo la pantalla (afterInput y probe); el de PowerShell necesita la pausa fija.
+      if (!options.noPause || !this.host.native) await sleep(SETTLE_MS);
       return output;
     } finally {
       await this.hooks.afterAction?.();

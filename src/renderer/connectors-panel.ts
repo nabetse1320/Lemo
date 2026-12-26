@@ -150,7 +150,7 @@ export class ConnectorsPanel {
     this.el = make("div", "connectors-panel");
     const intro = make("div", "tasks-intro");
     intro.append(
-      make("p", "tasks-lead", "Conecta Lemo con tus servicios"),
+      make("h3", "section-title", "Servicios conectados"),
       make(
         "p",
         "hint",

@@ -1,0 +1,5 @@
+# El helper nativo (native/input-host) se enlaza con el gcc que trae la toolchain windows-gnu de Rust.
+# Sin esto, si hay otro x86_64-w64-mingw32-gcc en el PATH (LLVM-MinGW, que se instala para compilar Whisper),
+# Rust usa ese y falla con «unable to find library -lgcc_eh».
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-Clink-self-contained=yes"]

@@ -11,7 +11,9 @@ import kotlinx.coroutines.flow.update
  * Nada se enciende solo:
  *  - overlay: Lemo flotante (servicio overlay/FloatingService, permiso «Mostrar sobre otras apps»).
  *  - see: capturas de pantalla (MediaProjection, con el aviso del sistema cada vez que se concede).
- *  - control: el usuario quiere que Lemo toque y escriba Y el servicio de accesibilidad está activo.
+ *  - control: el interruptor «Controlar el teléfono» de Lemo está encendido Y el servicio de
+ *    accesibilidad está activo en Android. Con el permiso de [AccessibilitySwitch], el interruptor lo
+ *    activa y lo desactiva; sin él, se activa una vez en los ajustes y ahí se queda.
  */
 object PhoneMode {
     data class State(
@@ -19,15 +21,15 @@ object PhoneMode {
         val see: Boolean = false,
         /** El interruptor «Controlar el teléfono» de la app. */
         val controlWanted: Boolean = false,
-        /** El servicio de accesibilidad de Lemo está conectado (lo activa el usuario en Ajustes del sistema). */
+        /** El servicio de accesibilidad está activo en Android y conectado. No basta: manda el interruptor. */
         val accessibility: Boolean = false,
         /** Conversación en la que Lemo está usando el teléfono ahora mismo (null = ninguna). */
         val workingSession: String? = null,
         /** Última acción en curso, para la burbuja («Tocando la pantalla…»). */
         val workingLabel: String = "",
     ) {
-        /** El servicio de accesibilidad de Lemo está activo: el usuario lo encendió en los ajustes de Android. */
-        val control: Boolean get() = accessibility
+        /** Lemo puede tocar y escribir. */
+        val control: Boolean get() = controlWanted && accessibility
     }
 
     private val _state = MutableStateFlow(State())
@@ -49,9 +51,24 @@ object PhoneMode {
         _state.update { it.copy(controlWanted = on, accessibility = LemoAccessibilityService.instance != null) }
     }
 
-    fun setControlWanted(context: Context, on: Boolean) {
+    /**
+     * Mueve el interruptor «Controlar el teléfono» y, con él, el servicio de Android. false si el servicio
+     * no se pudo mover desde aquí (sin el permiso de [AccessibilitySwitch]).
+     */
+    fun setControlWanted(context: Context, on: Boolean): Boolean {
+        // Primero el interruptor: al conectarse, el servicio lo mira para saber si tiene que estar encendido.
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CONTROL, on).apply()
         _state.update { it.copy(controlWanted = on) }
+        return AccessibilitySwitch.set(context, on)
+    }
+
+    /**
+     * Con el interruptor apagado, el servicio no debe quedar activo en Android (al actualizar desde una
+     * versión que lo dejaba, o si se dio el permiso después). Al revés no: si el usuario lo apagó en los
+     * ajustes, Lemo no lo enciende hasta que toque el interruptor.
+     */
+    fun turnOffIfUnwanted(context: Context) {
+        if (!_state.value.controlWanted) AccessibilitySwitch.set(context, false)
     }
 
     fun setOverlay(on: Boolean) = _state.update { if (on) it.copy(overlay = true) else it.copy(overlay = false, see = false, workingSession = null) }

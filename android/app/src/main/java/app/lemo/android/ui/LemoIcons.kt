@@ -52,6 +52,26 @@ object LemoIcons {
         }
     }
 
+    /** Bocadillo de una conversación. */
+    val Chat: ImageVector by lazy {
+        icon("Chat") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(8f, 4.5f)
+                lineTo(16f, 4.5f)
+                arcTo(4.5f, 4.5f, 0f, false, true, 20.5f, 9f)
+                lineTo(20.5f, 12f)
+                arcTo(4.5f, 4.5f, 0f, false, true, 16f, 16.5f)
+                lineTo(11.5f, 16.5f)
+                lineTo(7f, 20f)
+                lineTo(7f, 16.4f)
+                arcTo(4.5f, 4.5f, 0f, false, true, 3.5f, 12f)
+                lineTo(3.5f, 9f)
+                arcTo(4.5f, 4.5f, 0f, false, true, 8f, 4.5f)
+                close()
+            }
+        }
+    }
+
     val Stop: ImageVector by lazy {
         icon("Stop") {
             path(fill = SolidColor(Color.Black)) {
@@ -82,22 +102,24 @@ object LemoIcons {
         }
     }
 
-    val VolumeOff: ImageVector by lazy {
-        icon("VolumeOff") {
-            path(fill = SolidColor(Color.Black)) {
-                moveTo(3f, 9f)
-                lineTo(7f, 9f)
-                lineTo(12f, 5f)
-                lineTo(12f, 19f)
-                lineTo(7f, 15f)
-                lineTo(3f, 15f)
+    /** Monitor con su pie: la pantalla del portátil. */
+    val Screen: ImageVector by lazy {
+        icon("Screen") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4.5f, 4f)
+                lineTo(19.5f, 4f)
+                arcToRelative(1.5f, 1.5f, 0f, false, true, 1.5f, 1.5f)
+                lineTo(21f, 14.5f)
+                arcToRelative(1.5f, 1.5f, 0f, false, true, -1.5f, 1.5f)
+                lineTo(4.5f, 16f)
+                arcToRelative(1.5f, 1.5f, 0f, false, true, -1.5f, -1.5f)
+                lineTo(3f, 5.5f)
+                arcToRelative(1.5f, 1.5f, 0f, false, true, 1.5f, -1.5f)
                 close()
-            }
-            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
-                moveTo(16f, 9f)
-                lineTo(21f, 15f)
-                moveTo(21f, 9f)
-                lineTo(16f, 15f)
+                moveTo(12f, 16f)
+                lineTo(12f, 20f)
+                moveTo(8f, 20f)
+                lineTo(16f, 20f)
             }
         }
     }

@@ -1,12 +1,14 @@
 // Contrato de la memoria a largo plazo (main process).
 import type { MemoryItem } from "../../shared/types";
 
-/** Máximo de recuerdos guardados. */
-export const MAX_MEMORIES = 200;
+/** Máximo de recuerdos guardados. A la IA solo le llegan los que vienen al caso (ver tool.ts). */
+export const MAX_MEMORIES = 1_000;
 /** Máximo de caracteres por recuerdo. */
 export const MAX_MEMORY_TEXT = 500;
 
 export interface IMemory {
+  /** En la conversación de un bot, quién es: lo que se guarda sin decir otra cosa es solo suyo (ver view.ts). */
+  readonly own?: { id: string; name: string };
   /** Copia de los recuerdos, del más antiguo al más reciente. */
   list(): MemoryItem[];
   /**

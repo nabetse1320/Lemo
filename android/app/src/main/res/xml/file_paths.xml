@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <external-files-path name="downloads" path="Download/" />
+    <!-- Solo la copia que se comparte desde el visor de imágenes y vídeos. -->
+    <cache-path name="compartir" path="media/share/" />
 </paths>

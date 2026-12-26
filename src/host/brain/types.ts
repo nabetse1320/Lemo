@@ -63,7 +63,27 @@ export interface IBrain {
   /** Alta o cambio de un servicio (BrainMcpPut, se valida aquí). */
   putMcp(raw: unknown): Promise<BrainMcpStatus>;
   deleteMcp(id: unknown): Promise<BrainMcpStatus>;
-  sessions(): AgentSessionsResponse;
+  /** La lista entera o, con `page`, una página. */
+  sessions(page?: import("../session-list").SessionPageRequest): AgentSessionsResponse;
+  // Los hilos sin fin van por su id: MAIN_ID o el de un bot. Lanzan un 404 si ese bot no existe.
+  /** Con sus últimos días; undefined si aún no tiene mensajes. */
+  threadSession(id?: string): import("../../shared/types").OpenedSession | undefined;
+  /** Los últimos días, o los anteriores a `before` (AAAAMMDD). */
+  threadPage(id?: string, before?: string): Promise<import("../../shared/host-protocol").AgentMainPage>;
+  /** Borra un día o, sin él, la conversación entera. */
+  threadDelete(id?: string, day?: string): Promise<void>;
+  /** Otro equipo escribió en él o borró algo: avisa a las apps. */
+  threadChanged(id: string): void;
+  bots(): import("../../shared/host-protocol").AgentBotsResponse;
+  /** Lo crea o, con `id`, lo cambia (AgentBotSave, se valida aquí). */
+  saveBot(raw: unknown): Promise<import("../../shared/bots").Bot>;
+  saveGroup(raw: unknown): Promise<import("../../shared/groups").Group>;
+  deleteGroup(id: string): Promise<void>;
+  deleteBot(id: string): Promise<void>;
+  /** Cambió la lista de bots desde el PC: avisa a las apps. */
+  botsChanged(): void;
+  /** Todas las conversaciones, con la principal y la de cada bot como una sola. */
+  searchable(): Iterable<import("../../shared/types").Session>;
   /** Estado del teléfono (PhoneStatusRequest, se valida aquí). */
   phoneStatus(raw: unknown): void;
   /** Resultado de una acción del teléfono (PhoneResultRequest). false si ya no esperaba (404). */

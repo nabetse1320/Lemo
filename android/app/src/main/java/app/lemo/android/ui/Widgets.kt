@@ -2,7 +2,6 @@ package app.lemo.android.ui
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -70,10 +69,7 @@ private fun parse(raw:String):Spec? = runCatching {
 
 @Composable
 private fun Prose(text:String) {
-    if (text.isNotBlank()) SelectionContainer {
-        Text(markdownToAnnotated(text.trim(),MaterialTheme.colorScheme.surfaceVariant),
-            style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.onSurface,modifier=Modifier.padding(top=4.dp))
-    }
+    if (text.isNotBlank()) MarkdownText(text,Modifier.padding(top=4.dp))
 }
 
 @Composable

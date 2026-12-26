@@ -21,8 +21,8 @@ const DENIED = "El usuario no quiso que el Lemo del PC hiciera ese encargo.";
 const OFFLINE =
   "El Lemo del PC no está conectado ahora (el PC está apagado, Lemo cerrado o sin el portátil emparejado). Díselo al usuario.";
 const DISABLED =
-  "El Lemo del PC está conectado pero no acepta encargos del portátil. Dile al usuario que en el PC abra Ajustes → General y, " +
-  "en Avisos, encienda «Aceptar encargos del portátil».";
+  "El Lemo del PC está conectado pero no acepta encargos del portátil. Dile al usuario que en el PC abra Ajustes → Dispositivos y, " +
+  "en «Avisos y encargos», encienda «Aceptar encargos del portátil».";
 const TEXT_MAX = 60_000;
 const SUMMARY_MAX = 2_000;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;

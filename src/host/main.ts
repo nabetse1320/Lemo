@@ -19,9 +19,13 @@ import { BrainConfigStore, canAuthenticate, chatGPTOf } from "./brain/config";
 import { getProvider } from "../shared/types";
 import { probeDisplay, ScreenController } from "./screen";
 import { HostBrowser } from "./browser";
+import { ScreenStreamer } from "./screen-stream";
+import { FcmSender, readFcmKey } from "./push/fcm";
+import { PushHub } from "./push/hub";
 import { countStored, HostStorage } from "./storage";
 import { requireToolsEnabled, startTrashPurge, workspaceDir } from "./tools";
 import { HOST_VERSION, log } from "./util";
+import { MAIN_ID, MAIN_TITLE } from "../shared/main-thread";
 import {
   HOST_PROTOCOL_VERSION,
   type BrainStatus,
@@ -67,6 +71,7 @@ Comandos:
                    Activa o desactiva que los equipos emparejados usen archivos y comandos.
   screen on|off|status
                    Activa o desactiva que los equipos emparejados vean la pantalla y usen el ratón y el teclado.
+  push status|test Avisos al móvil por FCM: si hay clave de Firebase y móviles registrados, o manda uno de prueba.
   brain status     Muestra si el cerebro (la IA de Lemo) está conectado. No muestra claves ni tokens.
   VNC              Escritorio remoto: x11vnc en 127.0.0.1:5900 (vncPort en config.json); usa «screen on».
   --help           Muestra esta ayuda.
@@ -76,7 +81,7 @@ Variables de entorno:
   LEMO_HOST_PORT   Puerto de escucha (por defecto 47821).
 `;
 
-const COMMANDS = ["serve", "pair", "devices", "revoke", "info", "tools", "screen", "brain"] as const;
+const COMMANDS = ["serve", "pair", "devices", "revoke", "info", "tools", "screen", "brain", "push"] as const;
 
 function fmtDate(ms: number): string {
   return new Date(ms).toLocaleString("es-ES", { dateStyle: "short", timeStyle: "short" });
@@ -86,6 +91,17 @@ function fmtTime(ms: number): string {
   return new Date(ms).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
 }
 
+function createPush(ctx: HostContext, devices: DeviceStore, titleOf: (sessionId: string) => string): PushHub {
+  return new PushHub({
+    file: ctx.paths.push,
+    key: ctx.key,
+    sender: new FcmSender({ keyPath: ctx.paths.fcmKey, log }),
+    paired: () => devices.list().map((d) => d.id),
+    titleOf,
+    log,
+  });
+}
+
 async function cmdServe(ctx: HostContext): Promise<void> {
   const storage = await HostStorage.open(ctx.paths, ctx.key);
   const devices = new DeviceStore(ctx.paths);
@@ -93,6 +109,7 @@ async function cmdServe(ctx: HostContext): Promise<void> {
     tmpDir: join(ctx.paths.home, "tmp"),
     readSettings: () => readScreenSettings(ctx.paths),
   });
+  const streams = new ScreenStreamer(screen);
   const browser = new HostBrowser({ paths: ctx.paths, log });
   // Token interno del cerebro: solo lo conocen este proceso y el cerebro; no se guarda en disco.
   const internalToken = randomBytes(32).toString("base64url");
@@ -109,9 +126,17 @@ async function cmdServe(ctx: HostContext): Promise<void> {
     log,
   });
   // Tareas programadas: el planificador ejecuta las vencidas en el cerebro (ver tasks/scheduler.ts).
-  const scheduler = new TaskScheduler({ store: brain.taskStore, runner: brain, log, runs: brain.taskRuns });
+  const scheduler = new TaskScheduler({ store: brain.taskStore, runner: brain, log, runs: brain.taskRuns, watcher: brain.taskWatcher });
   brain.attachScheduler(scheduler);
-  const server = await startServer({ ctx, storage, devices, screen, browser, brain, internalToken });
+  const push = createPush(ctx, devices, (sessionId) => {
+    if (sessionId === MAIN_ID) return MAIN_TITLE;
+    const bot = storage.bots.get(sessionId);
+    if (bot) return bot.name;
+    const session = sessionId === "" ? undefined : storage.collection("sessions").get(sessionId);
+    return session && "title" in session ? session.title : "";
+  });
+  brain.events.subscribe(undefined, undefined, (env) => push.observe(env));
+  const server = await startServer({ ctx, storage, devices, screen, streams, browser, brain, push, internalToken });
   storage.startPurgeTimer();
   try { brain.recoverPending(); } catch { log("No se pudo recuperar el trabajo pendiente."); }
   scheduler.start();
@@ -121,12 +146,17 @@ async function cmdServe(ctx: HostContext): Promise<void> {
   log(readToolsEnabled(ctx.paths) ? "Herramientas de archivos y comandos: activadas." : "Herramientas de archivos y comandos: desactivadas.");
   log(readScreenSettings(ctx.paths).enabled ? "Pantalla: activada." : "Pantalla: desactivada.");
   log(describeBrain(brain.status()));
+  log(readFcmKey(ctx.paths.fcmKey) ? "Avisos por FCM: activados." : "Avisos por FCM: sin clave de Firebase.");
 
   const stop = (signal: string): void => {
     log(`Señal ${signal} recibida: parando.`);
     scheduler.stop();
+    push.dispose();
     brain.dispose();
     browser.dispose();
+    screen.dispose();
+    // Mata ffmpeg y cierra las vistas abiertas; si no, server.close esperaría por ellas.
+    streams.dispose();
     storage.stop();
     stopTrashPurge();
     server.close(() => process.exit(0));
@@ -146,7 +176,7 @@ async function cmdPair(ctx: HostContext): Promise<void> {
     `Código de emparejamiento: ${formatPairCode(code)}`,
     `Caduca a las ${fmtTime(expiresAt)} (dentro de 10 minutos). Sirve una sola vez.`,
     "",
-    "En Lemo (Ajustes → Memoria → Dónde se guardan) escribe una de estas direcciones:",
+    "En Lemo (Ajustes → Dispositivos → Portátil) escribe una de estas direcciones:",
     ...(addresses.length > 0
       ? addresses.map((a) => `  ${a}`)
       : [`  localhost:${ctx.port}  (solo funciona desde este mismo equipo)`]),
@@ -274,6 +304,33 @@ async function cmdBrain(ctx: HostContext, action: string | undefined): Promise<n
   return 0;
 }
 
+async function cmdPush(ctx: HostContext, action: string | undefined): Promise<number> {
+  if (action !== "status" && action !== "test") {
+    console.error("Uso: lemo-host push status|test");
+    return 2;
+  }
+  const devices = new DeviceStore(ctx.paths);
+  const push = createPush(ctx, devices, () => "");
+  const names = new Map(devices.list().map((d) => [d.id, d.name]));
+  const configured = readFcmKey(ctx.paths.fcmKey) !== null;
+  const targets = push.targets();
+  if (action === "status" || !configured || targets.length === 0) {
+    console.log(
+      [
+        `Clave de Firebase:    ${configured ? "sí" : `no (se espera en ${ctx.paths.fcmKey})`}`,
+        `Móviles registrados:  ${targets.map((id) => names.get(id) ?? id).join(", ") || "ninguno"}`,
+      ].join("\n"),
+    );
+    return action === "status" ? 0 : 1;
+  }
+  let ok = true;
+  for (const { deviceId, result } of await push.test()) {
+    ok &&= result === "sent";
+    console.log(`${names.get(deviceId) ?? deviceId}: ${result === "sent" ? "enviado" : result === "gone" ? "ese móvil ya no admite avisos" : "no se pudo enviar"}`);
+  }
+  return ok ? 0 : 1;
+}
+
 async function cmdInfo(ctx: HostContext): Promise<void> {
   const counts = await countStored(ctx.paths, ctx.key);
   const devices = new DeviceStore(ctx.paths).list().length;
@@ -334,6 +391,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdScreen(ctx, argv[1]);
     case "brain":
       return cmdBrain(ctx, argv[1]);
+    case "push":
+      return cmdPush(ctx, argv[1]);
   }
   return 0;
 }

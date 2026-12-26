@@ -156,7 +156,7 @@ await test("create: horarios no válidos", async () => {
   await expectBad(() => parseTaskCreate({ ...base, schedule: { kind: "interval", minutes: 14 } }, NOW), /entre 15 minutos y 7 días/);
   await expectBad(() => parseTaskCreate({ ...base, schedule: { kind: "interval", minutes: 10081 } }, NOW), /7 días/);
   await expectBad(() => parseTaskCreate({ ...base, schedule: { kind: "interval", minutes: 1.5 } }, NOW), /entero/);
-  await expectBad(() => parseTaskCreate({ ...base, schedule: { kind: "weekly" } }, NOW), /«once», «daily» o «interval»/);
+  await expectBad(() => parseTaskCreate({ ...base, schedule: { kind: "weekly" } }, NOW), /«once», «daily», «interval» o «watch»/);
 });
 
 await test("patch: vacío se rechaza y las claves desconocidas se ignoran", async () => {
@@ -209,7 +209,7 @@ await test("store: crea, persiste, recarga, edita (recalcula) y borra", async ()
     assert.equal(store.list().length, 0);
     await assert.rejects(store.remove(created.id), (e: unknown) => e instanceof BrainError && e.status === 404);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -229,7 +229,7 @@ await test("store: límite de tareas y reactivar una «una vez» consumida", asy
     clock.set(at(2026, 12, 12));
     await expectBad(() => store.update(once.id, { enabled: true }), /ya no tiene próxima ejecución/);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -302,7 +302,7 @@ await test("planificador: ejecución ok con aviso auto (sin aviso) y reprogramac
     assert.equal(after.nextRunAt, at(2026, 12, 12, 7, 0));
     assert.equal(s.runner.notes.length, 0, "auto sin llamada a notify_user no avisa");
   } finally {
-    rmSync(s.dir, { recursive: true, force: true });
+    rmSync(s.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -325,7 +325,7 @@ await test("planificador: «always» avisa con la respuesta si la IA no avisó; 
     await flush();
     assert.equal(s.runner.notes.length, 1, "ya avisó con notify_user: no se repite");
   } finally {
-    rmSync(s.dir, { recursive: true, force: true });
+    rmSync(s.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -345,7 +345,7 @@ await test("planificador: error → lastStatus error y aviso siempre; una vez qu
     assert.equal(s.runner.notes.length, 1);
     assert.match(s.runner.notes[0].text, /^No pude hacer la tarea «Tarea»: falló la ejecución/);
   } finally {
-    rmSync(s.dir, { recursive: true, force: true });
+    rmSync(s.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -387,7 +387,7 @@ await test("planificador: ocupado reintenta cada minuto y, a los 10 min, omite c
     assert.equal(t.nextRunAt, at(2026, 12, 13, 7, 0), "reprogramada");
     assert.match(s.runner.notes.at(-1)?.text ?? "", /No pude hacer la tarea/);
   } finally {
-    rmSync(s.dir, { recursive: true, force: true });
+    rmSync(s.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -403,7 +403,7 @@ await test("planificador: una ejecución muy tardía (portátil apagado) se omit
     assert.equal(t.lastError, "El portátil estaba apagado o dormido a esa hora.");
     assert.equal(t.nextRunAt, at(2026, 12, 12, 7, 0));
   } finally {
-    rmSync(s.dir, { recursive: true, force: true });
+    rmSync(s.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -418,7 +418,7 @@ await test("planificador: sin IA conectada → error y aviso, sin ejecutar", asy
     assert.equal(s.store.find(s.task.id).lastStatus, "error");
     assert.equal(s.runner.notes.length, 1);
   } finally {
-    rmSync(s.dir, { recursive: true, force: true });
+    rmSync(s.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -436,7 +436,7 @@ await test("planificador: «ejecutar ahora» no cambia el horario ni desactiva u
     assert.equal(after.lastStatus, "ok");
     assert.equal(after.sessionId, sessionId);
   } finally {
-    rmSync(s.dir, { recursive: true, force: true });
+    rmSync(s.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -570,7 +570,7 @@ await test("historial: inicio y fin, resumen compacto, lista más reciente prime
     again.load();
     assert.equal(again.list("task1").length, 2);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -601,7 +601,7 @@ await test("historial: al pasar de MAX_TASK_RUNS descarta las más antiguas y su
     assert.equal(existsSync(join(shotDir, `${ids[0]}-0.jpg`)), false);
     assert.equal(existsSync(join(shotDir, `${ids[ids.length - 1]}-0.jpg`)), true);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -625,7 +625,7 @@ await test("historial: como mucho MAX_RUN_SHOTS capturas, se conservan la primer
     assert.deepEqual(bytes, JPEG);
     await expectNotFound(log.readShot("task1", id, 1));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -647,7 +647,7 @@ await test("historial: capturas con poco intervalo se retrasan y la última se g
     assert.deepEqual(run.shots.map((s) => s.label), ["Abriendo A", "Escribiendo"]);
     assert.deepEqual(run.actions, ["Abriendo A", "Escribiendo"]);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -669,7 +669,7 @@ await test("historial: ids no válidos no tocan el disco y las capturas no se le
     assert.equal(decodeShot(shotUrl(Buffer.alloc(MAX_SHOT_BYTES + 1, 0xff))), null, "más de 2 MB");
     assert.deepEqual(decodeShot(shotUrl()), JPEG);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -691,7 +691,7 @@ await test("historial: una ejecución que seguía en curso al reiniciar queda co
     const onDisk = JSON.parse(readFileSync(join(dir, "task-runs", "task1.json"), "utf8"));
     assert.equal(onDisk.runs[0].status, "error", "se guarda el cambio");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -715,7 +715,7 @@ await test("historial: borrar la tarea borra su historial y sus capturas", async
     await log.flush();
     assert.equal(existsSync(join(dir, "task-runs", "task1.json")), false);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -760,7 +760,7 @@ await test("planificador: registra ejecuciones programadas y omisiones con notif
     assert.match(skipped.summary, /no tiene una IA conectada/);
     assert.equal(runs.list(task.id).length, 2);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

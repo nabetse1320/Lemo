@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { generate } from "selfsigned";
-import { HOST_DEFAULT_PORT, VNC_DEFAULT_PORT } from "../shared/host-protocol";
+import { HOST_DEFAULT_PORT, SCREEN_STREAM_MAX_FPS, VNC_DEFAULT_PORT } from "../shared/host-protocol";
 import { dataHome, ensureDir, isRecord, isNotFound, log, writeFileAtomic } from "./util";
 
 export interface HostConfig {
@@ -27,6 +27,15 @@ export interface HostPaths {
   dataDir: string;
   sessionsDir: string;
   memories: string;
+  diary: string;
+  bots: string;
+  botDiary: string;
+  groups: string;
+  groupDiary: string;
+  /** Móviles registrados para avisos por FCM (cifrado). */
+  push: string;
+  /** Clave de la cuenta de servicio de Firebase, si se puso. */
+  fcmKey: string;
 }
 
 export interface HostContext {
@@ -55,6 +64,13 @@ export function hostPaths(home: string = dataHome()): HostPaths {
     dataDir,
     sessionsDir: join(dataDir, "sessions"),
     memories: join(dataDir, "memories.json"),
+    diary: join(dataDir, "diary.json"),
+    bots: join(dataDir, "bots.json"),
+    botDiary: join(dataDir, "bot-diary.json"),
+    groups: join(dataDir, "groups.json"),
+    groupDiary: join(dataDir, "group-diary.json"),
+    push: join(home, "push.json"),
+    fcmKey: join(home, "fcm-key.json"),
   };
 }
 
@@ -248,6 +264,20 @@ export function readScreenSettings(paths: HostPaths): ScreenSettings {
     display: /^[A-Za-z0-9.:_-]{1,64}$/.test(display) ? display : DEFAULT_SCREEN_DISPLAY,
     xauthority: xauth === "" ? join(homedir(), ".Xauthority") : xauth.replace(/^~(?=\/|$)/, homedir()),
   };
+}
+
+/** Máximo de fotogramas por segundo de la pantalla en directo: `screenFps` de config.json (1–10). */
+export function readScreenFps(paths: HostPaths): number {
+  try {
+    const text = readOptional(paths.config);
+    const parsed: unknown = text === undefined ? undefined : JSON.parse(text);
+    const fps = isRecord(parsed) ? parsed.screenFps : undefined;
+    return typeof fps === "number" && Number.isInteger(fps) && fps >= 1 && fps <= SCREEN_STREAM_MAX_FPS
+      ? fps
+      : SCREEN_STREAM_MAX_FPS;
+  } catch {
+    return SCREEN_STREAM_MAX_FPS;
+  }
 }
 
 /** Puerto del servidor VNC local (x11vnc en 127.0.0.1). Lee `vncPort` de config.json en cada llamada; no válido → 5900. */

@@ -8,6 +8,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  Notification,
   safeStorage,
   powerMonitor,
   screen,
@@ -22,6 +23,7 @@ import crypto from "node:crypto";
 import { connectBluetooth } from "./esp-ble";
 import { FaceConnection, loadFaceConfig } from "./esp-config";
 import { animation, connectFace, faceAction, type FaceGesture } from "./esp-face";
+import { connectUsb } from "./esp-usb";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,18 +35,24 @@ import {
   windowSizeFor,
   CHAT_SIZE_LIMITS,
   getProvider,
+  runsAtHome,
   type ApprovalOptions,
   type AssistantEvent,
+  type BoardPanelCommand,
   type DownloadResult,
   HANDOFF_APPROVAL_TIMEOUT_MS,
   type HostStatus,
   type OverlayRegion,
   type ProviderAuthState,
   type SharedFile,
+  type SharedPreview,
+  type OpenedSession,
   type ProviderId,
   type PublicSettings,
   type SendOptions,
   type SessionList,
+  type SessionSummary,
+  type SessionTurn,
   type Settings,
   type SettingsPatch,
   type UpdateStatus,
@@ -57,16 +65,20 @@ import {
 } from "../shared/types";
 import { Computer } from "./computer/computer";
 import { ScreenRouter } from "./screen";
-import { eligible } from "./agent/recovery";
+import { eligible, type Recovery } from "./agent/recovery";
 import { AssistantRouter } from "./providers/router";
 import type { EngineAttachment } from "./providers/attachments";
 import { receiveAttachments } from "./attachments";
 import { ATTACHMENTS_ONLY_TEXT, turnTextWithAttachments } from "../shared/attachments";
 import { Hands } from "./hands/hands";
 import { downloadToPc } from "./hands";
+import { conversationFiles, readPreview } from "./chat-media";
+import { ImageOutbox } from "./media/outbox";
+import { describeMedia } from "./media/sniff";
 import { HostBrowserTool } from "./browser/browser";
 import { guardComputer } from "./secure-form";
 import { LocalSecureForms } from "./secure-form-local";
+import { remoteTasks } from "./tasks/remote";
 import { HostTasks, type TasksBackend } from "./tasks/tasks";
 import type { Credentials } from "./providers/types";
 import { SecretStore } from "./auth/secrets";
@@ -82,16 +94,36 @@ import type {
   TaskPatch,
   TaskRunsResponse,
   TasksResponse,
+  SessionFileEntry,
 } from "../shared/host-protocol";
+import { diaryOf, MAX_DIARY_TEXT } from "../shared/diary";
+import { botEntries, botIn, botPrompt, isBotId, sameJob, settingsFor, withFaces, type Bot } from "../shared/bots";
+import { groupEntries, isGroupId, membersOf, writeSpeaker, type Group } from "../shared/groups";
+import { previewOf } from "../shared/session-preview";
+import { GroupRound } from "./groups/round";
+import { saveGroup, shareGroup, type GroupStore } from "./groups/store";
+import { groupPrompt } from "./groups/view";
+import { isDay, isSegment, MAIN_ID, MAIN_TITLE, segmentOf, threadOf, threadSummary } from "../shared/main-thread";
+import { stripNotes } from "../shared/state-note";
 
 setUrlOpener((url) => shell.openExternal(url));
 import { loginOpenRouter, logoutOpenRouter } from "./auth/oauth-openrouter";
 import { modelCatalog } from "./providers/auto-model";
 import { listModels } from "./auth/models";
+import { paceLog, readPace, summarize } from "./agent/pace";
 import { SettingsStore } from "./settings";
 import { MemoryStore } from "./memory/store";
-import { SessionStore } from "./sessions/store";
+import { forgetOwn, memoryFor } from "./memory/view";
+import { Bots, saveBot, type BotStore } from "./bots";
+import { Relay, teamPrompt, type Incoming } from "./relay";
+import { searchMemories } from "./memory/tool";
+import { newSessionId, SessionStore } from "./sessions/store";
+import { sessionTitle } from "./sessions/turns";
 import { SessionRecorder } from "./sessions/recorder";
+import { LiveView } from "./sessions/live-view";
+import { ERRAND_ICON, errandOwner, isErrandId, plainNotice, writeNotice, type ErrandView, type Notice } from "../shared/notices";
+import { errandSessionTitle, errandSource, Errands, trackOutcome, type ErrandJob, type ErrandOutcome } from "./errands/errands";
+import { Exclusive, exclusiveScreen, exclusiveTool, exclusiveUI, type Take } from "./errands/exclusive";
 import { HostManager } from "./host/manager";
 import { HostApiError, HostClient, HostNetworkError } from "./host/client";
 import { HOST_APPROVAL_PREFIX, HostAlerts } from "./host/host-alerts";
@@ -100,8 +132,14 @@ import { VncLauncher, findVncViewer } from "./vnc";
 import { Updater } from "./updates";
 import { windowsUI } from "./computer/windows-ui";
 import { ScreenViewer } from "./screen-viewer";
+import { Board } from "./board/board";
+import { PcEvents } from "./board/pc-events";
+import { BoardRules } from "./board/rules";
 import { WindowsSpeech } from "./stt/windows";
 import { WhisperNative, whisperNativeAvailable, whisperNativeDownloaded } from "./stt/whisper-native";
+import { voiceEngine } from "./tts/engine";
+import { LocalVoices } from "./tts/voices";
+import { parseLocalVoice, type LocalVoice, type SpokenAudio } from "../shared/local-voice";
 import { transcribeWithOpenAI } from "./stt/openai";
 import { McpManager } from "./mcp/manager";
 import { McpHostSync } from "./mcp/host-sync";
@@ -141,20 +179,20 @@ const windowsSpeech = new WindowsSpeech();
 /** ¿Hay una llamada de voz en curso en la ventana? (para end_call). */
 let voiceCallActive = false;
 const whisperNative = new WhisperNative();
+/** Voces de Lemo (TTS en este equipo), en userData/voces. */
+let voices: LocalVoices;
 
-app.setAppUserModelId("co.lemo.app");
+const LEMO_APP_ID = "co.lemo.app";
+app.setAppUserModelId(LEMO_APP_ID);
 
 let store: SettingsStore;
 let secrets: SecretStore;
 let memory: MemoryStore;
 let skills: SkillLibrary;
 let sessions: SessionStore;
-let recorder: SessionRecorder;
 let hostManager: HostManager;
 /** Avisos de Windows y permisos de las conversaciones del portátil (una conexión SSE con el host). */
 let hostAlerts: HostAlerts;
-/** Formularios seguros de este PC (herramienta secure_form) y su bóveda en memoria. */
-let secureForms: LocalSecureForms;
 /** Formularios del portátil abiertos en el chat (HostAlerts). */
 let hostFormsOpen = 0;
 /** Encargos del portátil para este PC (herramienta ask_pc del cerebro). */
@@ -169,9 +207,8 @@ let screenViewer: ScreenViewer;
 /** Cada cuánto se mira si hay una versión nueva (leer un archivo local: barato). */
 const UPDATE_CHECK_MS = 30 * 60_000;
 let computer: Computer;
-/** Pantalla que controla Lemo: este PC o el host emparejado (los motores la usan como IComputer). */
-let screenRouter: ScreenRouter;
-let assistant: AssistantRouter;
+/** Tareas programadas del Lemo Host emparejado. */
+let tasksBackend: TasksBackend;
 /** Servicios conectados (MCP). */
 let mcp: McpManager;
 /** Copia de servicios conectados al Lemo Host (tareas programadas). */
@@ -182,6 +219,10 @@ let expressions: ExpressionStore;
 let camera: RendererCamera;
 /** Archivos compartidos en el chat durante la sesión de la app (id -> archivo). */
 const sharedFiles = new Map<string, SharedFile>();
+/** Imágenes que Lemo mostró en el chat (userData/imagenes-chat); se borran con su conversación. */
+let images: ImageOutbox;
+const pacePath = (): string => path.join(app.getPath("userData"), "ritmo.jsonl");
+let writePace: ReturnType<typeof paceLog>;
 /** Rutas guardadas en este PC con downloadSharedFile: solo se pueden abrir o mostrar estas. */
 const downloadedPaths = new Set<string>();
 let win: BrowserWindow | null = null;
@@ -224,9 +265,6 @@ const BRAIN_SYNC_DEBOUNCE_MS = 2_000;
 let brainSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastHostState: HostStatus["state"] | null = null;
 
-/** Aprobaciones pendientes: id -> resuelve la promesa (true = aprobado). */
-const pendingApprovals = new Map<string, (approved: boolean, choice?: number) => void>();
-
 // LEMO_USER_DATA=<carpeta>: datos (ajustes, secretos) en otra carpeta; permite probar junto a otra instancia.
 if (process.env.LEMO_USER_DATA) app.setPath("userData", process.env.LEMO_USER_DATA);
 
@@ -258,7 +296,15 @@ async function start(): Promise<void> {
     onPreview: (name) => sendToRenderer(IPC.assistantEvent, { type: "expression_preview", name }),
   });
 
+  voices = new LocalVoices({
+    dir: path.join(app.getPath("userData"), "voces"),
+    ...voiceEngine(),
+    onChange: () => void voices.state().then((state) => sendToRenderer(IPC.localVoicesChanged, state), () => undefined),
+  });
+  void voices.cleanUp();
+
   memory = new MemoryStore();
+  writePace = paceLog(pacePath());
   skills = new SkillLibrary(path.join(app.getPath("userData"), "skills"));
   try {
     await memory.load();
@@ -268,13 +314,63 @@ async function start(): Promise<void> {
   }
 
   sessions = new SessionStore();
+  let historyRead = false;
   try {
     await sessions.load();
+    historyRead = true;
   } catch {
     // No se registra el error: podría contener fragmentos de conversaciones. Se sigue sin historial.
     console.error("No pude cargar las conversaciones guardadas; empiezo sin historial.");
   }
-  recorder = new SessionRecorder(sessions, () => store.get());
+  images = new ImageOutbox(path.join(app.getPath("userData"), "imagenes-chat"));
+  sessions.onRemoved((id) => void images.removeSession(id).catch(() => undefined));
+  sessions.onSegment((id, removed) => {
+    const desk = deskOf(segmentOf(id)!.thread);
+    if (!desk) return;
+    if (removed) {
+      desk.recorder.forgetSegment(id);
+      desk.stale = true;
+    }
+    if (front === desk && desk.recorder.onThread && (removed || !desk.recorder.ownsSegment(id))) sendWindowEvent({ type: "main_changed" });
+  });
+  sessions.onBots((gone) => {
+    for (const id of gone) {
+      errands.forget(id);
+      relay.forget(id);
+      arrivals = arrivals.filter((a) => a.thread !== id);
+      void forgetOwn(memory, id).catch(() => console.error("No pude borrar los recuerdos de un bot."));
+      for (const desk of [...desks.values()]) {
+        if (desk.round) {
+          desk.round.forget(id);
+          if (desk.round.speaker?.id === id) desk.assistant.stop();
+        }
+        if (desk.id !== id && desk.bot?.id !== id) continue;
+        if (desk.id === id) desk.recorder.diary.cancel();
+        leaveDesk(desk);
+      }
+    }
+    for (const desk of desks.values()) {
+      const group = desk.group && sessions.groups.get(desk.id);
+      if (group && desk.group!.updatedAt !== group.updatedAt) {
+        desk.group = group;
+        desk.title = group.name;
+      }
+      const bot = desk.bot && sessions.bots.get(desk.bot.id);
+      if (!desk.bot || !bot || desk.bot.updatedAt === bot.updatedAt) continue;
+      if (!sameJob(desk.bot, bot)) desk.stale = true;
+      desk.bot = bot;
+      if (desk.id !== bot.id) continue;
+      desk.title = bot.name;
+      if (desk === front) sendWindowEvent({ type: "main_changed" });
+    }
+    // Cambió el grupo o uno de los suyos.
+    if (front.group) sendWindowEvent({ type: "main_changed" });
+    sendWindowEvent({ type: "bots_changed" });
+  });
+  // Solo con el historial leído: si no se pudo abrir, no se sabe qué conversaciones existen.
+  if (historyRead) void images.prune(sessions.ids()).catch(() => undefined);
+  // Restos de una vista previa a medias.
+  void fs.promises.rm(path.join(app.getPath("userData"), "vistas-previas"), { recursive: true, force: true }).catch(() => undefined);
 
   // Lemo Host: sincroniza conversaciones y memoria con el host emparejado (si lo hay).
   hostManager = new HostManager({
@@ -299,6 +395,8 @@ async function start(): Promise<void> {
       else pcTasks?.onCancel(event);
     },
     onConnected: () => pcTasks?.refresh(),
+    onThreadsChanged: () => hostManager.syncSoon(),
+    onErrands: (list) => sendToRenderer(IPC.assistantEvent, { type: "errands", list, host: true }),
     // Va directo a la ventana: no es una respuesta del asistente, no cuenta como actividad ni pasa por el historial.
     emit: (e) => sendToRenderer(IPC.assistantEvent, e),
     lemoInFront,
@@ -337,9 +435,9 @@ async function start(): Promise<void> {
   pcTasks = new PcTasks({
     getClient: () => hostManager.getClient(),
     enabled: () => store.get().acceptHostTasks,
-    busy: () => assistant.busy || pendingApprovals.size > 0,
+    busy: () => home.assistant.busy || home.approvals.size > 0,
     run: (task) => runHostTask(task),
-    stop: () => stopAll(),
+    stop: () => halt(home),
     screenshot: () => computer.screenshot(),
   });
 
@@ -366,78 +464,13 @@ async function start(): Promise<void> {
     },
   });
 
-  // Manos (files y run_command). Siempre piden permiso: requestApproval no depende de requireApproval.
-  // hostManager ya existe aquí, así que las lecturas del host se hacen al usarse.
-  const hands = new Hands({
-    getSettings: () => store.get(),
-    requestApproval,
-    host: {
-      getClient: () => hostManager.getClient(),
-      hostName: () => hostManager.hostName(),
-    },
-    trashLocal: (absPath: string) => shell.trashItem(absPath),
-    shareFile: (file: SharedFile) => {
-      sharedFiles.set(file.id, file);
-      emit({ type: "file_shared", file });
-    },
-  });
-
-  // Formularios seguros: la tarjeta sale en el chat y los valores se quedan en memoria (el modelo ve
-  // marcadores que el navegador y la pantalla sustituyen al escribir).
-  secureForms = new LocalSecureForms({
-    // Directo a la ventana: no pasa por el historial de conversaciones.
-    emit: (e) => sendToRenderer(IPC.assistantEvent, e),
-    onChange: (open) => {
-      if (open > 0) {
-        // Hay que poder escribir en la tarjeta: aunque Lemo acabe de usar el mouse, vuelve a aceptar clics.
-        endComputerAction();
-        if (!visible) showLemo();
-      }
-      refreshFormProtection();
-    },
-    log: (msg) => console.log(msg),
-  });
-
-  // Navegador del host (herramienta browser): Firefox propio del Lemo Host emparejado. Como las manos,
-  // se consulta al usarse (el host puede emparejarse después).
-  const browser = new HostBrowserTool({
-    getSettings: () => store.get(),
-    host: {
-      getClient: () => hostManager.getClient(),
-      hostName: () => hostManager.hostName(),
-    },
-    requestApproval,
-    shareFile: (file: SharedFile) => {
-      sharedFiles.set(file.id, file);
-      emit({ type: "file_shared", file });
-    },
-    emit,
-    vault: secureForms.vault,
-  });
-
-  // Pantalla: este PC (computer) o el host emparejado, según settings.screenDefault y cambios con use_screen.
-  // Los getters del host son perezosos: hostManager ya existe, y el host puede emparejarse después.
-  screenRouter = new ScreenRouter({
-    getSettings: () => store.get(),
-    local: computer,
-    host: {
-      getClient: () => hostManager.getClient(),
-      hostName: () => hostManager.hostName(),
-    },
-    emit,
-  });
-
   // Tareas programadas (herramienta scheduled_tasks): viven en el Lemo Host emparejado. Como el navegador,
   // se consultan al usarse (el host puede emparejarse después).
-  const tasksBackend: TasksBackend = {
+  tasksBackend = remoteTasks({
     isAvailable: () => hostManager.getClient() !== null,
-    list: () => requireBrainClient().listTasks(),
-    create: (req: TaskCreate) => requireBrainClient().createTask(req),
-    update: (id: string, patch: TaskPatch) => requireBrainClient().updateTask(id, patch),
-    remove: (id: string) => requireBrainClient().deleteTask(id),
-    run: (id: string) => requireBrainClient().runTask(id),
-  };
-  const tasks = new HostTasks(tasksBackend);
+    client: requireBrainClient,
+    sync: () => hostManager.syncNow(),
+  });
 
   // Servicios conectados (MCP): servidores guardados cifrados en secrets.json. Sus herramientas
   // piden permiso por su cuenta (requestApproval), según lo elegido para cada servicio.
@@ -449,7 +482,7 @@ async function start(): Promise<void> {
   });
   mcp = new McpManager({
     secrets,
-    requestApproval,
+    requestApproval: (summary, opts) => requestApproval(home, summary, opts),
     openExternal: (url: string) => shell.openExternal(url),
     onChange: (servers) => sendToRenderer(IPC.mcpStatus, servers),
     clientVersion: app.getVersion(),
@@ -462,42 +495,54 @@ async function start(): Promise<void> {
     return true;
   });
 
-  assistant = new AssistantRouter({
-    configuredProvider: id => {
-      const auth = secrets.authState(id);
-      return id === "chatgpt" ? auth.connected && !!auth.planUsage : auth.hasKey;
+  setupBoard();
+
+  errands = new Errands({
+    work: workErrand,
+    tell: (id, text) => desks.get(id)?.assistant.interject({ id: "", text, record: text, attachments: [] }) ?? false,
+    halt: (id) => {
+      const desk = desks.get(id);
+      if (desk) halt(desk);
     },
-    modelCatalog: modelCatalog(s => listModels(s.provider, secrets, s)),
-    skills,
-    history: () => recorder.history(),
-    getSummary: () => recorder.lastCheckpoint()?.summary,
-    saveCheckpoint: (summary, previous) => recorder.saveCheckpoint(summary, previous),
-    getSettings: () => store.get(),
-    computer: guardComputer(screenRouter, secureForms.vault),
-    windowsUI: process.platform === "win32" ? windowsUI : undefined,
-    emit,
-    requestApproval,
-    getCredentials,
-    memory,
-    hands,
-    browser,
-    tasks,
-    mcp,
-    expressions,
-    voiceCall: { active: () => voiceCallActive },
-    camera,
-    secureForm: secureForms.secureForm,
-    getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
-    onWorkingChange: (working: boolean) => {
-      if (!working) endComputerAction();
+    room: () => true,
+    exists: (id) => desks.has(id) || sessions.has(id),
+    saves: () => store.get().saveHistory,
+    nameOf: (thread) => sessions.bots.get(thread)?.name,
+    refuses: (thread) => relay.refusesErrand(thread),
+    launched: (thread, job) => relay.errandLaunched(thread, job),
+    deliver: async (id, notice, files, cut) => {
+      if (!relay.errandDone(id, notice, files, cut)) await deliver(errandOwner(id), notice, files);
     },
-  }, {
-    getTranscript: () => recorder.modelTurns(),
-    sessionId: () => recorder.currentId,
-    recovery: () => {
-      try { return recorder.recoverySlot(); } catch { return undefined; }
-    },
+    changed: tellWork,
+    load: () => sessions.openWork("encargos"),
+    save: (value) => void sessions.saveOpenWork("encargos", value).catch(() => console.error("No pude guardar los encargos.")),
   });
+  relay = new Relay({
+    bots: () => sessions.bots.list(),
+    settings: (thread) => settingsFor(store.get(), sessions.bots.get(thread)),
+    free: threadFree,
+    work: workMessage,
+    halt: (thread) => {
+      const desk = deskOf(thread);
+      if (desk) halt(desk);
+    },
+    sent: (thread, notice) => emit({ type: "bot_message", role: "assistant", text: writeNotice(notice) }, deskOf(thread)),
+    deliver: (thread, { notice, files }) => void deliver(thread, notice, files),
+    finished: (thread, outcome) => answered(thread, outcome.ok ? outcome.reply : (outcome.error ?? outcome.reply)),
+    stopErrand: (id) => void errands.stop(id),
+    hasErrand: (id) => errands.has(id),
+    ask: (thread, summary) => requestLocalApproval(deskOf(thread) ?? home, summary),
+    saves: () => store.get().saveHistory,
+    changed: tellWork,
+    load: () => sessions.openWork("mensajes"),
+    save: (value) => void sessions.saveOpenWork("mensajes", value).catch(() => console.error("No pude guardar los mensajes entre bots.")),
+  });
+  sessions.onRemoved((id) => {
+    errands.forget(id);
+    relay.lostErrands();
+    arrivals = arrivals.filter((a) => a.notice.sessionId !== id);
+  });
+  home = front = createDesk("", "");
 
   configurePermissions();
   registerIpc();
@@ -509,22 +554,7 @@ async function start(): Promise<void> {
   refreshHostLinks();
   pcTasks.start();
   mcp.startBackground();
-  try {
-    const pending=sessions.recovery();
-    for (const row of pending.list()) {
-      const session=sessions.preview(row.id);
-      if (!session || !eligible(row,store.get(),session.messages)) {
-        pending.clear(row.id);
-        emit({type:"notice",text:"Una tarea pendiente cambió de contexto o caducó. No la ejecuté."});
-        continue;
-      }
-      if (assistant.busy || recorder.currentId) break;
-      recorder.open(row.id);
-      assistant.resume();
-      void assistant.send(row.request,[],row);
-      break;
-    }
-  } catch { emit({type:"notice",text:"No se pudo recuperar el trabajo pendiente de forma segura."}); }
+  resumeInterrupted();
   void repointStartAtLogin();
   setTimeout(() => void updater.check(), 8_000);
   setInterval(() => void updater.check(), UPDATE_CHECK_MS);
@@ -593,10 +623,10 @@ function toPublic(): PublicSettings {
 
 /** Ajustes del cerebro que se envían al host. Sin secretos. */
 function brainSettingsPatch(s: Settings): BrainSettingsPatch {
-  const providers: Record<string, { model?: string; baseUrl?: string; vision?: boolean }> = {};
+  const providers: NonNullable<BrainSettingsPatch["providers"]> = {};
   for (const p of PROVIDERS) {
     const cfg = s.providers[p.id];
-    providers[p.id] = { model: cfg.model, baseUrl: cfg.baseUrl, vision: cfg.vision };
+    providers[p.id] = { model: cfg.model, baseUrl: cfg.baseUrl, vision: cfg.vision, subagentModel: cfg.subagentModel ?? "" };
   }
   return {
     provider: s.provider,
@@ -608,6 +638,8 @@ function brainSettingsPatch(s: Settings): BrainSettingsPatch {
     stepAccess: s.hostStepAccess,
     providerRouting: s.hostProviderRouting,
     autoModel: s.hostAutoModel,
+    subagents: s.subagents,
+    subagentsMax: s.subagentsMax,
     webSearch: s.webSearch,
     handsTools: s.handsTools,
     handsApprovalHost: s.handsApprovalHost,
@@ -707,15 +739,50 @@ function sendWindowEvent(e: WindowEvent): void {
   sendToRenderer(IPC.windowEvent, e);
 }
 
-function emit(e: AssistantEvent): void {
-  bumpActivity();
-  if (hostTaskCapture) {
-    if (e.type === "message_done") hostTaskCapture.text = e.text;
-    else if (e.type === "error") hostTaskCapture.error = e.message;
+/** Archivo para el chat: se recuerda por id y, si es de este PC, con su tipo y medidas. */
+function shareFile(file: SharedFile, desk: Desk): void {
+  const shared = file.machine === "pc" ? { ...file, ...describeMedia(file.path) } : file;
+  sharedFiles.set(shared.id, shared);
+  emit({ type: "file_shared", file: shared }, desk);
+}
+
+/** Lo que pasa en una conversación. La ventana solo recibe lo de la que está delante, y lo que cualquiera le pregunte al usuario. */
+function emit(e: AssistantEvent, desk: Desk = home): void {
+  desk.live.observe(e);
+  desk.recorder.onAssistantEvent(e);
+  if (e.type === "file_shared" && store.get().saveHistory && desk.recorder.storageId) {
+    // Para que la tarjeta siga ahí al reabrir la conversación. Sin registrar el error: lleva rutas.
+    void sessions.addSharedFile(desk.recorder.storageId, e.file, Date.now()).catch(() => console.error("No pude apuntar un archivo del chat."));
   }
-  recorder.onAssistantEvent(e);
+  if (desk.outcome) {
+    trackOutcome(desk.outcome, e);
+    errands.observe(desk.id, e);
+  }
+  const thread = threadIn(desk);
+  if (thread) relay.observe(thread, e);
+  if (e.type === "conversation_reset" && desk !== home) e = { ...e, aside: desk.title };
+  let asks = false;
+  if (e.type === "approval_request" || e.type === "secure_form_request") {
+    asks = true;
+    errands.asking(desk.id, e.id, true);
+    if (thread) relay.asking(thread, e.id, true);
+    if (desk !== home) e = { ...e, source: "errand", sessionTitle: desk.title };
+  } else if (e.type === "approval_cancelled" || e.type === "secure_form_cancelled") {
+    asks = true;
+    errands.asking(desk.id, e.id, false);
+    if (thread) relay.asking(thread, e.id, false);
+  }
+  if (desk === home) {
+    if (hostTaskCapture) {
+      if (e.type === "message_done") hostTaskCapture.text = e.text;
+      else if (e.type === "error") hostTaskCapture.error = e.message;
+    }
+  }
+  if (desk === home || asks) tellBoard(e);
+  if (desk !== front && !asks) return;
+  bumpActivity();
   sendToRenderer(IPC.assistantEvent, e);
-  forwardToViewer(e);
+  if (desk === front) forwardToViewer(e);
 }
 
 /** La ventana de la pantalla sigue la captura, lo que hace Lemo y si está trabajando. */
@@ -740,7 +807,8 @@ function forwardToViewer(e: AssistantEvent): void {
 }
 
 function emitError(message: string): void {
-  emit({ type: "error", message });
+  bumpActivity();
+  sendToRenderer(IPC.assistantEvent, { type: "error", message });
 }
 
 function errorMessage(err: unknown): string {
@@ -1008,8 +1076,8 @@ function createWindow(): void {
     if (debugText) {
       w.webContents.once("did-finish-load", () => {
         setTimeout(() => {
-          recorder.onUserMessage(debugText);
-          void assistant.send(debugText);
+          home.recorder.onUserMessage(debugText);
+          void work(home, debugText);
         }, 2000);
       });
     }
@@ -1148,6 +1216,92 @@ function setStartAtLogin(on: boolean): boolean {
 let device: FaceConnection | undefined;
 let faceId = 0;
 
+// ---------- Placa ESP32: pines, programas y reglas (src/main/board) ----------
+
+let board: Board;
+let boardRules: BoardRules;
+let boardNews = false;
+let characterState = "";
+
+function setupBoard(): void {
+  const events = new PcEvents(event => boardRules.windows(event));
+  boardRules = new BoardRules({
+    file: path.join(app.getPath("userData"), "board-rules.json"),
+    board: async command => { await board.send(command); },
+    pc: action => {
+      switch (action.type) {
+        case "notify": {
+          const toast = new Notification({ title: "Lemo", body: action.text, icon: nativeImage.createFromPath(appIconPath()) });
+          toast.on("click", () => showLemo());
+          toast.show();
+          return;
+        }
+        case "open": return openRuleTarget(action.target);
+        case "lock": execFile("rundll32.exe", ["user32.dll,LockWorkStation"], { windowsHide: true }, () => undefined); return;
+        case "lemo": return askLemoFromRule(action.text);
+      }
+    },
+    events,
+    appId: LEMO_APP_ID,
+  });
+  board = new Board({
+    link: () => device?.board(),
+    requestApproval: (summary, opts) => requestApproval(home, summary, opts),
+    conversation: () => home.recorder.currentId ?? "",
+    rules: boardRules,
+  });
+  for (const [event, name] of [["lock-screen", "lock"], ["unlock-screen", "unlock"], ["suspend", "suspend"], ["resume", "resume"],
+    ["on-ac", "plugged"], ["on-battery", "unplugged"]] as const) {
+    powerMonitor.on(event as "resume", () => boardRules.happened({ type: "pc", event: name }));
+  }
+  // Los avisos de los programas de la placa se recogen al enterarse y, por si se reinició, cada 15 s.
+  let connected = false;
+  let asked = 0;
+  setInterval(() => {
+    const now = device?.board()?.connected() ?? false;
+    const arrived = now && !connected;
+    connected = now;
+    if (!now || !boardRules.needsBoard || !(boardNews || arrived || Date.now() - asked > 15_000)) return;
+    boardNews = false;
+    asked = Date.now();
+    void board.send({ o: "avisos" }).then(reply => {
+      for (const note of Array.isArray(reply.avisos) ? reply.avisos as { n: string; de: string; d?: unknown }[] : []) {
+        boardRules.happened({ type: "board", event: note.n, program: note.de, value: note.d });
+      }
+    }).catch(() => undefined);
+  }, 250);
+  app.once("before-quit", () => boardRules.close());
+  handleIpc(IPC.boardPanel, command => board.panel(command as BoardPanelCommand | undefined));
+}
+
+/** Lo que hace Lemo, para las reglas que dependen de él. */
+function tellBoard(e: AssistantEvent): void {
+  if (!boardRules) return;
+  if (e.type === "message_done" && e.text) boardRules.happened({ type: "lemo", state: "done" });
+  if (e.type === "approval_request") boardRules.happened({ type: "lemo", state: "approval" });
+  if (e.type === "error") boardRules.happened({ type: "lemo", state: "error" });
+  if (e.type === "conversation_reset") board.forget();
+}
+
+async function openRuleTarget(target: string): Promise<void> {
+  if (/^https?:/i.test(target)) return shell.openExternal(target);
+  const problem = await shell.openPath(target);
+  if (problem) throw new Error(`No pude abrir ${target}.`);
+}
+
+/** Encargo de una regla: conversación nueva, como los del portátil. */
+async function askLemoFromRule(text: string): Promise<void> {
+  if (home.assistant.busy) throw new Error("Lemo estaba ocupado con otra cosa.");
+  showLemo();
+  show(home);
+  home.assistant.reset("Encargo de una regla de la placa.");
+  home.recorder.onUserMessage(`Encargo de una regla: ${text}`);
+  emit({ type: "external_message", text, tag: "Regla de la placa" });
+  void work(home,
+    `Encargo de una regla que el usuario creó en su placa ESP32. Puede no estar delante del PC.\n\n${text}`,
+  ).catch((err: unknown) => emitError(errorMessage(err)));
+}
+
 function setupFace(): void {
   const file = path.join(app.getPath("userData"), "esp-face.bin");
   let locked = false;
@@ -1155,6 +1309,7 @@ function setupFace(): void {
   const allowed = () => !locked && !suspended && rendererReady && win && !win.isDestroyed();
   const active = () => allowed() && visible && !hiding && win!.isVisible() && !win!.isMinimized();
   const gesture = (kind: FaceGesture) => {
+    boardRules.happened({ type: "board", event: kind === "single" ? "touch" : kind });
     if (!allowed()) return;
     const shown = !!active();
     switch (faceAction(kind, shown)) {
@@ -1171,6 +1326,7 @@ function setupFace(): void {
     if (pressed) bumpActivity();
     sendWindowEvent({ type: "push_to_talk", pressed, renew, expires: Date.now()+650 });
   };
+  const news = () => { boardNews = true; };
   let saved: unknown;
   try {
     if (fs.existsSync(file)) saved = JSON.parse(safeStorage.decryptString(fs.readFileSync(file)));
@@ -1179,9 +1335,9 @@ function setupFace(): void {
     if (!safeStorage.isEncryptionAvailable()) throw new Error("Cifrado local no disponible.");
     fs.writeFileSync(file+".tmp", safeStorage.encryptString(JSON.stringify(config)));
     fs.renameSync(file+".tmp", file);
-  }, ({ mode, ip, key }) => mode === "ble"
-    ? connectBluetooth(key, state, gesture, voice)
-    : connectFace(ip, key, state, gesture, voice));
+  }, ({ mode, ip, key }) => mode === "usb" ? connectUsb(gesture, voice, undefined, undefined, news)
+    : mode === "ble" ? connectBluetooth(key, state, gesture, voice, undefined, undefined, news)
+    : connectFace(ip, key, state, gesture, voice, news));
   powerMonitor.on("lock-screen", () => { locked = true; device?.stop(); });
   powerMonitor.on("unlock-screen", () => { locked = false; });
   powerMonitor.on("suspend", () => { suspended = true; device?.stop(); });
@@ -1189,6 +1345,9 @@ function setupFace(): void {
   app.once("before-quit", () => device?.close());
   onIpc(IPC.faceState, (state, tone) => {
     if (typeof state === "string" && (tone === null || typeof tone === "string")) faceId = animation(state, tone);
+    if (typeof state !== "string" || state === characterState) return;
+    characterState = state;
+    if (state !== "error") boardRules.happened({ type: "lemo", state });
   });
   handleIpc(IPC.faceDevice, command => device!.handle(command));
 }
@@ -1238,7 +1397,8 @@ function toggleLemo(): void {
 function checkIdle(): void {
   const s = store.get();
   if (s.idleMinutes <= 0 || !visible || hiding) return;
-  if (assistant.busy || pendingApprovals.size > 0) return;
+  // Un encargo sigue aunque Lemo se esconda; si necesita algo, vuelve a salir.
+  if (home.assistant.busy || working(front) || allDesks().some((d) => d.approvals.size > 0)) return;
   if (Date.now() - lastActivity > s.idleMinutes * 60_000) hideLemo();
 }
 
@@ -1260,10 +1420,11 @@ function refreshHostLinks(): void {
  * mensaje del usuario y la respuesta final de vuelta. Nunca lanza.
  */
 async function runHostTask(task: string): Promise<PcTaskOutcome> {
-  if (assistant.busy) return { ok: false, text: "El Lemo del PC está ocupado con otra tarea. Inténtalo dentro de un rato." };
+  if (home.assistant.busy || mainWorking()) return { ok: false, text: "El Lemo del PC está ocupado con otra tarea. Inténtalo dentro de un rato." };
   showLemo();
-  assistant.reset("Encargo del portátil.");
-  recorder.onUserMessage(`Encargo del portátil: ${task}`);
+  show(home);
+  home.assistant.reset("Encargo del portátil.");
+  home.recorder.onUserMessage(`Encargo del portátil: ${task}`);
   emit({ type: "external_message", text: task, tag: "Encargo del portátil" });
   const outgoing =
     "Encargo del Lemo del portátil. El usuario te lo pidió allí (quizá desde el móvil) y puede no estar delante de este PC; " +
@@ -1273,7 +1434,7 @@ async function runHostTask(task: string): Promise<PcTaskOutcome> {
   const capture = { text: "", error: "" };
   hostTaskCapture = capture;
   try {
-    await assistant.send(outgoing, []);
+    await work(home, outgoing);
   } catch (err) {
     capture.error = errorMessage(err);
   } finally {
@@ -1316,59 +1477,610 @@ async function requestHostTaskApproval(taskId: string, summary: string, opts?: A
 /** Permisos de encargos que esperan al portátil: se cancelan al detener. */
 const hostApprovalAborts = new Set<() => void>();
 
-function requestApproval(summary: string, opts?: ApprovalOptions): Promise<boolean> {
-  const taskId = pcTasks?.activeTaskId();
+function requestApproval(desk: Desk, summary: string, opts?: ApprovalOptions): Promise<boolean> {
+  const taskId = desk === home ? pcTasks?.activeTaskId() : undefined;
   if (taskId) {
-    return requestHostTaskApproval(taskId, summary, opts).then((answer) => answer ?? requestLocalApproval(summary, opts));
+    return requestHostTaskApproval(taskId, summary, opts).then((answer) => answer ?? requestLocalApproval(desk, summary, opts));
   }
-  return requestLocalApproval(summary, opts);
+  return requestLocalApproval(desk, summary, opts);
 }
 
-function requestLocalApproval(summary: string, opts?: ApprovalOptions): Promise<boolean> {
+function requestLocalApproval(desk: Desk, summary: string, opts?: ApprovalOptions): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     // Hay que poder pulsar «Permitir»: aunque Lemo acabe de usar el mouse, vuelve a aceptar clics.
     endComputerAction();
     if (!visible) showLemo();
     const id = crypto.randomUUID();
     const finish = (approved: boolean, choice?: number): void => {
-      if (!pendingApprovals.delete(id)) return;
+      if (!desk.approvals.delete(id)) return;
       clearTimeout(timer);
+      // También si se detuvo o caducó: sin esto la tarjeta se quedaba en el chat pidiendo algo ya cancelado.
+      emit({ type: "approval_cancelled", id }, desk);
       if (!opts?.choices) {
         resolve(approved && choice === undefined);
         return;
       }
-      emit({ type: "approval_cancelled", id });
       if (!approved || choice === undefined || !opts.choices[choice]) return resolve(false);
       opts.select?.(choice);
       resolve(true);
     };
-    // Un handoff espera a que el usuario haga algo en el host: más tiempo que un permiso normal.
+    // Más tiempo si el usuario tiene que hacer algo en el host, o si trabaja sin él: puede no estar mirando.
+    const thread = threadIn(desk);
     const timer = setTimeout(
       () => finish(false),
-      opts?.choices || opts?.kind === "handoff" ? HANDOFF_APPROVAL_TIMEOUT_MS : APPROVAL_TIMEOUT_MS,
+      opts?.choices || opts?.kind === "handoff" || desk.outcome || (thread && relay.unattended(thread)) ? HANDOFF_APPROVAL_TIMEOUT_MS : APPROVAL_TIMEOUT_MS,
     );
-    pendingApprovals.set(id, finish);
-    emit({ type: "approval_request", id, summary, choices: opts?.choices, ...(opts?.kind ? { kind: opts.kind } : {}) });
+    desk.approvals.set(id, finish);
+    const who = desk.round?.speaker;
+    emit({ type: "approval_request", id, summary: who ? `${who.name}: ${summary}` : summary, choices: opts?.choices, ...(opts?.kind ? { kind: opts.kind } : {}) }, desk);
   });
 }
 
 /** Con un formulario seguro abierto, la ventana de Lemo no sale en capturas de pantalla ni grabaciones. */
 function refreshFormProtection(): void {
   if (!win || win.isDestroyed()) return;
-  win.setContentProtection((secureForms?.open ?? 0) + hostFormsOpen > 0);
+  win.setContentProtection(hostFormsOpen + allDesks().reduce((n, d) => n + d.forms.open, 0) > 0);
 }
 
-function stopAll(): void {
-  assistant.stop();
-  secureForms.stop();
-  for (const abort of [...hostApprovalAborts]) abort();
-  for (const finish of [...pendingApprovals.values()]) finish(false);
+/** Detiene lo que hace una conversación y cancela lo que le tenía pedido al usuario. */
+function halt(desk: Desk): void {
+  const thread = threadIn(desk);
+  if (thread) relay.halted(thread);
+  desk.round?.stop();
+  desk.assistant.stop();
+  desk.forms.stop();
+  if (desk === home) for (const abort of [...hostApprovalAborts]) abort();
+  for (const finish of [...desk.approvals.values()]) finish(false);
+}
+
+/** Lo mismo, pero si es un encargo queda apuntado como detenido y así se cuenta en su hilo. */
+function stopDesk(desk: Desk): void {
+  if (!errands.stop(desk.id)) halt(desk);
+}
+
+/** El atajo de detener: también lo que no está a la vista. */
+function stopEverything(): void {
+  errands.stopAll();
+  relay.stopAll();
+  for (const desk of allDesks()) halt(desk);
 }
 
 function newConversation(): void {
   bumpActivity();
-  secureForms.reset();
-  assistant.reset("Nueva conversación.");
+  if (mainWorking()) {
+    // La principal sigue con lo suyo, y lo nuevo se abre aparte.
+    const desk = createDesk(newSessionId(), "Nueva conversación");
+    desks.set(desk.id, desk);
+    show(desk);
+    desk.assistant.reset("Nueva conversación.");
+    return;
+  }
+  show(home);
+  for (const finish of [...home.approvals.values()]) finish(false);
+  home.forms.reset();
+  home.assistant.reset("Nueva conversación.");
+}
+
+// ---------- Mesas: una por conversación abierta ----------
+
+/**
+ * Una conversación con todo lo suyo: quien la graba, su motor, sus formularios y lo que tiene pendiente del usuario.
+ * La de siempre (home) es donde se habla: la principal u otra. Las demás se abren aparte para que un encargo trabaje sin
+ * ocuparla, o para mirar otra conversación sin parar la principal. Cada bot y cada grupo tiene la suya, que sigue abierta al dejar de verse.
+ */
+interface Desk {
+  /** Su conversación. Vacío en la de siempre, que va cambiando. */
+  id: string;
+  title: string;
+  recorder: SessionRecorder;
+  assistant: AssistantRouter;
+  forms: LocalSecureForms;
+  live: LiveView;
+  /** Permisos pendientes: id -> responde. */
+  approvals: Map<string, (approved: boolean, choice?: number) => void>;
+  /** Mientras trabaja en un encargo: cómo va quedando. */
+  outcome?: ErrandOutcome;
+  /** El bot al que atiende. */
+  bot?: Bot;
+  /** El grupo al que atiende, su ronda y el bot que habla en ella o que habló el último. */
+  group?: Group;
+  round?: GroupRound;
+  speaker?: Bot;
+  /** Los ajustes con los que trabaja: un bot puede tener su propio modelo. */
+  settings: () => Settings;
+  /** Se borró algo de su hilo o cambió su trabajo, y el motor aún recuerda lo de antes: se rehace con el siguiente mensaje. */
+  stale: boolean;
+  /** Pregunta en curso de mayShare. */
+  sharing?: Promise<boolean>;
+}
+
+let home: Desk;
+/** La que se ve en el chat. */
+let front: Desk;
+const desks = new Map<string, Desk>();
+let errands: Errands;
+/** Quién escribió a quién entre la principal y los bots, y quién espera respuesta. */
+let relay: Relay;
+/** Pantallas y navegador: solo hay uno de cada para todas. */
+const exclusive = new Exclusive();
+/** Avisos que esperan a que su hilo esté libre. */
+let arrivals: Array<{ thread: string; notice: Notice; files: SharedFile[]; written: () => void }> = [];
+
+const allDesks = (): Desk[] => [home, ...desks.values()];
+/** Quién lleva un hilo sin fin. undefined si aún no se ha abierto. */
+const deskOf = (thread: string): Desk | undefined => (thread === MAIN_ID ? home : desks.get(thread));
+/** El hilo sin fin que tiene abierto, si no es una conversación normal. */
+const threadIn = (desk: Desk): string | null => (desk.recorder.onThread ? desk.recorder.currentId : null);
+/** Lo que está en marcha aparte en este PC: los encargos de cada hilo y lo que un bot hace para otro. */
+const openWork = (): ErrandView[] => [...errands.views(), ...relay.views()];
+const tellWork = (): void => sendToRenderer(IPC.assistantEvent, { type: "errands", list: openWork() });
+const botStore: BotStore = { list: () => sessions.bots.list(), write: (bot) => sessions.bots.write(bot) };
+const groupStore: GroupStore = { list: () => sessions.groups.list(), bots: () => sessions.bots.list(), write: (group) => sessions.groups.write(group) };
+/** Atiende una petición. En un grupo, mientras quede alguien por hablar. */
+const working = (desk: Desk): boolean => desk.assistant.busy || !!desk.round?.running;
+/** Es la conversación de siempre de un bot o de un grupo: sigue abierta al dejar de verse. */
+const stays = (desk: Desk): boolean => !!desk.group || desk.bot?.id === desk.id;
+
+function createDesk(id: string, title: string, bot?: Bot, group?: Group): Desk {
+  const say = (e: AssistantEvent): void => (desk.round ? desk.round.hear(e) : emit(e, desk));
+  /** Con quién se habla: su trabajo, sus ajustes y su memoria. */
+  const self = (): Bot | undefined => desk.speaker ?? desk.bot;
+  /** Lo que lee el que habla en un grupo antes de su turno. */
+  let heard: SessionTurn[] = [];
+  const share = (file: SharedFile): void => shareFile(file, desk);
+  const ask = (summary: string, opts?: ApprovalOptions): Promise<boolean> => requestApproval(desk, summary, opts);
+  const take: Take = (what) => exclusive.take(what, id, nameOf(desk));
+  // Se consulta al usarse: el host puede emparejarse después.
+  const host = {
+    getClient: () => hostManager.getClient(),
+    hostName: () => hostManager.hostName(),
+  };
+  const getSettings = (): Settings => settingsFor(store.get(), self());
+  /** Si no es la suya de siempre, es la de una de sus tareas o encargos. */
+  const ownThread = bot?.id === id;
+  const recorder = new SessionRecorder(
+    sessions, getSettings, ownThread || group ? id : undefined, () => desk.group?.name ?? desk.bot?.name ?? MAIN_TITLE,
+    (text) => (group && desk.speaker ? writeSpeaker(desk.speaker, text) : text),
+  );
+
+  // Formularios seguros: la tarjeta sale en el chat y los valores se quedan en memoria (el modelo ve
+  // marcadores que el navegador y la pantalla sustituyen al escribir).
+  const forms = new LocalSecureForms({
+    emit: say,
+    onChange: (open) => {
+      if (open > 0) {
+        // Hay que poder escribir en la tarjeta: aunque Lemo acabe de usar el mouse, vuelve a aceptar clics.
+        endComputerAction();
+        if (!visible) showLemo();
+      }
+      refreshFormProtection();
+    },
+    log: (msg) => console.log(msg),
+  });
+
+  // Manos (files y run_command). Siempre piden permiso: requestApproval no depende de requireApproval.
+  const hands = new Hands({
+    getSettings,
+    requestApproval: ask,
+    host,
+    trashLocal: (absPath: string) => shell.trashItem(absPath),
+    shareFile: share,
+  });
+
+  // Navegador del host (herramienta browser): Firefox propio del Lemo Host emparejado.
+  const browser = new HostBrowserTool({
+    getSettings,
+    host,
+    requestApproval: ask,
+    shareFile: share,
+    emit: say,
+    vault: forms.vault,
+  });
+
+  // Pantalla: este PC (computer) o el host emparejado, según settings.screenDefault y cambios con use_screen.
+  const screenRouter = new ScreenRouter({ getSettings, local: computer, host, emit: say });
+
+  const bots = new Bots(botStore, ask, (created) => {
+    say({ type: "notice", text: `Bot «${created.name}» creado. Está en la lista de conversaciones, en Bots.` });
+  }, (to, text) => relay.send(threadIn(desk), to, text), groupStore, (created) => {
+    say({ type: "notice", text: `Grupo «${created.name}» creado. Está en la lista de conversaciones, en Grupos.` });
+  });
+
+  const assistant = new AssistantRouter({
+    configuredProvider: id => {
+      const auth = secrets.authState(id);
+      return id === "chatgpt" ? auth.connected && !!auth.planUsage : auth.hasKey;
+    },
+    modelCatalog: modelCatalog(s => listModels(s.provider, secrets, s)),
+    pace: row => { if (store.get().saveHistory) writePace(row); },
+    skills,
+    history: () => recorder.history(),
+    // Un grupo no se resume: cada bot lo lee a su manera (groups/view.ts).
+    ...(group ? {} : {
+      getSummary: () => recorder.summary(),
+      saveCheckpoint: (summary: string, previous?: SessionTurn[]) => recorder.saveCheckpoint(summary, previous),
+    }),
+    diary: (from, to) => recorder.onThread ? recorder.diary.read(from, to) : "",
+    persona: () => {
+      if (desk.group) return desk.speaker ? groupPrompt(desk.group, membersOf(desk.group, sessions.bots.list()), desk.speaker) : "";
+      const team = recorder.onThread ? teamPrompt(sessions.bots.list(), bot?.id) : "";
+      return bot ? [botPrompt(desk.bot ?? bot, ownThread ? "thread" : isErrandId(id) ? "errand" : "task"), team].filter(Boolean).join("\n\n") : team;
+    },
+    ...(bot || group ? {} : { otherSessions: () => recorder.otherSessions() }),
+    getSettings,
+    computer: guardComputer(exclusiveScreen(screenRouter, take), forms.vault),
+    windowsUI: process.platform === "win32" ? exclusiveUI(windowsUI, "pc", take) : undefined,
+    emit: say,
+    requestApproval: ask,
+    getCredentials,
+    memory: memoryFor(memory, bot || group ? () => self()! : undefined),
+    hands,
+    // Enseñar en el chat una imagen que el modelo ya recibió.
+    showImage: async (image, caption) => {
+      share(await images.save(recorder.storageId ?? "", image, { caption, machine: "pc" }));
+    },
+    browser: exclusiveTool(browser, "browser", take),
+    tasks: new HostTasks(tasksBackend, { ...(bot || group ? { self: () => self()! } : {}), bots: () => sessions.bots.list() }),
+    mcp: { toolset: (other) => mcp.toolset(other ?? ask) },
+    voiceCall: { active: () => voiceCallActive && front === desk },
+    // Un encargo no usa la cara ni la cámara de quien está hablando con otro; la placa sigue a la conversación de siempre.
+    ...(isErrandId(id) ? {} : { expressions, camera }),
+    // En un grupo se llama a los demás con @.
+    ...(isErrandId(id) || group ? {} : { bots }),
+    ...(id === "" ? { board, errands: errands.in(MAIN_ID, () => home.recorder.currentId === MAIN_ID) } : {}),
+    ...(ownThread ? { errands: errands.in(id) } : {}),
+    secureForm: forms.secureForm,
+    getSearchKey: () => secrets.get().searchKeys?.tavily || undefined,
+    onWorkingChange: (working: boolean) => {
+      if (!working) endComputerAction();
+    },
+  }, group ? { getTranscript: () => heard, longThread: () => recorder.onThread, diary: recorder.diary } : {
+    getTranscript: () => recorder.modelTurns(),
+    turnCount: () => recorder.turnCount(),
+    seeded: () => recorder.seeded(),
+    news: () => recorder.news(),
+    longThread: () => recorder.onThread,
+    diary: recorder.diary,
+    sessionId: () => recorder.currentId,
+    recovery: () => {
+      try { return recorder.recoverySlot(); } catch { return undefined; }
+    },
+  });
+  const desk: Desk = { id, title, recorder, assistant, forms, live: new LiveView(), approvals: new Map(), bot, group, settings: getSettings, stale: false };
+  if (group) {
+    desk.round = new GroupRound({
+      group: () => sessions.groups.get(id),
+      bots: () => sessions.bots.list(),
+      thread: () => recorder.ownThread(),
+      settings: (member) => settingsFor(store.get(), member),
+      speak: async (member, history, prompt, files) => {
+        desk.speaker = member;
+        heard = history;
+        // Un motor nuevo cada vez: otro bot, otro modelo y otros antecedentes.
+        assistant.resume();
+        await assistant.send(voiceCallActive && front === desk ? `${prompt}\n\n${VOICE_CALL_HINT}` : prompt, files);
+      },
+      interject: (item) => assistant.interject(item),
+      ask,
+      share: () => shareGroup(groupStore, id),
+      emit: (e) => emit(e, desk),
+    });
+  }
+  return desk;
+}
+
+/** Cómo se la nombra al modelo de otra conversación. */
+function nameOf(desk: Desk): string {
+  if (desk.group) return `el grupo «${desk.title}»`;
+  if (desk !== home) return desk.bot?.id === desk.id ? `el bot «${desk.title}»` : `la conversación «${desk.title}»`;
+  return home.recorder.currentId === MAIN_ID ? "la conversación principal" : "la conversación que tiene abierta el usuario";
+}
+
+/** Atiende una petición y, al terminar, suelta lo que comparte con las demás. */
+async function work(desk: Desk, text: string, files: EngineAttachment[] = [], restored?: Recovery): Promise<void> {
+  const thread = desk.round ? null : threadIn(desk);
+  // undefined si lo empezó otro bot: entonces lo cierra quien lo empezó.
+  const turn = thread ? relay.begin(thread) : undefined;
+  try {
+    if (desk.round) await desk.round.run(text, files);
+    else await desk.assistant.send(text, files, restored);
+  } finally {
+    turn?.end();
+    if (!working(desk)) {
+      exclusive.release(desk.id);
+      void writeArrivals();
+      errands.pump();
+      relay.pump();
+    }
+  }
+}
+
+/** Antes de una petición: si lo guardado cambió por fuera, el motor se rehace. */
+function freshen(desk: Desk): void {
+  if (!desk.stale || !(desk.recorder.onThread || desk.bot) || working(desk)) return;
+  desk.stale = false;
+  desk.assistant.resume();
+  desk.assistant.forgetParked(desk.recorder.currentId ?? undefined);
+}
+
+/** Cambia la conversación que se ve. Las demás siguen como estaban, salvo una abierta aparte que no es de un bot, un grupo ni un encargo en marcha. */
+function show(desk: Desk): void {
+  const left = front;
+  if (left === desk) return;
+  front = desk;
+  screenViewer?.reset();
+  if (left !== home && !left.outcome && !stays(left)) closeDesk(left);
+  // La de siempre pudo quedar libre para atender lo que le escribieron.
+  setImmediate(() => relay.pump());
+}
+
+/** Abre aparte una conversación guardada. Antes hay que esperar a sessions.flush(). Lanza Error si no existe. */
+function openDesk(id: string): Desk {
+  const open = desks.get(id);
+  if (open) return open;
+  const owner = botIn(id);
+  const desk = createDesk(id, "", owner ? sessions.bots.get(owner) : undefined);
+  desk.title = desk.recorder.open(id).title;
+  desk.assistant.resume();
+  desks.set(id, desk);
+  return desk;
+}
+
+/** La de un bot, abierta en su hilo. Antes hay que esperar a sessions.flush(). Lanza Error si ya no existe. */
+function botDesk(id: string): Desk {
+  const open = desks.get(id);
+  if (open) return open;
+  const bot = sessions.bots.get(id);
+  if (!bot) throw new Error("Ese bot ya no existe.");
+  const desk = createDesk(id, bot.name, bot);
+  desk.recorder.openThread();
+  desk.assistant.resume();
+  desks.set(id, desk);
+  return desk;
+}
+
+/** La de un grupo. Lo mismo. */
+function groupDesk(id: string): Desk {
+  const open = desks.get(id);
+  if (open) return open;
+  const group = sessions.groups.get(id);
+  if (!group) throw new Error("Ese grupo ya no existe.");
+  const desk = createDesk(id, group.name, undefined, group);
+  desk.recorder.openThread();
+  desks.set(id, desk);
+  return desk;
+}
+
+function closeDesk(desk: Desk): void {
+  desks.delete(desk.id);
+  halt(desk);
+  desk.forms.reset();
+}
+
+/** Se borró su conversación: si se estaba viendo, vuelve la de siempre. */
+function leaveDesk(desk: Desk): void {
+  const seen = desk === front;
+  if (seen) show(home);
+  closeDesk(desk);
+  if (seen) sendWindowEvent({ type: "open_session", sessionId: home.recorder.currentId ?? MAIN_ID, quiet: true });
+}
+
+/** Contestó mientras se miraba otra conversación. */
+function botAnswered(desk: Desk): void {
+  if (desk.round) {
+    if (desk !== front && desks.has(desk.id) && desk.round.summary) answered(desk.id, desk.round.summary);
+    return;
+  }
+  const last = desk.recorder.current()?.messages.at(-1);
+  if (desk !== front && desks.has(desk.id) && last?.role === "assistant") answered(desk.id, last.text);
+}
+
+/** Un hilo le contestó al usuario, que puede no estar mirándolo. */
+function answered(thread: string, text: string): void {
+  const title = thread === MAIN_ID ? "Lemo" : (deskOf(thread)?.title ?? "Lemo");
+  if (!lemoInFront()) toast(title, plainNotice(stripNotes(text)), () => sendWindowEvent({ type: "open_session", sessionId: thread }));
+  else if (threadIn(front) !== thread) {
+    const where = thread === MAIN_ID ? "Está en su conversación, la primera de la lista." : "Ábrelo desde la lista de conversaciones.";
+    sendToRenderer(IPC.assistantEvent, { type: "notice", text: `«${title}» ya te contestó. ${where}` });
+  }
+}
+
+/** Lo que se ve al ponerla delante. */
+function frontView(): OpenedSession | null {
+  const s = front.recorder.current();
+  const bots = withFaces(sessions.bots.list());
+  return s && { ...s, live: front.live.snapshot(), ...(front === home ? {} : { aside: true, title: front.title }), ...(front.bot ? { bot: bots.find((b) => b.id === front.bot?.id) ?? front.bot } : {}), ...(front.group ? { group: front.group, members: membersOf(front.group, bots) } : {}) };
+}
+
+// ---------- Encargos ----------
+
+async function workErrand(job: ErrandJob, request: string): Promise<ErrandOutcome> {
+  await sessions.flush();
+  const outcome: ErrandOutcome = { ok: true, reply: "" };
+  // Lo detuvieron mientras tanto.
+  if (!errands.wanted(job.id)) return outcome;
+  const bot = sessions.bots.get(errandOwner(job.id));
+  const title = errandSessionTitle(job.title, bot?.name);
+  let desk = desks.get(job.id);
+  if (desk?.assistant.busy) return { ok: false, reply: "", error: "Su conversación está ocupada con otra cosa." };
+  if (!desk && sessions.has(job.id)) desk = openDesk(job.id);
+  if (!desk) {
+    desk = createDesk(job.id, title, bot);
+    desks.set(job.id, desk);
+  }
+  desk.outcome = outcome;
+  desk.recorder.onUserMessage(request, { id: job.id, title });
+  emit({ type: "external_message", text: request, tag: `Desde ${errandSource(bot?.name)}` }, desk);
+  return finishErrand(desk, outcome, work(desk, request));
+}
+
+async function finishErrand(desk: Desk, outcome: ErrandOutcome, done: Promise<void>): Promise<ErrandOutcome> {
+  try {
+    await done;
+  } finally {
+    desk.outcome = undefined;
+    if (desk !== front) closeDesk(desk);
+  }
+  return outcome;
+}
+
+/** Un hilo está atendiendo una petición. */
+function threadWorking(thread: string): boolean {
+  const desk = deskOf(thread);
+  return !!desk && threadIn(desk) === thread && working(desk);
+}
+
+/** La mesa de siempre no puede dejar la principal: trabaja en ella o espera a algún bot para seguir. */
+function mainWorking(): boolean {
+  return home.recorder.currentId === MAIN_ID && (home.assistant.busy || relay.waitsIn(MAIN_ID));
+}
+
+/** Escribe un aviso en un hilo en cuanto esté libre, esté abierto o no. Resuelve cuando ya está escrito. */
+function deliver(thread: string, notice: Notice, files: SharedFile[]): Promise<void> {
+  return new Promise((written) => {
+    arrivals.push({ thread, notice, files, written });
+    void writeArrivals();
+  });
+}
+
+async function writeArrivals(): Promise<void> {
+  if (arrivals.length === 0) return;
+  await sessions.flush();
+  // Si no se escriben ahora, se vuelve a intentar al terminar la petición o al abrir Lemo.
+  if (quitting) return;
+  for (const thread of new Set(arrivals.map((a) => a.thread))) if (!threadWorking(thread)) writeIn(thread);
+}
+
+/** Los avisos que esperaban a ese hilo, que tiene que estar libre. Antes hay que esperar a sessions.flush(). */
+function writeIn(thread: string): void {
+  const arrived = arrivals.filter((a) => a.thread === thread);
+  if (arrived.length === 0) return;
+  arrivals = arrivals.filter((a) => a.thread !== thread);
+  if (thread !== MAIN_ID && !sessions.bots.get(thread)) return;
+  const desk = thread === MAIN_ID ? home : botDesk(thread);
+  const seen = threadIn(front) === thread;
+  for (const { notice, files, written } of arrived) {
+    const { segment, at } = desk.recorder.addNotice(notice);
+    keepFiles(segment, files, at);
+    written();
+    if (notice.kind !== "errand" || notice.end === "stopped") continue;
+    if (!lemoInFront()) toast([desk.bot?.name, `${ERRAND_ICON} ${notice.title}`].filter(Boolean).join(" · "), plainNotice(notice.text), () => sendWindowEvent({ type: "open_session", sessionId: thread }));
+    else if (!seen && front.id !== notice.sessionId) {
+      sendToRenderer(IPC.assistantEvent, { type: "notice", text: `Terminó el encargo «${notice.title}». El resultado está en ${errandSource(desk.bot?.name)}.` });
+    }
+  }
+  if (seen) sendWindowEvent({ type: "main_changed" });
+}
+
+/** Archivos que se hicieron en otra conversación, para abrirlos también desde el mensaje que habla de ellos. */
+function keepFiles(segment: string | null, files: readonly SharedFile[], at: number): void {
+  if (!segment || !store.get().saveHistory) return;
+  for (const file of files) void sessions.addSharedFile(segment, file, at).catch(() => console.error("No pude apuntar un archivo del chat."));
+}
+
+// ---------- Mensajes entre bots ----------
+
+/** ¿Puede empezar ahora con lo que le escribió otro bot? */
+function threadFree(thread: string): boolean {
+  if (quitting) return false;
+  if (thread !== MAIN_ID || home.recorder.currentId === MAIN_ID) return !threadWorking(thread);
+  // La mesa de siempre está en otra conversación: se lleva a la principal solo si nadie la mira ni la necesita.
+  return front !== home && !home.assistant.busy && home.approvals.size === 0 && store.get().saveHistory;
+}
+
+/** Trabaja en un hilo con lo que le escribió otro bot (ver RelayDeps.work). */
+async function workMessage(thread: string, { notice, files, prompt }: Incoming, begin: () => boolean): Promise<string | undefined> {
+  await sessions.flush();
+  if (!threadFree(thread)) return undefined;
+  if (thread !== MAIN_ID && !sessions.bots.get(thread)) return "Ese bot ya no existe.";
+  if (thread === MAIN_ID && home.recorder.currentId !== MAIN_ID) {
+    home.forms.reset();
+    enterMain();
+  }
+  const desk = thread === MAIN_ID ? home : botDesk(thread);
+  if (!(await mayShare(desk))) return "El usuario no quiso que esta conversación saliera de sus equipos.";
+  if (threadIn(desk) !== thread || desk.assistant.busy || !begin()) return undefined;
+  freshen(desk);
+  writeIn(thread);
+  const text = writeNotice(notice);
+  desk.recorder.onUserMessage(text);
+  keepFiles(desk.recorder.storageId, files, Date.now());
+  emit({ type: "bot_message", role: "user", text }, desk);
+  await work(desk, desk.recorder.outgoing(prompt));
+  return undefined;
+}
+
+/** Avisos abiertos. Sin guardar la referencia, Electron los recoge y dejan de llegar sus clics. */
+const toasts = new Set<Notification>();
+
+function toast(title: string, body: string, open: () => void): void {
+  if (!Notification.isSupported()) return;
+  const note = new Notification({ title, body: body.replace(/\s+/g, " ").slice(0, 250), icon: nativeImage.createFromPath(appIconPath()) });
+  toasts.add(note);
+  note.on("click", () => {
+    toasts.delete(note);
+    showLemo();
+    open();
+  });
+  note.on("close", () => toasts.delete(note));
+  note.show();
+}
+
+/** Retoma lo que se quedó a medias al cerrarse Lemo: la principal, los encargos y, si no hay otra abierta, una conversación. */
+function resumeInterrupted(): void {
+  let rows: Recovery[] = [];
+  let clear: (id: string) => void = () => undefined;
+  try {
+    const pending = sessions.recovery();
+    rows = pending.list();
+    clear = (id) => pending.clear(id);
+  } catch {
+    emit({ type: "notice", text: "No se pudo recuperar el trabajo pendiente de forma segura." });
+  }
+  const ready = (row: Recovery): boolean => {
+    try {
+      const desk = deskOf(row.id);
+      const messages = threadOf(row.id) === row.id ? desk?.recorder.threadView().messages : sessions.preview(row.id)?.messages;
+      if (messages && eligible(row, desk?.settings() ?? settingsFor(store.get(), sessions.bots.get(botIn(row.id) ?? "")), messages)) return true;
+    } catch { /* No se pudo leer: tampoco se retoma. */ }
+    clear(row.id);
+    return false;
+  };
+  /** El turno que se quedó a medias en un hilo. false si ya no se puede. */
+  const again = (row: Recovery | undefined): boolean => {
+    if (!row) return false;
+    const desk = row.id === MAIN_ID ? home : sessions.bots.get(row.id) && botDesk(row.id);
+    if (!desk) clear(row.id);
+    if (!desk || desk.assistant.busy || !ready(row)) return false;
+    if (row.id === MAIN_ID) enterMain();
+    void work(desk, row.request, [], row);
+    return true;
+  };
+  relay.restore((thread) => again(rows.find((r) => r.id === thread)));
+  for (const row of rows) if (isBotId(row.id)) again(row);
+  for (const row of [...rows].sort((a, b) => Number(b.id === MAIN_ID) - Number(a.id === MAIN_ID))) {
+    if (isErrandId(row.id) || isBotId(row.id)) continue;
+    if (home.assistant.busy || home.recorder.currentId) break;
+    if (!ready(row)) {
+      emit({ type: "notice", text: "Una tarea pendiente cambió de contexto o caducó. No la ejecuté." });
+      continue;
+    }
+    if (row.id === MAIN_ID) home.recorder.openThread();
+    else home.recorder.open(row.id);
+    home.assistant.resume();
+    void work(home, row.request, [], row);
+  }
+  errands.restore((id) => {
+    const row = rows.find((r) => r.id === id);
+    if (!row || !ready(row)) return undefined;
+    return () => {
+      const desk = openDesk(id);
+      const outcome: ErrandOutcome = { ok: true, reply: "" };
+      desk.outcome = outcome;
+      return finishErrand(desk, outcome, work(desk, row.request, [], row));
+    };
+  });
+  relay.lostErrands(true);
 }
 
 // ---------- Conversaciones guardadas ----------
@@ -1386,8 +2098,108 @@ function parseSessionId(value: unknown): string {
   return value;
 }
 
+/** La principal va siempre la primera, como una sola conversación. */
 function sessionList(): SessionList {
-  return { currentId: recorder.currentId, items: sessions.list() };
+  const items = sessions.list();
+  const segments = (thread: string) => items.filter((s) => segmentOf(s.id)?.thread === thread);
+  const withPreview = (s: SessionSummary): SessionSummary => {
+    const last = segments(s.id).reduce<SessionSummary | undefined>((a, b) => (a && a.updatedAt >= b.updatedAt ? a : b), undefined);
+    const preview = last && previewOf(sessions.get(last.id, 1)?.messages.at(-1));
+    return preview === undefined ? s : { ...s, preview };
+  };
+  const threadOfOne = ({ id, name }: { id: string; name: string }) => {
+    const summary = threadSummary(segments(id), id, name);
+    return summary && withPreview(summary);
+  };
+  return {
+    currentId: front.recorder.currentId,
+    items: [withPreview(home.recorder.threadSummary(items)), ...items.filter((s) => !isSegment(s.id))],
+    bots: botEntries(sessions.bots.list(), threadOfOne, store.get().provider),
+    groups: groupEntries(sessions.groups.list(), threadOfOne, store.get().provider),
+  };
+}
+
+/** La mesa de siempre pasa a la principal. Antes hay que esperar a sessions.flush(). */
+function enterMain(): void {
+  home.recorder.openThread();
+  home.assistant.resume();
+  home.live.clear();
+}
+
+/** Abre la principal como conversación en curso. */
+async function openMain(): Promise<OpenedSession> {
+  await sessions.flush();
+  enterMain();
+  bumpActivity();
+  // Algún bot pudo contestar mientras había otra abierta.
+  setImmediate(() => relay.pump());
+  return home.recorder.threadView();
+}
+
+async function openSession(sid: string): Promise<OpenedSession> {
+  // Un aviso puede traer el id de un tramo: se abre el hilo.
+  const id = threadOf(sid) ?? sid;
+  bumpActivity();
+  // Ya está abierta: se ve tal como va, sin parar nada.
+  if (home.recorder.currentId === id && (id === MAIN_ID || front !== home)) {
+    show(home);
+    return frontView()!;
+  }
+  await sessions.flush();
+  if (isBotId(id)) {
+    show(botDesk(id));
+    return frontView()!;
+  }
+  if (isGroupId(id)) {
+    show(groupDesk(id));
+    return frontView()!;
+  }
+  if (id !== MAIN_ID && (isErrandId(id) || botIn(id) || desks.has(id) || mainWorking())) {
+    show(openDesk(id));
+    return frontView()!;
+  }
+  halt(home);
+  home.forms.reset();
+  show(home);
+  if (id === MAIN_ID) return openMain();
+  home.recorder.open(id);
+  home.assistant.resume();
+  home.live.clear();
+  return frontView()!;
+}
+
+/** Archivos que se compartieron en esos tramos o en esa conversación. Se registran para verlos y descargarlos por id. */
+async function filesOf(ids: readonly string[]): Promise<SessionFileEntry[]> {
+  const lists = await Promise.all(ids.map(async (id) => conversationFiles(id, await sessions.sharedFiles(id), home.recorder.ownsSegment(id) ? null : hostManager.getClient())));
+  const files = lists.flat().sort((a, b) => a.at - b.at);
+  for (const { file } of files) sharedFiles.set(file.id, file);
+  return files;
+}
+
+/** El hilo sin fin que se ve o, si se mira otra conversación, la principal. */
+function threadDesk(): Desk {
+  return front.recorder.onThread ? front : home;
+}
+
+/**
+ * Si en un hilo sin fin se habló con un modelo de casa y ahora hay uno en la nube, se pregunta antes de
+ * mandarle lo anterior. Solo una vez: tras el primer mensaje, lo último del hilo ya es de la nube.
+ */
+function mayShare(desk: Desk): Promise<boolean> {
+  if (desk.sharing) return desk.sharing;
+  // En un grupo depende de a quién le toque (groups/round.ts).
+  if (desk.group) return Promise.resolve(true);
+  if (!desk.recorder.onThread || desk.assistant.busy) return Promise.resolve(true);
+  const settings = desk.settings();
+  const last = desk.recorder.threadSummary();
+  const local = (id: ProviderId) => runsAtHome(id, settings.providers[id].baseUrl);
+  if (last.messageCount === 0 || !local(last.provider) || local(settings.provider)) return Promise.resolve(true);
+  const label = getProvider(settings.provider).label;
+  desk.sharing = requestLocalApproval(
+    desk,
+    `Hasta ahora esta conversación se quedaba en tus equipos. Si sigues con ${label}, le mando el resumen y los últimos mensajes.`,
+  ).finally(() => (desk.sharing = undefined));
+  return desk.sharing;
 }
 
 // ---------- Atajos globales ----------
@@ -1396,7 +2208,7 @@ function registerHotkeys(s: Settings): void {
   globalShortcut.unregisterAll();
   registerShortcut(s.hotkey, toggleLemo);
   registerShortcut(s.stopHotkey, () => {
-    stopAll();
+    stopEverything();
     sendWindowEvent({ type: "stop" });
   });
 }
@@ -1568,6 +2380,7 @@ function registerIpc(): void {
   onIpc(IPC.sendMessage, (text, options) => {
     if (typeof text !== "string") return;
     const opts = typeof options === "object" && options !== null ? (options as SendOptions) : {};
+    const desk = front;
     const hasFiles = Array.isArray(opts.attachments) && opts.attachments.length > 0;
     if (text.trim() === "" && !hasFiles) return;
     bumpActivity();
@@ -1578,8 +2391,8 @@ function registerIpc(): void {
           files = await receiveAttachments(opts.attachments, path.join(app.getPath("downloads"), "Lemo"));
         } catch (err) {
           emitError(errorMessage(err));
-          emit({ type: "message_done", text: "" });
-          emit({ type: "state", state: "idle" });
+          emit({ type: "message_done", text: "" }, desk);
+          emit({ type: "state", state: "idle" }, desk);
           return;
         }
       }
@@ -1589,12 +2402,30 @@ function registerIpc(): void {
       const outgoing = opts.voiceCall === true ? `${base}\n\n${VOICE_CALL_HINT}` : base;
       // Lemo está trabajando: el mensaje (escrito o dicho en una llamada) va en cola y le llega en su
       // siguiente paso (el recorder lo guarda entonces, con interjection_read, para que quede en orden).
-      if (assistant.interject({ id: typeof opts.id === "string" ? opts.id : "", text: outgoing, record, attachments: files })) {
+      if (!(await mayShare(desk))) {
+        emit({ type: "notice", text: "No lo envié. Puedes volver al modelo local o empezar una conversación nueva." }, desk);
+        emit({ type: "message_done", text: "" }, desk);
+        emit({ type: "state", state: "idle" }, desk);
         return;
       }
+      const id = typeof opts.id === "string" ? opts.id : "";
+      const item = { id, text: outgoing, record, attachments: files };
+      if (desk.round?.running) {
+        if (id) desk.live.queue(id, record);
+        desk.round.say(item);
+        return;
+      }
+      if (!desk.round && desk.assistant.interject(item)) {
+        const thread = threadIn(desk);
+        if (thread) relay.said(thread);
+        if (id) desk.live.queue(id, record);
+        return;
+      }
+      freshen(desk);
       // El historial guarda el texto del usuario y sus adjuntos (recorder).
-      recorder.onUserMessage(record);
-      await assistant.send(outgoing, files);
+      desk.recorder.onUserMessage(record, desk === home || desk.bot || desk.group ? undefined : { id: desk.id, title: sessionTitle(record) });
+      await work(desk, desk.round ? text : desk.recorder.outgoing(outgoing), files);
+      if (stays(desk)) botAnswered(desk);
     })().catch((err: unknown) => emitError(errorMessage(err)));
   });
 
@@ -1643,7 +2474,13 @@ function registerIpc(): void {
     shell.openExternal(WINDOWS_SETTINGS_URIS[page as WindowsSettingsPage]).catch(() => undefined);
   });
 
-  onIpc(IPC.stop, () => stopAll());
+  onIpc(IPC.stop, () => stopDesk(front));
+  onIpc(IPC.stopErrand, (id, onHost) => {
+    if (typeof id !== "string") return;
+    bumpActivity();
+    if (onHost !== true) errands.stop(id) || relay.stop(id);
+    else void hostManager.getClient()?.stopAgent(id).catch((err: unknown) => emitError(errorMessage(err)));
+  });
   onIpc(IPC.newConversation, () => newConversation());
 
   onIpc(IPC.respondApproval, (id, approved, index) => {
@@ -1655,7 +2492,7 @@ function registerIpc(): void {
       void hostAlerts.respond(id, approved === true, choice);
       return;
     }
-    pendingApprovals.get(id)?.(approved === true, choice);
+    for (const desk of allDesks()) desk.approvals.get(id)?.(approved === true, choice);
   });
 
   // Los valores no se registran: solo se validan y van a la bóveda (o al portátil).
@@ -1668,7 +2505,7 @@ function registerIpc(): void {
     );
     if (id.startsWith(HOST_APPROVAL_PREFIX)) return hostAlerts.submitForm(id, clean);
     try {
-      return secureForms.submit(id, clean);
+      return allDesks().some((desk) => desk.forms.submit(id, clean));
     } catch (err) {
       emitError(errorMessage(err));
       return false;
@@ -1764,6 +2601,7 @@ function registerIpc(): void {
     return toPublic();
   });
 
+  handleIpc(IPC.paceSummary, async () => summarize(await readPace(pacePath()), Date.now() - 7 * 86_400_000) ?? null);
   handleIpc(IPC.listModels, (provider, draft) =>
     listModels(parseProviderId(provider), secrets, store.get(), parseModelListDraft(draft)),
   );
@@ -1787,6 +2625,10 @@ function registerIpc(): void {
     if (error) throw new Error(error);
   });
   handleIpc(IPC.listMemories, () => memory.list());
+  handleIpc(IPC.searchMemories, (query) => {
+    if (typeof query !== "string") throw new Error("Búsqueda no válida.");
+    return searchMemories(memory.list(), query.slice(0, 500), null, 30);
+  });
   handleIpc(IPC.getExpressions, () => expressions.list());
 
   handleIpc(IPC.deleteMemory, async (id) => {
@@ -1797,35 +2639,118 @@ function registerIpc(): void {
 
   handleIpc(IPC.clearMemories, () => memory.clear());
 
+  const diaryList = (thread: string) => sessions.diaryOf(thread).list().filter((e) => e.text !== "" && diaryOf(e.id)?.thread === thread).reverse();
+  handleIpc(IPC.listDiary, (thread) => diaryList(typeof thread === "string" ? thread : MAIN_ID));
+  handleIpc(IPC.saveDiary, async (id, text) => {
+    const of = typeof id === "string" ? diaryOf(id) : undefined;
+    if (!of || typeof id !== "string" || typeof text !== "string" || text.length > MAX_DIARY_TEXT) throw new Error("Texto no válido.");
+    const diary = sessions.diaryOf(of.thread);
+    const old = diary.get(id);
+    const clean = text.split("\n").map((line) => line.trim()).filter(Boolean).join("\n");
+    if (!old) throw new Error("Ese día ya no está en el diario.");
+    if (clean === "") await diary.remove(id);
+    else if (clean !== old.text) await diary.write({ ...old, text: clean, updatedAt: Math.max(Date.now(), old.updatedAt + 1), edited: true });
+    return diaryList(of.thread);
+  });
+  handleIpc(IPC.deleteDiary, async (thread, id) => {
+    if (typeof thread !== "string" || (id !== undefined && (typeof id !== "string" || diaryOf(id)?.thread !== thread))) throw new Error("Fecha no válida.");
+    if (id !== undefined) await sessions.diaryOf(thread).remove(id);
+    else if (thread === MAIN_ID) await sessions.diary.clear();
+    else for (const e of diaryList(thread)) await sessions.diaryOf(thread).remove(e.id);
+    return diaryList(thread);
+  });
+
   handleIpc(IPC.listSessions, () => sessionList());
 
-  handleIpc(IPC.openSession, async (id) => {
-    const sid = parseSessionId(id);
-    stopAll();
-    secureForms.reset();
+  handleIpc(IPC.openSession, (id) => openSession(parseSessionId(id)));
+
+  handleIpc(IPC.startSession, async () => {
+    tellWork();
+    // Una nueva abierta aparte y sin mensajes no se puede volver a enseñar.
+    if (!frontView()) show(home);
+    const open = frontView();
+    if (open) return open;
+    // Sin historial no hay hilo que seguir.
+    if (home.assistant.busy || !store.get().saveHistory) return null;
+    return openMain();
+  });
+
+  handleIpc(IPC.currentMain, () => (front.recorder.onThread ? frontView() : null));
+
+  handleIpc(IPC.mainPage, async (before) => {
+    if (!isDay(before)) throw new Error("Fecha no válida.");
+    const { messages, segments, older } = threadDesk().recorder.threadPage(before);
+    return { messages, files: await filesOf(segments), ...(older ? { older } : {}) };
+  });
+
+  handleIpc(IPC.deleteMainDay, async (day) => {
+    if (!isDay(day)) throw new Error("Fecha no válida.");
+    const desk = threadDesk();
+    if (desk.recorder.onThread) halt(desk);
     await sessions.flush();
-    const s = recorder.open(sid);
-    assistant.resume();
+    for (const { id } of sessions.segments(desk.recorder.threadId)) if (segmentOf(id)?.day === day) await sessions.remove(id);
+    if (!desk.recorder.onThread) return desk.recorder.threadView();
+    desk.recorder.openThread();
+    desk.assistant.resume();
+    desk.live.clear();
+    return frontView()!;
+  });
+
+  // ---------- Bots ----------
+
+  handleIpc(IPC.saveBot, async (draft, id) => {
+    if (id !== undefined && typeof id !== "string") throw new Error("Bot no válido.");
     bumpActivity();
-    return s;
+    await saveBot(botStore, draft, id);
+    return sessionList();
+  });
+  handleIpc(IPC.deleteBot, async (id) => {
+    if (typeof id !== "string" || !isBotId(id)) throw new Error("Bot no válido.");
+    bumpActivity();
+    await sessions.bots.remove(id);
+    return sessionList();
+  });
+  handleIpc(IPC.saveGroup, async (draft, id) => {
+    if (id !== undefined && typeof id !== "string") throw new Error("Grupo no válido.");
+    bumpActivity();
+    await saveGroup(groupStore, draft, id);
+    return sessionList();
+  });
+  handleIpc(IPC.deleteGroup, async (id) => {
+    if (typeof id !== "string" || !isGroupId(id)) throw new Error("Grupo no válido.");
+    bumpActivity();
+    await sessions.groups.remove(id);
+    return sessionList();
   });
 
   handleIpc(IPC.deleteSession, async (id) => {
     const sid = parseSessionId(id);
-    if (recorder.currentId === sid) {
-      stopAll();
-      recorder.forget(sid);
-      assistant.reset("Nueva conversación.");
+    const desk = desks.get(sid);
+    if (desk) {
+      errands.forget(sid);
+      relay.lostErrands();
+      leaveDesk(desk);
     }
-    assistant.forgetParked(sid);
+    if (home.recorder.currentId === sid) {
+      halt(home);
+      home.recorder.forget(sid);
+      home.assistant.reset("Nueva conversación.");
+    }
+    home.assistant.forgetParked(sid);
     await sessions.remove(sid);
     return sessionList();
   });
 
   handleIpc(IPC.clearSessions, async () => {
-    stopAll();
-    assistant.reset("Nueva conversación.");
-    assistant.forgetParked();
+    errands.forget();
+    relay.forget();
+    arrivals = [];
+    show(home);
+    for (const desk of desks.values()) closeDesk(desk);
+    halt(home);
+    home.assistant.reset("Nueva conversación.");
+    home.recorder.forgetAll();
+    home.assistant.forgetParked();
     await sessions.clear();
   });
 
@@ -1938,9 +2863,8 @@ function registerIpc(): void {
   handleIpc(IPC.tasksUpdate, async (id: unknown, patch: unknown): Promise<ScheduledTask> => {
     if (typeof id !== "string" || id === "") throw new Error("Tarea no válida.");
     if (typeof patch !== "object" || patch === null || Array.isArray(patch)) throw new Error("Cambios no válidos.");
-    const client = requireBrainClient();
     bumpActivity();
-    return client.updateTask(id, patch as TaskPatch);
+    return tasksBackend.update(id, patch as TaskPatch);
   });
   handleIpc(IPC.tasksDelete, async (id: unknown): Promise<void> => {
     if (typeof id !== "string" || id === "") throw new Error("Tarea no válida.");
@@ -1996,6 +2920,15 @@ function registerIpc(): void {
     downloadedPaths.add(choice.filePath);
     return { saved: true, path: choice.filePath };
   });
+  handleIpc(IPC.sharedPreview, async (id): Promise<SharedPreview | null> => {
+    const file = typeof id === "string" ? sharedFiles.get(id) : undefined;
+    if (!file) return null;
+    return readPreview(file, { getClient: () => hostManager.getClient(), tempDir: path.join(app.getPath("userData"), "vistas-previas") });
+  });
+  handleIpc(IPC.sessionFiles, async (id) => {
+    const sid = parseSessionId(id);
+    return filesOf(threadOf(sid) === sid ? (deskOf(sid)?.recorder.threadPage().segments ?? []) : [sid]);
+  });
   handleIpc(IPC.openDownloadedFile, async (filePath) => {
     const target = parseDownloadedPath(filePath);
     const error = await shell.openPath(target);
@@ -2035,6 +2968,46 @@ function registerIpc(): void {
   onIpc(IPC.openTigerVncDownload, () => {
     shell.openExternal("https://tigervnc.org/").catch(() => undefined);
   });
+
+  handleIpc(IPC.localVoices, () => voices.state());
+  handleIpc(IPC.downloadLocalVoice, (id) => {
+    if (typeof id !== "string") throw new Error("Voz no válida.");
+    return voices.download(id);
+  });
+  onIpc(IPC.cancelLocalVoiceDownload, (id) => {
+    if (typeof id === "string") voices.cancelDownload(id);
+  });
+  handleIpc(IPC.importLocalVoice, async (): Promise<LocalVoice | null> => {
+    const ask = async (title: string, name: string, extension: string): Promise<string | null> => {
+      const options: OpenDialogOptions = { title, properties: ["openFile"], filters: [{ name, extensions: [extension] }] };
+      const choice = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      return choice.canceled ? null : (choice.filePaths[0] ?? null);
+    };
+    const model = await ask("Elige el modelo de la voz (.onnx)", "Voz Piper", "onnx");
+    if (!model) return null;
+    const config = LocalVoices.configFor(model) ?? (await ask("Falta su configuración: elige el archivo .onnx.json", "Configuración de la voz", "json"));
+    return config ? voices.importPiper(model, config) : null;
+  });
+  handleIpc(IPC.removeLocalVoice, async (id) => {
+    if (typeof id !== "string") throw new Error("Voz no válida.");
+    await voices.remove(id);
+    if (parseLocalVoice(store.get().voiceName)?.id === id) store.update({ voiceName: "" });
+  });
+  onIpc(IPC.prepareLocalVoice, (name) => {
+    const ref = typeof name === "string" ? parseLocalVoice(name) : null;
+    if (ref) void voices.prepare(ref).catch(() => undefined);
+  });
+  handleIpc(IPC.speakLocalVoice, async (name, text, speed): Promise<SpokenAudio | null> => {
+    const ref = typeof name === "string" ? parseLocalVoice(name) : null;
+    if (!ref || typeof text !== "string" || text.trim() === "" || typeof speed !== "number" || !(speed >= 0.25 && speed <= 4)) {
+      throw new Error("Lectura no válida.");
+    }
+    const audio = await voices.speak(ref, text, speed);
+    if (!audio) return null;
+    const { buffer, byteOffset, byteLength } = audio.samples;
+    return { samples: buffer.slice(byteOffset, byteOffset + byteLength) as ArrayBuffer, sampleRate: audio.sampleRate };
+  });
+  onIpc(IPC.cancelLocalVoice, () => voices.cancel());
 
   // Configuración de voz de Windows: ahí se instalan más voces para leer en voz alta.
   onIpc(IPC.openVoiceSettings, () => {
@@ -2173,11 +3146,17 @@ function quitApp(): void {
   vnc.dispose();
   screenViewer.dispose();
   globalShortcut.unregisterAll();
-  assistant.stop(true);
-  // El router libera también el Computer local (computer) que le pasamos.
-  screenRouter.dispose();
+  // Lo que esté en marcha se retoma al volver a abrir Lemo.
+  errands.close();
+  relay.close();
+  for (const desk of allDesks()) {
+    desk.round?.stop();
+    desk.assistant.stop(true);
+  }
+  computer.dispose();
   windowsSpeech.dispose();
   whisperNative.dispose();
+  voices?.dispose();
   // Cierra las conexiones MCP y los programas de los servidores locales.
   void mcp.closeAll();
   void sessions.flush().then(() => app.quit());

@@ -1,6 +1,7 @@
-import { modelEffortLevels, type ModelInfo, type Settings } from "../../shared/types";
+import { modelEffortChoice, modelEffortLevels, type ModelInfo, type Settings } from "../../shared/types";
 import { setTimeout as delay } from "node:timers/promises";
-import { automaticPlan, listedRequirements, needsPlan, type Blueprint } from "../agent/automatic-plan";
+import { answeredIn, askedIn } from "../../shared/notices";
+import { automaticPlan, listedRequirements, mentionsSubagents, needsPlan, type Blueprint } from "../agent/automatic-plan";
 import type { EngineAttachment } from "./attachments";
 import { StepRouter } from "./step-router";
 import { pickProvider, isolatedReply } from "./provider-route";
@@ -8,7 +9,7 @@ import type { EngineDeps } from "./types";
 
 // Purely local classification. Unknown tasks and dependent follow-ups keep the user's choice.
 export function taskKind(text: string, protectedInput: boolean) {
-  if (protectedInput || !text.trim() || text.length > 6000) return "principal";
+  if (protectedInput || !text.trim() || text.length > 6000 || mentionsSubagents(text)) return "principal";
   const q = text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
   if (/\b(miniapps?|miniaplicaciones?|mini aplicacion|widget[s]?|grafic[oa]s?|dashboard|calculadora|simulador|charts?|checklist)\b/.test(q)) return "principal";
   if (/\b(pantalla|imagen|captura|ventana|foto|video|interfaz|boton|click|clic|mira|ves|screen|image|screenshot)\b/.test(q)) return "visual";
@@ -69,28 +70,70 @@ export const SHORT_PROMPT = "Eres Lemo. Responde de forma directa y breve en el 
 // A stale model id should fail at most once per catalog refresh.
 const unavailable = new WeakSet<ModelInfo>();
 
+/** Encargos que piden pensar aunque se hagan en pantalla: ahí no se recorta el razonamiento. */
+const DELIBERATE = /\b(?:analiza|compara|evalua|investiga|razona|decide|recomienda|calcula|resuelve|depura|diagnostica|planifica|por que|mejor|mas (?:barat|conveniente|adecuad)|analy[sz]e|compare|decide|choose|solve|debug|why)\w*/;
+const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/**
+ * Los mismos ajustes con menos razonamiento, para seguir una tarea de pantalla que va bien. undefined si no
+ * hay nada que recortar o si ese proveedor no distingue niveles.
+ */
+export function lighter(s: Settings): Settings | undefined {
+  const config = s.providers[s.provider];
+  const levels = modelEffortLevels(s.provider, config);
+  const current = levels ? modelEffortChoice(levels, config.reasoningEffort ?? s.effort) : s.effort;
+  if (current === "auto") return undefined;
+  const now = EFFORTS.indexOf(current);
+  // Quien eligió pensar al máximo sigue pensando algo más que el resto.
+  const target = EFFORTS.indexOf(current === "xhigh" || current === "max" ? "medium" : "low");
+  const level = (levels ?? (["low", "medium"] as const)).filter((l) => EFFORTS.indexOf(l) >= target && EFFORTS.indexOf(l) < now)
+    .sort((a, b) => EFFORTS.indexOf(a) - EFFORTS.indexOf(b))[0];
+  if (!level) return undefined;
+  if (!levels) return { ...s, effort: level as Settings["effort"] };
+  return { ...s, providers: { ...s.providers, [s.provider]: { ...config, reasoningEffort: level } } };
+}
+
 export class TaskRoute {
   readonly steps: StepRouter;
+  readonly text: string;
+  /** El bot que contesta con este mensaje. */
+  readonly answer?: string;
   readonly requirements:string[];
   readonly blueprint?: Blueprint;
   readonly needsPlan:boolean;
+  /** El usuario habla de subagentes, sin adjuntos (no los verían). */
+  readonly team:boolean;
+  /** Trae adjuntos, que solo se ven en esta conversación. */
+  readonly attached:boolean;
   private candidate?: ModelInfo;
   compact = false;
   private current: Settings;
   private first = true;
-  constructor(private readonly base: Settings, private readonly deps: EngineDeps, readonly text: string,
+  /** Ajustes con menos razonamiento para los pasos rutinarios de pantalla, o undefined si no procede. */
+  private readonly light?: Settings;
+  /** El proveedor rechazó el nivel reducido: no se vuelve a intentar en este encargo. */
+  private refused = false;
+  constructor(private readonly base: Settings, private readonly deps: EngineDeps, request: string,
     private readonly protectedInput: boolean, included?: EngineAttachment[]) {
+    const text = this.text = askedIn(request);
+    this.answer = answeredIn(request);
     this.current = base;
+    // En Claude cambiar el esfuerzo a mitad de tarea obliga a releer toda la conversación: se deja como está.
+    this.light = base.autoModel && base.provider !== "anthropic" && !DELIBERATE.test(text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()) ? lighter(base) : undefined;
+    this.attached = !!included?.length;
     this.requirements = included?.length ? [] : listedRequirements(text);
-    this.blueprint = this.requirements.length ? undefined : automaticPlan(text,included);
-    this.needsPlan = !!this.blueprint || !!this.requirements.length || needsPlan(text);
+    // Pedir subagentes ya es decir cómo repartirlo: un plan automático haría esas partes antes de desplegarlos.
+    this.team = !included?.length && mentionsSubagents(text);
+    const split = this.team && !!deps.subagents?.isAvailable();
+    this.blueprint = this.requirements.length || split ? undefined : automaticPlan(text,included);
+    this.needsPlan = !!this.blueprint || !!this.requirements.length || !split && needsPlan(text);
     const kind = taskKind(text,protectedInput);
     this.steps = new StepRouter(base,deps,text,protectedInput || kind === "breve" || textOnly(text),alternative,included);
   }
 
   async delegate(signal: AbortSignal) {
     signal.throwIfAborted();
-    if (this.deps.progress?.()?.resumed || this.deps.progress?.()?.recovery?.restored || this.needsPlan) return;
+    if (this.deps.worker || this.deps.progress?.()?.resumed || this.deps.progress?.()?.recovery?.restored || this.needsPlan) return;
     const kind = taskKind(this.text,this.protectedInput);
     const q = this.text.trim();
     const standalone = textOnly(q) ||
@@ -153,10 +196,11 @@ export class TaskRoute {
   }
 
   private retries = 0;
-  async run<T>(signal: AbortSignal, request: (settings: Settings) => Promise<T>) {
+  /** `calm`: la tarea de pantalla va bien y el paso siguiente es rutinario (ver Work.calm). */
+  async run<T>(signal: AbortSignal, request: (settings: Settings) => Promise<T>, calm = false) {
     try {
       for (;;) {
-        try { return await this.attempt(signal,request); }
+        try { return await this.attempt(signal,request,calm); }
         catch (err) {
           const e=err as {status?:number;message?:string;code?:string;cause?:{code?:string}};
           const p=this.deps.progress?.();
@@ -177,16 +221,17 @@ export class TaskRoute {
     }
   }
 
-  private async attempt<T>(signal:AbortSignal, request:(settings:Settings)=>Promise<T>) {
+  private async attempt<T>(signal:AbortSignal, request:(settings:Settings)=>Promise<T>, calm:boolean) {
     signal.throwIfAborted();
     if (this.first) {
       this.first = false;
       await this.choose(signal);
-    } else if (this.current !== this.base) {
+    } else {
       // Tool results, follow-up instructions and recovery need the full model.
-      this.current = this.base;
+      if (this.current !== this.base && this.current !== this.light)
+        this.deps.emit({type:"action", label:"Auto · " + this.base.providers[this.base.provider].model + " · continuación"});
+      this.current = calm && this.light && !this.refused ? this.light : this.base;
       this.compact = false;
-      this.deps.emit({type:"action", label:"Auto · " + this.base.providers[this.base.provider].model + " · continuación"});
     }
     signal.throwIfAborted();
     try {
@@ -195,6 +240,11 @@ export class TaskRoute {
       const e = error as {status?:number; message?:string};
       if (signal.aborted || this.current === this.base || ![400,403,404,422].includes(e?.status ?? 0) ||
           !/model|unsupported|not supported|not found|reasoning|effort/i.test(String(e.message))) throw error;
+      if (this.current === this.light) {
+        this.refused = true;
+        this.current = this.base;
+        return { value: await request(this.base), used: this.base };
+      }
       if (this.candidate) unavailable.add(this.candidate);
       this.current = this.base;
       this.compact = false;

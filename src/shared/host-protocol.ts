@@ -9,6 +9,8 @@
  * Sincronización: cada colección es un conjunto de registros con `id` y `updatedAt` (ms epoch).
  * Los borrados dejan una lápida { id, deletedAt }. Gana el cambio más reciente: el registro con
  * mayor updatedAt, o la lápida si su deletedAt es mayor o igual que el updatedAt del registro.
+ * Una conversación no sustituye a otra versión viva: se juntan sus mensajes (merge-sessions.ts), y si la
+ * que llega no los traía todos, la unión queda con un updatedAt posterior para que vuelva al cliente.
  * El host es la referencia; cada cliente guarda una copia completa y sincroniza cuando puede.
  */
 
@@ -19,8 +21,9 @@ export const HOST_DEFAULT_PORT = 47821;
 export const HOST_PROTOCOL_VERSION = 1;
 
 /** Colecciones sincronizadas. */
-export type HostCollection = "sessions" | "memories";
-export const HOST_COLLECTIONS: readonly HostCollection[] = ["sessions", "memories"];
+export type HostCollection = "sessions" | "memories" | "diary" | "bots" | "bot-diary" | "groups" | "group-diary";
+/** Un host anterior a 0.1.107 responde 404 a "diary"; uno anterior a 0.1.109, a "bots" y "bot-diary"; uno anterior a 0.1.111, a "groups" y "group-diary". */
+export const HOST_COLLECTIONS: readonly HostCollection[] = ["sessions", "memories", "diary", "bots", "bot-diary", "groups", "group-diary"];
 
 /** Las lápidas se guardan este tiempo y luego se olvidan (en el host y en el cliente). */
 export const TOMBSTONE_TTL_MS = 60 * 24 * 60 * 60 * 1000; // 60 días
@@ -113,7 +116,10 @@ export interface DeleteRequest {
 }
 
 export interface PutResponse {
-  /** true si el host aplicó el cambio; false si ya tenía algo más reciente (va en `current`). */
+  /**
+   * true si el host aplicó el cambio; false si ya tenía algo más reciente (va en `current`). Si juntó una
+   * conversación con lo que tenía, `current` lleva la fecha de la unión, posterior a la enviada.
+   */
   applied: boolean;
   current: IndexEntry;
 }
@@ -257,6 +263,11 @@ export interface ExecResponse {
 //   GET /v1/tools/download?path=<ruta urlencoded>
 //       → 200 bytes crudos, Content-Type application/octet-stream, Content-Length, cabecera
 //         "X-Lemo-Path" (ruta absoluta resuelta, urlencoded). Solo archivos (carpeta → 400 is_a_directory).
+//   GET /v1/tools/thumb?path=<ruta urlencoded>&w=<píxeles de ancho>
+//       Misma autenticación, permisos y reglas de ruta que download. Solo imágenes (jpeg, png, webp,
+//       gif) y vídeos, reconocidos por su contenido. → 200 con la miniatura (JPEG; sin ffmpeg, la
+//       propia imagen si es pequeña, con su Content-Type); en vídeos, "X-Lemo-Duration" (segundos).
+//       415 thumb_unsupported (otro tipo), 422 thumb_unavailable (no se pudo generar).
 //   PUT /v1/tools/upload?path=<ruta urlencoded>&overwrite=0|1
 //       cuerpo: bytes crudos (Content-Length obligatorio, ≤ TRANSFER_MAX_BYTES) → 200 FsResponse de write.
 //       Escribe en un temporal junto al destino y lo renombra al terminar; si la conexión se corta, borra el temporal.
@@ -268,6 +279,7 @@ export const TRANSFER_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 //
 //   GET  /v1/screen/info    → ScreenInfo (funciona aunque esté desactivada: enabled false)
 //   POST /v1/screen/action  ScreenActionRequest → ScreenActionResponse
+//   POST /v1/screen/batch   ScreenBatchRequest → ScreenBatchResponse (solo si ScreenInfo.batch)
 // 403 { error: "screen_disabled" } si no se activó con «lemo-host screen on»;
 // 409 { error: "screen_unavailable" } si no hay sesión gráfica (DISPLAY) accesible;
 // 400 { error: "bad_request" } para acciones o argumentos no válidos.
@@ -278,10 +290,33 @@ export const TRANSFER_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 // cursor_position, scroll, type, key, hold_key, wait. Las coordenadas vienen en píxeles de la
 // ÚLTIMA captura que devolvió el host (el host guarda esa geometría y escala a píxeles reales).
 // Los nombres de teclas son los de xdotool.
+//
+//   GET  /v1/screen/stream?fps=<1–10>  → la pantalla casi en directo (MJPEG)
+// Mismas comprobaciones y errores que las capturas (403, 409), antes de la cabecera; además, mientras
+// dura, se corta si se desactiva la pantalla o se revoca el equipo. Un host anterior responde 404: el
+// cliente sigue pidiendo capturas. Cabeceras X-Lemo-Width y X-Lemo-Height: tamaño de los fotogramas,
+// el mismo que el de las capturas (las coordenadas de /v1/screen/action van en ese espacio), y
+// X-Lemo-Fps: los fotogramas por segundo reales (config.json «screenFps» puede limitarlos, y quien
+// llega cuando ya hay alguien mirando comparte su ffmpeg). Mientras hay stream, las acciones se piden
+// igual por /v1/screen/action (responden «OK», sin captura).
+// Cuerpo: registros seguidos [tipo: 1 byte][longitud: 4 bytes big-endian][datos]:
+//   1 SCREEN_STREAM_FRAME  un JPEG completo (solo cuando cambia la pantalla);
+//   2 SCREEN_STREAM_PING   sin datos: sigue vivo y la pantalla no ha cambiado (cada ~2 s);
+//   3 SCREEN_STREAM_END    JSON { error, message }: el host lo cierra por ese motivo.
+// Los tipos desconocidos se ignoran. Un cliente lento pierde fotogramas intermedios.
 // ======================================================================================
 
 /** Lado largo máximo de las capturas (igual que en el PC). */
 export const SCREEN_MAX_SHOT_SIDE = 1366;
+
+export const SCREEN_STREAM_CONTENT_TYPE = "application/x-lemo-mjpeg";
+export const SCREEN_STREAM_FRAME = 1;
+export const SCREEN_STREAM_PING = 2;
+export const SCREEN_STREAM_END = 3;
+/** Fotogramas por segundo si el cliente no pide otra cosa, y el máximo. */
+export const SCREEN_STREAM_FPS = 5;
+export const SCREEN_STREAM_MAX_FPS = 10;
+export const SCREEN_STREAM_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 
 export type ScreenErrorCode = "screen_disabled" | "screen_unavailable" | "bad_request";
 
@@ -297,11 +332,40 @@ export interface ScreenInfo {
   shotWidth: number;
   shotHeight: number;
   display: string; // ":0"
+  /** true si el host atiende /v1/screen/batch (los anteriores no lo mandan). */
+  batch?: boolean;
 }
 
 export interface ScreenActionRequest {
   name: string;
   input: Record<string, unknown>;
+  /** Quien llama espera después con /v1/screen/batch: sin pausa fija tras la acción. */
+  fast?: boolean;
+  /** Con fast: guarda antes cómo estaba la pantalla (acción suelta, sin «begin»). */
+  mark?: boolean;
+}
+
+/**
+ * Varias acciones seguidas (ver src/main/computer/batch.ts). `begin` guarda cómo está la pantalla, `probe`
+ * espera entre dos acciones y dice qué cambió, y `settle` espera a que se asiente y devuelve la captura.
+ * Los puntos van en píxeles de la última captura. Tiempos en ms.
+ */
+export type ScreenBatchRequest =
+  | { step: "begin"; points: Array<[number, number]> }
+  | { step: "probe"; point?: [number, number]; min: number; quiet: number; max: number }
+  | { step: "settle" };
+
+export interface ScreenBatchResponse {
+  /** begin y probe. Sin `front`, este equipo no puede vigilar la pantalla. En begin, `windows` son las ventanas bajo cada punto. */
+  front?: string;
+  windows?: string[];
+  under?: string;
+  target?: number;
+  screen?: number;
+  /** settle. */
+  image?: ScreenActionResponse["image"];
+  still?: boolean;
+  unchanged?: boolean;
 }
 
 export interface ScreenActionResponse {
@@ -328,12 +392,31 @@ export interface ScreenActionResponse {
 //   DELETE /v1/brain/credentials                     → BrainStatus  (olvida las credenciales; ChatGPT: revoca)
 //   POST   /v1/pair/new                              → PairCodeResponse (un dispositivo emparejado pide un
 //                                                       código para emparejar otro, p. ej. el móvil)
-//   GET    /v1/agent/sessions                        → AgentSessionsResponse (resúmenes, más reciente primero)
+//   GET    /v1/agent/sessions?limit=&before=         → AgentSessionsResponse (resúmenes, más reciente primero;
+//                                                       con `limit`, una página: `before` = el `next` de la
+//                                                       anterior; sin `limit`, todas)
 //   POST   /v1/agent/send         AgentSendRequest   → AgentSendResponse (202; la respuesta llega por eventos)
 //   POST   /v1/agent/stop         { sessionId }      → { ok: true }
 //   POST   /v1/agent/approval     AgentApprovalRequest → { ok: true } (404 si ya no está pendiente)
 //   GET    /v1/agent/events?after=<seq>              → text/event-stream (ver AgentEnvelope)
+//   GET    /v1/agent/sessions/:id/files              → AgentSessionFilesResponse (archivos que compartió Lemo en
+//                                                       esa conversación; 404 si no existe)
+//   POST   /v1/agent/search       AgentSearchRequest → AgentSearchResponse (título y contenido, sin distinguir
+//                                                       mayúsculas ni tildes; POST para que la consulta no vaya
+//                                                       en la URL; nunca se registra)
+//   GET    /v1/agent/main?before=<AAAAMMDD>          → AgentMainPage (conversación principal: los últimos días
+//                                                       o los anteriores a esa fecha)
+//   DELETE /v1/agent/main?day=<AAAAMMDD>             → { ok: true } (borra ese día en todos los equipos)
+//                                                       Las dos valen para un bot con &thread=<su id>
+//   GET    /v1/agent/bots                            → AgentBotsResponse (los bots y cómo va su conversación)
+//   POST   /v1/agent/bots         AgentBotSave       → Bot (lo crea o, con id, lo cambia)
+//   DELETE /v1/agent/bots?id=<bot>                   → { ok: true } (con su conversación, su diario, sus recuerdos y sus tareas)
+//   POST   /v1/agent/groups       AgentGroupSave     → Group (lo crea o, con id, lo cambia). Los grupos salen en GET /v1/agent/bots
+//   DELETE /v1/agent/groups?id=<grupo>               → { ok: true } (con su conversación y su diario)
 // Para leer una conversación completa: GET /v1/c/sessions/:id (fase 1). Para borrarla: DELETE.
+// La principal se guarda en tramos (shared/main-thread.ts), que solo ve la sincronización con el PC. Aquí es
+// siempre «principal»: en la lista, al enviar, en los eventos y en GET /v1/c/sessions/principal (sus últimos días).
+// La de cada bot (shared/bots.ts) va igual, con el id del bot.
 // Para descargar un archivo compartido (file_shared): GET /v1/tools/download?path=… (fase 2).
 //
 // Errores: 409 { error: "brain_not_configured" } si no hay credenciales; si esa conversación ya está
@@ -353,8 +436,11 @@ export interface BrainSettingsPatch {
   providerRouting?: string;
   autoModel?: boolean;
   provider?: string; // ProviderId
-  /** Solo model/baseUrl/vision de cada proveedor. */
-  providers?: Record<string, { model?: string; baseUrl?: string; vision?: boolean }>;
+  /** Solo model/baseUrl/vision/subagentModel de cada proveedor. */
+  providers?: Record<string, { model?: string; baseUrl?: string; vision?: boolean; subagentModel?: string }>;
+  /** Subagentes y cuántos a la vez. Ausentes en apps antiguas. */
+  subagents?: boolean;
+  subagentsMax?: number;
   effort?: string; // Effort
   memory?: boolean;
   saveHistory?: boolean;
@@ -389,6 +475,8 @@ export interface BrainModel {
   id: string;
   label: string;
   efforts: string[];
+  /** Ve imágenes, si se sabe. */
+  vision?: boolean;
 }
 export interface BrainProvider extends BrainModel {
   effort?: string;
@@ -416,6 +504,10 @@ export interface BrainStatus {
   reason?: string;
   /** Conversaciones que están respondiendo ahora. */
   busy: string[];
+  /** Encargos de la conversación principal en este equipo sin terminar de contar. Ausente en hosts antiguos. */
+  errands?: import("./notices").ErrandView[];
+  /** Lo que un bot hace para otro en este equipo. Ausente en hosts anteriores a 0.1.110. */
+  botWork?: import("./notices").ErrandView[];
   /**
    * Clases de adjunto que el modelo activo puede recibir ("image", "pdf", "audio", "video", "text";
    * ver attachmentSupport en shared/attachments.ts). Ausente en hosts antiguos.
@@ -489,6 +581,9 @@ export interface BrainMcpStatus {
   }>;
 }
 
+/** Tope de `limit` en GET /v1/agent/sessions. */
+export const SESSIONS_PAGE_MAX = 100;
+
 export interface AgentSessionsResponse {
   items: Array<{
     id: string;
@@ -498,7 +593,60 @@ export interface AgentSessionsResponse {
     messageCount: number;
     provider: string;
     model: string;
+    /** Principio del último mensaje en una línea («Tú: …» si es del usuario); los hosts anteriores no lo mandan. */
+    preview?: string;
   }>;
+  /** Cursor de la página siguiente («<updatedAt>.<id>» del último resumen); sin él, no quedan más. */
+  next?: string;
+}
+
+/** Un archivo compartido por Lemo y cuándo (reloj del host, como los `at` de los mensajes). */
+export interface SessionFileEntry {
+  file: import("./types").SharedFile;
+  at: number;
+}
+
+export interface AgentSessionFilesResponse {
+  items: SessionFileEntry[];
+}
+
+export interface AgentBotsResponse {
+  /** `session` lleva también `preview`, como en la lista de conversaciones. */
+  items: import("./bots").BotEntry[];
+  /** Falta si el portátil es anterior a 0.1.111. */
+  groups?: import("./groups").GroupEntry[];
+}
+
+export type AgentBotSave = import("./bots").BotDraft & { id?: string };
+export type AgentGroupSave = import("./groups").GroupDraft & { id?: string };
+
+/** Días enteros de la conversación principal o de la de un bot, en orden. */
+export interface AgentMainPage {
+  messages: import("./types").SessionTurn[];
+  files: SessionFileEntry[];
+  /** Hay días anteriores: se piden con `before` = este valor. */
+  older?: string;
+  /** El mismo que en la lista: dice si una copia guardada sigue al día. 0 si aún no hay nada. */
+  updatedAt: number;
+}
+
+export const SEARCH_QUERY_MAX = 200;
+export const SEARCH_RESULTS_MAX = 30;
+
+export interface AgentSearchRequest {
+  query: string;
+}
+
+export interface AgentSearchResult {
+  id: string;
+  title: string;
+  updatedAt: number;
+  /** Fragmento del mensaje donde aparece; "" si solo coincide el título. */
+  snippet: string;
+}
+
+export interface AgentSearchResponse {
+  items: AgentSearchResult[];
 }
 
 export interface AgentSendRequest {
@@ -567,6 +715,10 @@ export type AgentHostEvent =
   | { type: "approval_resolved"; id: string; allow: boolean }
   /** La conversación cambió (nuevo turno guardado o creada): actualizar la lista. */
   | { type: "session_updated"; session: AgentSessionsResponse["items"][number] }
+  /** Entró algo en la conversación principal sin pedirlo aquí (lo escribió el PC, terminó un encargo o una tarea) o se borró un día: volver a pedirla. */
+  | { type: "main_changed" }
+  /** Se creó, cambió o borró un bot, o llegó del PC. */
+  | { type: "bots_changed" }
   /** El cliente pidió un `after` que ya no está en el búfer: recargar el estado y seguir. */
   | { type: "resync" }
   /**
@@ -804,8 +956,59 @@ export const AGENT_EVENT_BUFFER = 500;
 export const AGENT_SSE_PING_MS = 20_000;
 /** Un permiso sin respuesta se rechaza solo pasado este tiempo. */
 export const AGENT_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000;
-/** Conversaciones respondiendo a la vez como máximo (el portátil es modesto). */
-export const AGENT_MAX_CONCURRENT = 2;
+/** Conversaciones respondiendo a la vez como máximo (el portátil es modesto), sin contar la principal, que siempre puede. */
+export const AGENT_MAX_CONCURRENT = 3;
+
+// ======================================================================================
+// Avisos por FCM (Firebase Cloud Messaging): el móvil los recibe sin mantener una conexión
+//
+//   PUT    /v1/agent/push      PushRegisterRequest → PushRegisterResponse
+//       El móvil da su token de FCM y una clave AES-256 creada por él. available: false = este host no
+//       tiene clave de Firebase (~/.lemo-host/fcm-key.json): el móvil sigue con su conexión permanente.
+//       Se puede repetir; un host anterior responde 404.
+//   DELETE /v1/agent/push      → { ok: true }  (también se olvida al desemparejar)
+//   POST   /v1/agent/push/ack  PushAckRequest → { ok: true }
+//       Con la conexión de eventos abierta, el móvil registrado confirma cada evento de
+//       PUSH_EVENT_TYPES que recibe. Lo que no confirma en unos segundos se le manda por FCM.
+//
+// Por FCM viaja un mensaje de datos { e }: base64 de iv (12) + AES-256-GCM + sello (16), con el
+// deviceId como dato asociado. Dentro, el JSON de PushContent. Google no puede leerlo.
+// ======================================================================================
+
+/** Eventos que pueden acabar en una notificación (o quitarla). */
+export const PUSH_EVENT_TYPES = [
+  "notification",
+  "approval_request",
+  "approval_resolved",
+  "secure_form_request",
+  "secure_form_resolved",
+  "message_done",
+  "error",
+] as const;
+
+export interface PushRegisterRequest {
+  token: string;
+  /** 32 bytes en base64. */
+  key: string;
+}
+
+export interface PushRegisterResponse {
+  available: boolean;
+}
+
+export interface PushAckRequest {
+  epoch: string;
+  seq: number;
+}
+
+/** Contenido de un aviso: el evento con lo justo para la notificación (los textos largos, recortados). */
+export interface PushContent {
+  sessionId: string;
+  at: number;
+  /** Título de la conversación; "" si no hay. */
+  title: string;
+  event: { type: string; [k: string]: unknown };
+}
 
 /**
  * Huella corta para comparar a simple vista entre la app de escritorio y el móvil al emparejar:
@@ -998,17 +1201,68 @@ export const MAX_TASK_TITLE_CHARS = 80;
 export type TaskSchedule =
   | { kind: "once"; at: string }
   | { kind: "daily"; time: string; days?: number[] }
-  | { kind: "interval"; minutes: number };
+  | { kind: "interval"; minutes: number }
+  | WatchSchedule;
+
+// ---------- Vigilancias ----------
+// En vez de una hora, la tarea se activa cuando pasa algo en el host. Mientras no pasa nada no se usa la
+// IA: el host solo compara (una huella de la página, la lista de la carpeta…). Al activarse:
+//   - con prompt: ejecuta la tarea y le cuenta al modelo qué ha pasado;
+//   - con prompt vacío: solo manda el aviso (no gasta IA ni necesita que haya una conectada).
+// La lista inicial, el texto o el proceso se miran al crearla (400 si no se puede). nextRunAt es la
+// próxima comprobación, y ScheduledTask.watch dice cuándo fue la última y si algo impide mirar.
+
+/** web: una dirección; folder: archivos nuevos; file: un archivo; process: que termine un proceso. */
+export type WatchKind = "web" | "folder" | "file" | "process";
+/**
+ * - web: changes (cambia el texto; con text, solo alrededor de ese texto), appears / disappears (aparece o
+ *   desaparece text), down / up (deja de responder o vuelve).
+ * - folder: siempre appears (llega un archivo; con text, solo los que casen: «*.pdf» o parte del nombre).
+ * - file: changes, appears (se crea; con text, el archivo recibe líneas nuevas con ese texto) o disappears.
+ * - process: siempre disappears (termina).
+ */
+export type WatchWhen = "changes" | "appears" | "disappears" | "down" | "up";
+
+export interface WatchSchedule {
+  kind: "watch";
+  watch: WatchKind;
+  /** URL http(s), ruta en el host, o PID / parte del comando de un proceso. */
+  target: string;
+  when: WatchWhen;
+  text?: string;
+  /** Cada cuántos minutos se mira. */
+  minutes: number;
+  /** true: al activarse una vez, queda desactivada. */
+  once: boolean;
+}
+
+/** Cada cuánto se puede mirar como mínimo: las páginas cuestan una petición; lo local, casi nada. */
+export const MIN_WATCH_WEB_MINUTES = 5;
+export const MIN_WATCH_LOCAL_MINUTES = 1;
+export const MAX_WATCH_TEXT_CHARS = 200;
+export const MAX_WATCH_TARGET_CHARS = 2_000;
+/** Activaciones en 24 h de una misma vigilancia; al llegar, espera (evita gastar IA con una página que no para). */
+export const MAX_WATCH_FIRES_PER_DAY = 40;
+
+/** Estado de una vigilancia activa. */
+export interface WatchStatus {
+  /** Última comprobación (epoch ms) o null si aún no ha mirado desde que arrancó el host. */
+  checkedAt: number | null;
+  /** Motivo en español si la última comprobación no se pudo hacer. */
+  error?: string;
+}
 
 export type TaskNotify = "auto" | "always";
 
 export interface ScheduledTask {
   id: string;
   title: string;
-  /** Lo que se le pide a Lemo en cada ejecución. */
+  /** Lo que se le pide a Lemo en cada ejecución. Vacío solo en vigilancias: avisa sin usar la IA. */
   prompt: string;
   schedule: TaskSchedule;
   notify: TaskNotify;
+  /** El bot que la hace. Sin él, Lemo. */
+  bot?: string;
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
@@ -1023,6 +1277,8 @@ export interface ScheduledTask {
   sessionId: string | null;
   /** true mientras se está ejecutando. */
   running: boolean;
+  /** Solo en vigilancias activas (lo añade el host al listar; no se guarda). */
+  watch?: WatchStatus;
 }
 
 export interface TasksResponse {
@@ -1036,10 +1292,13 @@ export interface TasksResponse {
 
 export interface TaskCreate {
   title: string;
+  /** Obligatorio salvo en vigilancias. */
   prompt: string;
   schedule: TaskSchedule;
   /** Por defecto "auto". */
   notify?: TaskNotify;
+  /** Id del bot que la hace. Vacío: Lemo. Un host anterior no lo conoce y devuelve la tarea sin él. */
+  bot?: string;
   /** Por defecto true. */
   enabled?: boolean;
 }
@@ -1071,8 +1330,8 @@ export interface TaskRunShot {
 export interface TaskRun {
   id: string;
   taskId: string;
-  /** scheduled = por horario; manual = «Ejecutar ahora». */
-  trigger: "scheduled" | "manual";
+  /** scheduled = por horario; manual = «Ejecutar ahora»; event = una vigilancia que se activó. */
+  trigger: "scheduled" | "manual" | "event";
   startedAt: number;
   /** null mientras se ejecuta. */
   endedAt: number | null;

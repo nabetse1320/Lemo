@@ -16,14 +16,20 @@ import {
   AGENT_SSE_PING_MS,
   PC_RESULT_MAX_BYTES,
   PHONE_RESULT_MAX_BYTES,
+  SCREEN_STREAM_CONTENT_TYPE,
+  SCREEN_STREAM_FPS,
   HOST_COLLECTIONS,
   HOST_MAX_BODY_BYTES,
   HOST_PROTOCOL_VERSION,
+  SEARCH_QUERY_MAX,
+  SESSIONS_PAGE_MAX,
   TRANSFER_MAX_BYTES,
   VNC_UPGRADE_PROTOCOL,
   type VncInfo,
   type AgentEnvelope,
+  type AgentSearchResponse,
   type AgentSendRequest,
+  type AgentSessionFilesResponse,
   type BrainCredentials,
   type BrainSettingsPatch,
   type ExecRequest,
@@ -58,9 +64,15 @@ import {
   savePairCode,
   sha256,
 } from "./pairing";
-import { lanAddresses, readScreenSettings, readToolsEnabled, readVncPort, type HostContext, type HostPaths } from "./setup";
-import type { HostStorage, RecordCollection } from "./storage";
-import { parseActionBody, ScreenController, ScreenError, screenErrorStatus } from "./screen";
+import { lanAddresses, readScreenFps, readScreenSettings, readToolsEnabled, readVncPort, type HostContext, type HostPaths } from "./setup";
+import { searchSessions } from "./search";
+import { parseCursor, type SessionPageRequest } from "./session-list";
+import type { HostStorage, PutOutcome, RecordCollection } from "./storage";
+import { isDay, isSegment, MAIN_ID, segmentOf, threadOf } from "../shared/main-thread";
+import { Thumbnailer } from "./thumbs";
+import { parseActionBody, parseBatchBody, ScreenController, ScreenError, screenErrorStatus } from "./screen";
+import { ScreenStreamer, type StreamEnd } from "./screen-stream";
+import type { PushHub } from "./push/hub";
 import { BrowserError, HostBrowser, parseBrowserRequest } from "./browser";
 import { browserDownloadDir, uniqueFileName } from "./browser-downloads";
 import { execContextFor, fsContextFor, hostFlavor, requireToolsEnabled, toolsInfo } from "./tools";
@@ -96,10 +108,16 @@ export interface ServerDeps {
   storage: HostStorage;
   devices: DeviceStore;
   screen: ScreenController;
+  /** Pantalla en directo (quien para el host la cierra con dispose()). */
+  streams?: ScreenStreamer;
   browser: HostBrowser;
   brain: IBrain;
+  /** Avisos al móvil por FCM. */
+  push: PushHub;
   /** Token interno que recibe el cerebro; solo vale desde loopback. */
   internalToken: string;
+  /** Miniaturas (las pruebas cambian el ffmpeg). */
+  thumbs?: Thumbnailer;
 }
 
 /** Límite de intentos de emparejamiento por IP: 5 fallos en 10 minutos. */
@@ -143,9 +161,12 @@ type RouteName =
   | "tools_fs"
   | "tools_exec"
   | "download"
+  | "thumb"
   | "upload"
   | "screen_info"
   | "screen_action"
+  | "screen_batch"
+  | "screen_stream"
   | "browser_action"
   | "vnc_info"
   | "addresses"
@@ -158,11 +179,18 @@ type RouteName =
   | "brain_disconnect"
   | "brain_mcp"
   | "agent_sessions"
+  | "agent_session_files"
+  | "agent_main"
+  | "agent_bots"
+  | "agent_groups"
+  | "agent_search"
   | "agent_send"
   | "agent_upload"
   | "agent_stop"
   | "agent_approval"
   | "agent_events"
+  | "agent_push"
+  | "agent_push_ack"
   | "agent_phone_status"
   | "agent_phone_result"
   | "agent_phone_secret"
@@ -224,6 +252,8 @@ function resolveRoute(path: string): Route | null {
         return { name: "tools_exec", pattern: "/v1/tools/exec", methods: ["POST"] };
       case "download":
         return { name: "download", pattern: "/v1/tools/download", methods: ["GET"] };
+      case "thumb":
+        return { name: "thumb", pattern: "/v1/tools/thumb", methods: ["GET"] };
       case "upload":
         return { name: "upload", pattern: "/v1/tools/upload", methods: ["PUT"] };
       default:
@@ -238,6 +268,10 @@ function resolveRoute(path: string): Route | null {
         return { name: "screen_info", pattern: "/v1/screen/info", methods: ["GET"] };
       case "action":
         return { name: "screen_action", pattern: "/v1/screen/action", methods: ["POST"] };
+      case "batch":
+        return { name: "screen_batch", pattern: "/v1/screen/batch", methods: ["POST"] };
+      case "stream":
+        return { name: "screen_stream", pattern: "/v1/screen/stream", methods: ["GET"] };
       default:
         return null;
     }
@@ -298,8 +332,22 @@ function resolveRoute(path: string): Route | null {
       if (rest[2] === "approval") return { name: "agent_pc_approval", pattern: "/v1/agent/pc/approval", methods: ["POST"] };
       return null;
     }
+    if (rest.length === 3 && rest[1] === "push" && rest[2] === "ack") {
+      return { name: "agent_push_ack", pattern: "/v1/agent/push/ack", methods: ["POST"] };
+    }
+    if (rest.length === 4 && rest[1] === "sessions" && rest[3] === "files") {
+      return { name: "agent_session_files", pattern: "/v1/agent/sessions/:id/files", methods: ["GET"], id: rest[2] };
+    }
     if (rest.length !== 2) return null;
     switch (rest[1]) {
+      case "search":
+        return { name: "agent_search", pattern: "/v1/agent/search", methods: ["POST"] };
+      case "main":
+        return { name: "agent_main", pattern: "/v1/agent/main", methods: ["GET", "DELETE"] };
+      case "bots":
+        return { name: "agent_bots", pattern: "/v1/agent/bots", methods: ["GET", "POST", "DELETE"] };
+      case "groups":
+        return { name: "agent_groups", pattern: "/v1/agent/groups", methods: ["POST", "DELETE"] };
       case "sessions":
         return { name: "agent_sessions", pattern: "/v1/agent/sessions", methods: ["GET"] };
       case "send":
@@ -314,6 +362,8 @@ function resolveRoute(path: string): Route | null {
         return { name: "agent_secure_form", pattern: "/v1/agent/secure-form", methods: ["POST"] };
       case "events":
         return { name: "agent_events", pattern: "/v1/agent/events", methods: ["GET"] };
+      case "push":
+        return { name: "agent_push", pattern: "/v1/agent/push", methods: ["PUT", "DELETE"] };
       default:
         return null;
     }
@@ -448,6 +498,19 @@ function badRequest(message: string): HostError {
   return new HostError(400, "bad_request", message);
 }
 
+/** ?limit=N&before=<cursor>; sin `limit`, la lista entera. */
+function sessionPageOf(url: URL): SessionPageRequest | undefined {
+  const limit = url.searchParams.get("limit");
+  if (limit === null) return undefined;
+  if (!/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > SESSIONS_PAGE_MAX) {
+    throw badRequest(`«limit» debe ir de 1 a ${SESSIONS_PAGE_MAX}.`);
+  }
+  const cursor = url.searchParams.get("before");
+  const before = cursor === null ? undefined : parseCursor(cursor);
+  if (before === null) throw badRequest("«before» no es válido.");
+  return { limit: Number(limit), before };
+}
+
 function optString(o: Record<string, unknown>, key: string, max: number): string | undefined {
   const v = o[key];
   if (v === undefined || v === null) return undefined;
@@ -486,6 +549,9 @@ function parseSettingsPatch(raw: unknown): BrainSettingsPatch {
   if (routing !== undefined) out.providerRouting = routing;
   const autoModel = optBool(raw, "autoModel");
   if (autoModel !== undefined) out.autoModel = autoModel;
+  const subagents = optBool(raw, "subagents");
+  if (subagents !== undefined) out.subagents = subagents;
+  if (typeof raw.subagentsMax === "number") out.subagentsMax = raw.subagentsMax;
   const provider = optString(raw, "provider", 64);
   if (provider !== undefined) out.provider = provider;
   const effort = optString(raw, "effort", 32);
@@ -511,9 +577,11 @@ function parseSettingsPatch(raw: unknown): BrainSettingsPatch {
     for (const [id, cfg] of entries) {
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw badRequest("Id de proveedor no válido.");
       if (!isRecord(cfg)) throw badRequest(`La configuración de «${id}» debe ser un objeto.`);
-      const entry: { model?: string; baseUrl?: string; vision?: boolean } = {};
+      const entry: (typeof providers)[string] = {};
       const model = optString(cfg, "model", 200);
       if (model !== undefined) entry.model = model;
+      const subagentModel = optString(cfg, "subagentModel", 200);
+      if (subagentModel !== undefined) entry.subagentModel = subagentModel;
       const baseUrl = optString(cfg, "baseUrl", 500);
       if (baseUrl !== undefined) entry.baseUrl = baseUrl;
       const vision = optBool(cfg, "vision");
@@ -636,6 +704,8 @@ function rawReply(socket: Duplex, status: number, body: { error: string; message
 export function startServer(deps: ServerDeps): Promise<Server> {
   const limiter = new PairLimiter();
   const pairQueue = new SerialQueue();
+  const thumbs = deps.thumbs ?? new Thumbnailer();
+  const streams = deps.streams ?? new ScreenStreamer(deps.screen);
   const { ctx } = deps;
   /** Túneles VNC abiertos (o reservados mientras conectan). */
   let vncTunnels = 0;
@@ -670,7 +740,7 @@ export function startServer(deps: ServerDeps): Promise<Server> {
     };
   }
 
-  async function dispatch(route: Route, req: IncomingMessage, res: ServerResponse): Promise<unknown> {
+  async function dispatch(route: Route, req: IncomingMessage, res: ServerResponse, url: URL): Promise<unknown> {
     switch (route.name) {
       case "ping":
         return {
@@ -696,6 +766,7 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         const d = authenticate(deps, req);
         if (d.id === BRAIN_DEVICE_ID) throw new HostError(403, "no_permitido", "El cerebro no se puede desemparejar.");
         await deps.devices.remove(d.id);
+        await deps.push.unregister(d.id);
         log(`Dispositivo desemparejado: ${d.id}.`);
         return { ok: true };
       }
@@ -742,10 +813,15 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         // Desactivada → 403 antes de leer el cuerpo.
         deps.screen.assertEnabled();
         const body = parseActionBody(parseJsonBody(await readBody(req)));
-        const out = await deps.screen.action(body.name, body.input);
+        const out = await deps.screen.action(body.name, body.input, { fast: body.fast, mark: body.mark });
         // Solo el nombre de la acción: nunca el texto escrito ni las coordenadas.
         log(`Pantalla: ${String(body.name).slice(0, 40)}.`);
         return out;
+      }
+      case "screen_batch": {
+        authenticate(deps, req);
+        deps.screen.assertEnabled();
+        return deps.screen.batch(parseBatchBody(parseJsonBody(await readBody(req))));
       }
       case "browser_action": {
         authenticate(deps, req);
@@ -818,20 +894,90 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       }
       case "agent_sessions":
         authenticate(deps, req);
-        return deps.brain.sessions();
+        return deps.brain.sessions(sessionPageOf(url));
+      case "agent_session_files": {
+        authenticate(deps, req);
+        const id = route.id ?? "";
+        if (threadOf(id) === id) return { items: (await deps.brain.threadPage(id)).files } satisfies AgentSessionFilesResponse;
+        if (!deps.storage.sessions.get(id)) throw new HostError(404, "no_encontrado", "No existe esa conversación en el host.");
+        const out: AgentSessionFilesResponse = { items: await deps.storage.sharedFiles.list(id) };
+        return out;
+      }
+      case "agent_main": {
+        const d = authenticate(deps, req);
+        const day = url.searchParams.get(req.method === "DELETE" ? "day" : "before") ?? undefined;
+        if (day !== undefined && !isDay(day)) throw badRequest("La fecha debe ser AAAAMMDD.");
+        const thread = url.searchParams.get("thread") ?? MAIN_ID;
+        if (threadOf(thread) !== thread) throw badRequest("Esa conversación no se guarda por días.");
+        if (req.method === "GET") return deps.brain.threadPage(thread, day);
+        if (day === undefined) throw badRequest("Falta «day».");
+        await deps.brain.threadDelete(thread, day);
+        log(`Un día de una conversación borrado por ${d.name}.`);
+        return { ok: true };
+      }
+      case "agent_bots": {
+        const d = authenticate(deps, req);
+        if (req.method === "GET") return deps.brain.bots();
+        if (req.method === "DELETE") {
+          await deps.brain.deleteBot(url.searchParams.get("id") ?? "");
+          log(`Bot borrado por ${d.name}.`);
+          return { ok: true };
+        }
+        const bot = await deps.brain.saveBot(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+        log(`Bot guardado por ${d.name}.`);
+        return bot;
+      }
+      case "agent_groups": {
+        const d = authenticate(deps, req);
+        if (req.method === "DELETE") {
+          await deps.brain.deleteGroup(url.searchParams.get("id") ?? "");
+          log(`Grupo borrado por ${d.name}.`);
+          return { ok: true };
+        }
+        const group = await deps.brain.saveGroup(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+        log(`Grupo guardado por ${d.name}.`);
+        return group;
+      }
+      case "agent_search": {
+        authenticate(deps, req);
+        const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
+        if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
+        // La consulta no se registra.
+        const query = reqString(raw, "query", SEARCH_QUERY_MAX);
+        const out: AgentSearchResponse = { items: searchSessions(deps.brain.searchable(), query) };
+        return out;
+      }
       case "agent_send": {
         const d = authenticate(deps, req);
         const body = parseSendRequest(parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
         const out = await deps.brain.send(body);
+        deps.push.expectReply(out.sessionId, d.id, { clientId: body.clientId, queued: out.queued, voiceCall: body.voiceCall });
         // Solo el nombre del dispositivo: nunca el texto del mensaje.
         log(`Mensaje al cerebro de ${d.name}.`);
         return out;
       }
       case "agent_stop": {
-        authenticate(deps, req);
+        const d = authenticate(deps, req);
         const raw = parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES));
         if (!isRecord(raw)) throw badRequest("El cuerpo debe ser un objeto JSON.");
-        deps.brain.stop(reqId(raw, "sessionId"));
+        const sessionId = reqId(raw, "sessionId");
+        // Antes de parar: el final «detenido» no se avisa a quien pulsó Detener.
+        deps.push.forget(sessionId, d.id);
+        deps.brain.stop(sessionId);
+        return { ok: true };
+      }
+      case "agent_push": {
+        const d = authenticate(deps, req);
+        if (req.method === "DELETE") {
+          await deps.push.unregister(d.id);
+          return { ok: true };
+        }
+        // Nunca se registran el token ni la clave.
+        return deps.push.register(d.id, parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
+      }
+      case "agent_push_ack": {
+        const d = authenticate(deps, req);
+        deps.push.ack(d.id, parseJsonBody(await readBody(req, BRAIN_MAX_BODY_BYTES)));
         return { ok: true };
       }
       case "agent_phone_status": {
@@ -946,23 +1092,52 @@ export function startServer(deps: ServerDeps): Promise<Server> {
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
       throw new HostError(400, "registro_no_valido", "El id no es válido (solo letras, números, guion y guion bajo; máximo 64 caracteres).");
     }
+    const thread = route.collection === "sessions" && threadOf(id) === id;
+    // Lo que manda o borra el PC de un hilo sin fin o de los bots: las apps que lo tengan abierto se ponen al día.
+    const tellApps = (outcome: PutOutcome): PutOutcome => {
+      if (!outcome.applied) return outcome;
+      if (route.collection === "sessions" && isSegment(id)) deps.brain.threadChanged(segmentOf(id)!.thread);
+      if (route.collection === "bots" || route.collection === "groups") deps.brain.botsChanged();
+      return outcome;
+    };
     switch (req.method) {
       case "GET": {
-        const rec = coll.get(id);
+        const rec = thread ? deps.brain.threadSession(id) : coll.get(id);
         if (!rec) throw new HostError(404, "no_encontrado", "No existe ese registro en el host.");
         return rec;
       }
       case "PUT":
-        return coll.put(parseJsonBody(await readBody(req)), id);
-      case "DELETE":
-        return coll.remove(id, parseDeleteBody(parseJsonBody(await readBody(req))));
+        return tellApps(await coll.put(parseJsonBody(await readBody(req)), id));
+      case "DELETE": {
+        const deletedAt = parseDeleteBody(parseJsonBody(await readBody(req)));
+        if (!thread) return tellApps(await coll.remove(id, deletedAt));
+        // Las apps anteriores la borran como a cualquier otra: entera.
+        await deps.brain.threadDelete(id);
+        return { applied: true, current: { id, deletedAt } } satisfies PutOutcome;
+      }
       default:
         throw new HostError(405, "metodo_no_permitido", "Método no permitido para esta ruta.");
     }
   }
 
-  /** Descarga en streaming: bytes crudos. Los errores anteriores a la cabecera salen como JSON. */
-  async function handleDownload(deps: ServerDeps, req: IncomingMessage, res: ServerResponse, url: URL): Promise<number> {
+  /** Miniatura de una imagen o de un vídeo, con los permisos y las reglas de ruta de la descarga. */
+  async function handleThumb(deps: ServerDeps, req: IncomingMessage, res: ServerResponse, url: URL): Promise<number> {
+    const abs = await transferPath(deps, req, url);
+    const width = Number(url.searchParams.get("w") ?? "480");
+    if (!Number.isInteger(width) || width < 1) throw new ToolError("bad_request", "«w» debe ser un número de píxeles.");
+    const thumb = await thumbs.thumb(abs, width);
+    res.writeHead(200, {
+      "Content-Type": thumb.mime,
+      "Content-Length": String(thumb.bytes.length),
+      "Cache-Control": "private, no-cache",
+      ...(thumb.duration !== undefined ? { "X-Lemo-Duration": String(thumb.duration) } : {}),
+    });
+    res.end(thumb.bytes);
+    return 200;
+  }
+
+  /** Ruta que este dispositivo puede leer (descarga y miniatura): autentica y aplica los permisos. */
+  async function transferPath(deps: ServerDeps, req: IncomingMessage, url: URL): Promise<string> {
     authenticate(deps, req);
     const raw = url.searchParams.get("path");
     if (!raw) throw new ToolError("bad_request", "Falta el parámetro «path».");
@@ -971,9 +1146,9 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       const workspace = requireToolsEnabled(deps.ctx.paths);
       abs = resolveForTransfer(raw, { workspace, home: homedir(), flavor: hostFlavor() });
     } else {
-      // Sin herramientas, solo se descargan los archivos de la carpeta de descargas del navegador (Lemo).
+      // Sin herramientas, solo lo que Lemo guardó: descargas del navegador e imágenes del chat.
       abs = resolveForTransfer(raw, { workspace: browserDownloadDir(), home: homedir(), flavor: hostFlavor() });
-      const real = await insideBrowserDownloads(abs);
+      const real = (await insideBrowserDownloads(abs)) ?? (await deps.storage.images.owned(abs));
       if (!real) {
         throw new ToolError(
           "tools_disabled",
@@ -982,6 +1157,12 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       }
       abs = real;
     }
+    return abs;
+  }
+
+  /** Descarga en streaming: bytes crudos. Los errores anteriores a la cabecera salen como JSON. */
+  async function handleDownload(deps: ServerDeps, req: IncomingMessage, res: ServerResponse, url: URL): Promise<number> {
+    const abs = await transferPath(deps, req, url);
     const { size, stream } = await openForDownload(abs);
     res.writeHead(200, {
       "Content-Type": "application/octet-stream",
@@ -1103,6 +1284,7 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       "X-Accel-Buffering": "no",
     });
     log(`Eventos del cerebro: abierto para ${device.name}.`);
+    const pushClosed = deps.push.opened(device.id);
 
     return new Promise<number>((resolve) => {
       let closed = false;
@@ -1125,6 +1307,7 @@ export function startServer(deps: ServerDeps): Promise<Server> {
         closed = true;
         if (timer) clearInterval(timer);
         sub?.close();
+        pushClosed();
         log(`Eventos del cerebro: cerrado para ${device.name}.`);
         resolve(200);
       };
@@ -1136,6 +1319,54 @@ export function startServer(deps: ServerDeps): Promise<Server> {
 
       sub = deps.brain.events.subscribe(after, epoch, send);
       for (const e of sub.replay) send(e);
+    });
+  }
+
+  /**
+   * Pantalla en directo. Los errores anteriores a la cabecera salen como JSON; después, mientras dure,
+   * se vuelve a comprobar que la pantalla siga activada y el equipo emparejado.
+   */
+  async function handleScreenStream(req: IncomingMessage, res: ServerResponse, url: URL): Promise<number> {
+    const device = authenticate(deps, req);
+    deps.screen.assertEnabled();
+    const wanted = Number(url.searchParams.get("fps") ?? SCREEN_STREAM_FPS);
+    if (!Number.isInteger(wanted) || wanted < 1) throw badRequest("«fps» debe ser un número entero mayor que 0.");
+    let gone = false;
+    res.once("close", () => (gone = true));
+    const lease = await streams.open(Math.min(wanted, readScreenFps(ctx.paths)));
+    if (gone) {
+      lease.cancel();
+      return 200;
+    }
+    res.writeHead(200, {
+      "Content-Type": SCREEN_STREAM_CONTENT_TYPE,
+      "Cache-Control": "no-store",
+      "X-Lemo-Width": String(lease.width),
+      "X-Lemo-Height": String(lease.height),
+      "X-Lemo-Fps": String(lease.fps),
+    });
+    res.flushHeaders();
+    const check = (): StreamEnd | null => {
+      try {
+        deps.screen.assertEnabled();
+        if (device.id !== BRAIN_DEVICE_ID && !deps.devices.list().some((d) => d.id === device.id)) {
+          return { error: "no_autorizado", message: AUTH_MESSAGE };
+        }
+        return null;
+      } catch (err) {
+        // Ante la duda (config o registro ilegibles), se corta.
+        return err instanceof ScreenError
+          ? { error: err.code, message: err.message }
+          : { error: "interno", message: "Error interno del host." };
+      }
+    };
+    log(`Pantalla en directo: abierta para ${device.name}.`);
+    return new Promise<number>((resolve) => {
+      const close = lease.start(device.id, res, check);
+      res.once("close", () => {
+        close();
+        resolve(200);
+      });
     });
   }
 
@@ -1238,16 +1469,20 @@ export function startServer(deps: ServerDeps): Promise<Server> {
       }
       if (route.name === "download") {
         status = await handleDownload(deps, req, res, url);
+      } else if (route.name === "thumb") {
+        status = await handleThumb(deps, req, res, url);
       } else if (route.name === "task_shot") {
         status = await handleTaskShot(deps, req, res, route);
       } else if (route.name === "upload" || route.name === "agent_upload") {
         const payload = route.name === "upload" ? await handleUpload(deps, req, url) : await handleAgentUpload(deps, req, url);
         status = 200;
         sendJson(req, res, status, payload);
+      } else if (route.name === "screen_stream") {
+        status = await handleScreenStream(req, res, url);
       } else if (route.name === "agent_events") {
         status = await handleAgentEvents(deps, req, res, url);
       } else {
-        const payload = await dispatch(route, req, res);
+        const payload = await dispatch(route, req, res, url);
         status = route.name === "agent_send" ? 202 : route.name === "tasks" && method === "POST" ? 201 : 200;
         sendJson(req, res, status, payload);
       }

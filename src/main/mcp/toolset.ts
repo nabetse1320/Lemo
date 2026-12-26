@@ -31,13 +31,16 @@ export interface McpToolset {
   readonly tools: readonly McpToolDef[];
   readonly section: string;
   has(name: string): boolean;
+  /** El servicio declara que solo consulta (o es use_service, que solo prepara). Sin declaración, false. */
+  isReadOnly(name: string): boolean;
   describe(name: string): string;
   run(name: string, input: Record<string, unknown>, signal: AbortSignal, approved: Set<string>): Promise<McpCallResult>;
 }
 
 /** Proveedor de herramientas MCP para los motores (EngineDeps.mcp). */
 export interface IMcp {
-  toolset(): Promise<McpToolset | null>;
+  /** requestApproval: por dónde pedir los permisos de este conjunto, si no es la vía normal (subagentes). */
+  toolset(requestApproval?: RequestApproval): Promise<McpToolset | null>;
 }
 
 export interface ToolsetServer {
@@ -142,6 +145,7 @@ export function buildToolset(
     : null;
 
   const section = promptSection(servers, failed, lazy);
+  const readOnlyTool = (entry: Entry): boolean => entry.tool.annotations?.readOnlyHint === true;
 
   return {
     get tools(): readonly McpToolDef[] {
@@ -150,6 +154,11 @@ export function buildToolset(
     },
     section,
     has: (name) => (loader !== null && name === LOAD_SERVICE_TOOL_NAME) || entries.has(name),
+    isReadOnly: (name) => {
+      if (loader !== null && name === LOAD_SERVICE_TOOL_NAME) return true;
+      const entry = entries.get(name);
+      return entry !== undefined && readOnlyTool(entry);
+    },
     describe: (name) => {
       if (name === LOAD_SERVICE_TOOL_NAME) return "Preparando un servicio conectado";
       const entry = entries.get(name);
@@ -166,8 +175,7 @@ export function buildToolset(
       if (policy === null) {
         return { text: `${entry.serverName} ya no está activo en Ajustes; no se ejecutó.`, isError: true };
       }
-      const readOnly = entry.tool.annotations?.readOnlyHint === true;
-      const needsApproval = policy === "always" || (policy === "writes" && !readOnly);
+      const needsApproval = policy === "always" || (policy === "writes" && !readOnlyTool(entry));
       if (needsApproval && !approved.has(name)) {
         const granted = await ask(backend.requestApproval, entry, input, signal);
         if (signal.aborted) return { text: STOPPED, isError: true };

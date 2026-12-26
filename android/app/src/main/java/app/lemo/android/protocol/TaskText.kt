@@ -23,11 +23,46 @@ fun TaskSchedule.describe(): String {
         }
         "daily" -> describeDaily(time.orEmpty(), days.orEmpty().sorted())
         "interval" -> describeInterval(minutes ?: return UNKNOWN_SCHEDULE)
+        "watch" -> describeWatch()?.replaceFirstChar { it.uppercase() } ?: UNKNOWN_SCHEDULE
         else -> UNKNOWN_SCHEDULE
     }
 }
 
 private const val UNKNOWN_SCHEDULE = "Horario no reconocido"
+
+/** Cada cuánto mira una vigilancia: «cada 15 min». */
+fun TaskSchedule.describeEvery(): String? = minutes?.let { describeInterval(it).replaceFirstChar(Char::lowercase) }
+
+/** Lo que se vigila, corto: el sitio, el nombre del archivo o de la carpeta, o el proceso. */
+private fun watchName(watch: String, target: String): String = when (watch) {
+    "web" -> target.substringAfter("://").substringBefore('?').substringBefore('#').removePrefix("www.").trimEnd('/')
+    "process" -> if (target.isNotEmpty() && target.all { it.isDigit() }) "el proceso $target" else "«$target»"
+    else -> target.split('/', '\\').lastOrNull { it.isNotEmpty() } ?: target
+}
+
+/** «cuando cambie ejemplo.com»: igual que src/shared/watch-text.ts del escritorio. */
+private fun TaskSchedule.describeWatch(): String? {
+    val kind = watch ?: return null
+    val name = watchName(kind, target ?: return null)
+    val wanted = text?.takeIf { it.isNotBlank() }
+    return when (kind) {
+        "web" -> when (event) {
+            "down" -> "cuando deje de funcionar $name"
+            "up" -> "cuando vuelva a funcionar $name"
+            "appears" -> "cuando aparezca «${wanted.orEmpty()}» en $name"
+            "disappears" -> "cuando desaparezca «${wanted.orEmpty()}» de $name"
+            else -> if (wanted != null) "cuando cambie «$wanted» en $name" else "cuando cambie $name"
+        }
+        "folder" -> if (wanted != null) "cuando llegue un archivo «$wanted» a $name" else "cuando llegue un archivo a $name"
+        "file" -> when (event) {
+            "appears" -> if (wanted != null) "cuando salga «$wanted» en $name" else "cuando exista $name"
+            "disappears" -> "cuando desaparezca $name"
+            else -> "cuando cambie $name"
+        }
+        "process" -> "cuando termine $name"
+        else -> null
+    }
+}
 
 private fun describeDaily(time: String, days: List<Int>): String {
     // Sin días o con los siete: cada día.

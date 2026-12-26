@@ -82,10 +82,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.lemo.android.protocol.Bot
 import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.TaskRun
 import app.lemo.android.protocol.TaskRunShot
 import app.lemo.android.protocol.describe
+import app.lemo.android.protocol.describeEvery
 import app.lemo.android.protocol.relativeWhen
 
 // Pantallas «Tareas» (lista) y detalle de una tarea con su historial de ejecuciones y capturas.
@@ -96,17 +98,40 @@ private val EXAMPLES = listOf(
     "Todos los días a las 8 resúmeme las noticias de tecnología.",
     "Cada lunes a las 9 revisa el precio de los vuelos a Medellín y avísame si baja.",
     "Mañana a las 3 de la tarde recuérdame llamar al banco.",
+    "Avísame si se cae mi web ejemplo.com.",
 )
 
 private fun now(): Long = System.currentTimeMillis()
 
-/** «Próxima: hoy 08:00», «Ejecutándose ahora…», «Hecha» o «En pausa». */
+/** «Próxima: hoy 08:00», «Vigilando · cada 15 min», «Ejecutándose ahora…», «Hecha» o «En pausa». */
 private fun nextText(t: ScheduledTask): String = when {
     t.running -> "Ejecutándose ahora…"
+    t.enabled && t.schedule.kind == "watch" ->
+        t.watch?.error?.let { "No puede mirar: $it" } ?: listOfNotNull("Vigilando", t.schedule.describeEvery()).joinToString(" · ")
     t.enabled && t.nextRunAt != null -> "Próxima: ${relativeWhen(t.nextRunAt, now())}"
-    t.schedule.kind == "once" && t.lastRunAt != null -> "Hecha"
+    (t.schedule.kind == "once" || t.schedule.once == true) && t.lastRunAt != null -> "Hecha"
     else -> "En pausa"
 }
+
+@Composable
+private fun nextColor(t: ScheduledTask) = when {
+    t.running -> MaterialTheme.colorScheme.primary
+    t.enabled && t.watch?.error != null -> MaterialTheme.colorScheme.error
+    else -> MaterialTheme.colorScheme.onSurface
+}
+
+/** Una vigilancia sin instrucción: no hay nada que ejecutar, solo avisa cuando pasa algo. */
+private fun onlyNotifies(t: ScheduledTask): Boolean = t.schedule.kind == "watch" && t.prompt.isBlank()
+
+/** De quién es. Las de Lemo no lo dicen. */
+@Composable
+private fun TaskOwner(bot: Bot) = Text(
+    "La hace ${bot.name}",
+    style = MaterialTheme.typography.bodySmall,
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    maxLines = 1,
+    overflow = TextOverflow.Ellipsis,
+)
 
 private fun statusLabel(status: String): String = when (status) {
     "running" -> "En curso"
@@ -147,7 +172,7 @@ private fun TopBar(title: String, subtitle: String?, onBack: () -> Unit) {
         }
         Spacer(Modifier.width(4.dp))
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, style = MaterialTheme.typography.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (!subtitle.isNullOrBlank()) {
                 Text(
                     subtitle,
@@ -167,6 +192,7 @@ private fun TopBar(title: String, subtitle: String?, onBack: () -> Unit) {
 @Composable
 fun TasksScreen(vm: AppViewModel) {
     val ui by vm.tasks.collectAsStateWithLifecycle()
+    val bots by vm.bots.collectAsStateWithLifecycle()
     BackHandler(onBack = vm::goBack)
 
     Column(Modifier.fillMaxSize()) {
@@ -185,13 +211,14 @@ fun TasksScreen(vm: AppViewModel) {
                     ui.items.isNotEmpty() -> items(ui.items, key = { it.id }) { task ->
                         TaskRow(
                             task = task,
+                            owner = bots?.find { it.bot.id == task.bot }?.bot,
                             busy = task.id in ui.busyIds,
                             onClick = { vm.openTaskDetail(task.id) },
                             onToggle = { vm.setTaskEnabled(task.id, it) },
                         )
                     }
                     ui.error != null -> item(key = "error") { TasksMessage("No se pudieron cargar", ui.error.orEmpty(), vm::refreshTasks) }
-                    ui.loaded -> item(key = "empty") { TasksEmpty() }
+                    ui.loaded -> item(key = "empty") { TasksEmpty(onExample = vm::startWith) }
                     else -> item(key = "loading") { TasksMessage(null, "Cargando las tareas…", null) }
                 }
                 if (ui.items.isNotEmpty()) {
@@ -211,27 +238,30 @@ fun TasksScreen(vm: AppViewModel) {
 }
 
 @Composable
-private fun TaskRow(task: ScheduledTask, busy: Boolean, onClick: () -> Unit, onToggle: (Boolean) -> Unit) {
+private fun TaskRow(task: ScheduledTask, owner: Bot?, busy: Boolean, onClick: () -> Unit, onToggle: (Boolean) -> Unit) {
     val dim = if (task.enabled || task.running) 1f else 0.6f
     // Las de «una vez» ya hechas no se pueden reactivar (habría que pedir otra fecha a Lemo).
     val canToggle = !busy && !(task.schedule.kind == "once" && !task.enabled && task.lastRunAt != null)
     GlassSurface(
         onClick = onClick,
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.large,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            LemoAvatar(52.dp, look = owner?.look ?: LEMO_LOOK, busy = task.running, modifier = Modifier.alpha(dim))
+            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f).alpha(dim), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(task.title.ifBlank { "Tarea" }, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(task.schedule.describe(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (owner != null) TaskOwner(owner)
                 Text(
                     nextText(task),
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = if (task.running) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (task.running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    color = nextColor(task),
                 )
                 val last = task.lastStatus
                 if (task.lastRunAt != null && last != null) {
@@ -262,22 +292,17 @@ private fun TaskRow(task: ScheduledTask, busy: Boolean, onClick: () -> Unit, onT
 }
 
 @Composable
-private fun TasksEmpty() {
+private fun TasksEmpty(onExample: (String) -> Unit) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
-            Modifier.size(64.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.Filled.DateRange, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(30.dp))
-        }
+        LemoAvatar(size = 116.dp, modifier = Modifier.bobbing())
         Spacer(Modifier.height(16.dp))
         Text("Aún no tienes tareas", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         Spacer(Modifier.height(6.dp))
         Text(
-            "Pídeselas a Lemo en una conversación. Por ejemplo:",
+            "Pídeselas a Lemo en una conversación. Toca un ejemplo para empezar:",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -285,10 +310,11 @@ private fun TasksEmpty() {
         Spacer(Modifier.height(12.dp))
         for (ex in EXAMPLES) {
             GlassSurface(
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                onClick = { onExample(ex) },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
             ) {
-                Text("«$ex»", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                Text(ex, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp))
             }
         }
     }
@@ -319,6 +345,7 @@ private fun TasksMessage(title: String?, text: String, onRetry: (() -> Unit)?) {
 fun TaskDetailScreen(vm: AppViewModel) {
     val ui by vm.taskDetail.collectAsStateWithLifecycle()
     val list by vm.tasks.collectAsStateWithLifecycle()
+    val bots by vm.bots.collectAsStateWithLifecycle()
     val task = ui.task
     val busy = ui.taskId in list.busyIds
     var confirmDelete by remember { mutableStateOf(false) }
@@ -340,6 +367,7 @@ fun TaskDetailScreen(vm: AppViewModel) {
                     item(key = "summary") {
                         TaskSummaryCard(
                             task = task,
+                            owner = bots?.find { it.bot.id == task.bot }?.bot,
                             busy = busy,
                             onToggle = { vm.setTaskEnabled(task.id, it) },
                             onRun = { vm.runTaskNow(task.id) },
@@ -370,7 +398,11 @@ fun TaskDetailScreen(vm: AppViewModel) {
                     ui.error != null -> item(key = "error") { TasksMessage(null, ui.error.orEmpty(), vm::refreshTaskDetail) }
                     ui.loaded -> item(key = "empty") {
                         Text(
-                            "Aún no se ha ejecutado. Pulsa «Ejecutar ahora» para probarla.",
+                            if (task?.schedule?.kind == "watch") {
+                                "Aún no ha pasado nada. Te avisaré en cuanto ocurra."
+                            } else {
+                                "Aún no se ha ejecutado. Pulsa «Ejecutar ahora» para probarla."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(start = 4.dp, top = 4.dp),
@@ -412,6 +444,7 @@ fun TaskDetailScreen(vm: AppViewModel) {
 @Composable
 private fun TaskSummaryCard(
     task: ScheduledTask,
+    owner: Bot?,
     busy: Boolean,
     onToggle: (Boolean) -> Unit,
     onRun: () -> Unit,
@@ -428,7 +461,7 @@ private fun TaskSummaryCard(
                     Text(
                         nextText(task),
                         style = MaterialTheme.typography.titleMedium,
-                        color = if (task.running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        color = nextColor(task),
                     )
                     Spacer(Modifier.height(2.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -440,10 +473,18 @@ private fun TaskSummaryCard(
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            if (task.notify == "always") "Te avisa siempre" else "Te avisa si hay algo que contar",
+                            when {
+                                onlyNotifies(task) -> "Solo te avisa, sin usar la IA"
+                                task.notify == "always" -> "Te avisa siempre"
+                                else -> "Te avisa si hay algo que contar"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                    if (owner != null) {
+                        Spacer(Modifier.height(2.dp))
+                        TaskOwner(owner)
                     }
                 }
                 Switch(
@@ -465,14 +506,16 @@ private fun TaskSummaryCard(
             }
             Spacer(Modifier.height(14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = onRun,
-                    enabled = !busy && !task.running,
-                    modifier = Modifier.weight(1f).height(46.dp),
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (task.running) "Ejecutándose…" else "Ejecutar ahora")
+                if (!onlyNotifies(task)) {
+                    Button(
+                        onClick = onRun,
+                        enabled = !busy && !task.running,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (task.running) "Ejecutándose…" else "Ejecutar ahora")
+                    }
                 }
                 OutlinedButton(onClick = onDelete, enabled = !busy, modifier = Modifier.height(46.dp)) {
                     Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
@@ -683,37 +726,3 @@ private fun ShotViewer(vm: AppViewModel, run: TaskRun, initial: Int, onClose: ()
     }
 }
 
-/** Acceso a «Tareas» desde el inicio, encima de las conversaciones. */
-@Composable
-fun TasksEntry(onClick: () -> Unit) =
-    EntryRow(Icons.Filled.DateRange, "Tareas programadas", "Ver, pausar o ejecutar, y su historial", onClick)
-
-/** Fila de acceso de la lista de conversaciones (tareas, pantalla del portátil…). */
-@Composable
-fun EntryRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
-    GlassSurface(
-        onClick = onClick,
-        shape = RoundedCornerShape(18.dp),
-        liquid = false,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(36.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(18.dp))
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.outline)
-        }
-    }
-}

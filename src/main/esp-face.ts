@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { isIPv4 } from "node:net";
+import { BoardChannel, FrameWaiter, isFrame } from "./board/channel";
 
 export function localIP(ip: string): boolean {
   return isIPv4(ip) && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) && !ip.endsWith(".255");
@@ -24,36 +25,22 @@ export function faceAction(gesture: FaceGesture, active: boolean) {
   return "wake";
 }
 
-export class FaceSession {
-  private challenge = Buffer.alloc(16);
-  private outstanding = new Map<string, number>();
-  private rejected = -Infinity;
+/** Sensor counters to gestures, shared by the signed links of ESP-Face and the USB touch board (esp-usb.ts). */
+export class GestureState {
   private last = -Infinity;
   private singles = 0;
   private doubles = 0;
   private held = true; // A new session must observe a release before accepting a hold.
   private started?: number;
 
-  constructor(private key: string, private gesture: (kind: FaceGesture) => void,
-    private voice: (pressed: boolean, renew: boolean) => void) {}
+  constructor(private gesture: (kind: FaceGesture) => void, private voice: (pressed: boolean, renew: boolean) => void,
+    private alive = 1300) {}
 
-  private mac(data: Buffer): Buffer {
-    return createHmac("sha256", this.key).update(data).digest();
-  }
-
-  connected(now: number): boolean { return now - this.last < 1300; }
-
-  status(ip: string, now: number): string {
-    if (this.connected(now)) return "Conectado a " + ip;
-    if (now-this.rejected < 3500) return "Firma rechazada. Revisa los cuatro grupos de la clave local y vuelve a vincular.";
-    return "Esperando respuesta de " + ip;
-  }
+  connected(now: number): boolean { return now - this.last < this.alive; }
 
   disconnect(): void {
     this.stop();
     this.last = -Infinity;
-    this.outstanding.clear();
-    this.challenge.fill(0);
     this.held = true;
   }
 
@@ -62,9 +49,66 @@ export class FaceSession {
     this.started = undefined;
   }
 
+  // A hold needs fresh confirmations even when the link itself may stay quiet for longer.
   expire(now: number): void {
-    if (!this.connected(now) || (this.started !== undefined && now-this.started >= 60000)) this.stop();
+    if (!this.connected(now) || (this.started !== undefined && (now-this.started >= 60000 || now-this.last >= 1300))) this.stop();
   }
+
+  observe(now: number, { singles, doubles, held }: { singles: number; doubles: number; held: boolean }): void {
+    if (!this.connected(now)) this.stop();
+    else {
+      // One toggle per gesture. Repeated packets leave both counters unchanged.
+      if (!held) {
+        if (((doubles-this.doubles) & 0xffff) === 1) this.gesture("double");
+        else if (((singles-this.singles) & 0xffff) === 1) this.gesture("single");
+      }
+      if (!held) this.stop();
+      else if (!this.held) {
+        this.gesture("hold");
+        this.started = now;
+        this.voice(true, false);
+      } else if (this.started !== undefined) this.voice(true, true);
+    }
+    this.singles = singles;
+    this.doubles = doubles;
+    this.held = held;
+    this.last = now;
+  }
+}
+
+export class FaceSession {
+  private challenge = Buffer.alloc(16);
+  private outstanding = new Map<string, number>();
+  private rejected = -Infinity;
+  private gestures: GestureState;
+
+  /** `news`: un programa de la placa dejó un aviso para el PC (ver board/channel.ts). */
+  constructor(private key: string, gesture: (kind: FaceGesture) => void, voice: (pressed: boolean, renew: boolean) => void,
+      private news?: () => void) {
+    this.gestures = new GestureState(gesture, voice);
+  }
+
+  private mac(data: Buffer): Buffer {
+    return createHmac("sha256", this.key).update(data).digest();
+  }
+
+  connected(now: number): boolean { return this.gestures.connected(now); }
+
+  status(ip: string, now: number): string {
+    if (this.connected(now)) return "Conectado a " + ip;
+    if (now-this.rejected < 3500) return "Firma rechazada. Revisa los cuatro grupos de la clave local y vuelve a vincular.";
+    return "Esperando respuesta de " + ip;
+  }
+
+  disconnect(): void {
+    this.gestures.disconnect();
+    this.outstanding.clear();
+    this.challenge.fill(0);
+  }
+
+  stop(): void { this.gestures.stop(); }
+
+  expire(now: number): void { this.gestures.expire(now); }
 
   query(now: number, face: number): Buffer {
     this.expire(now);
@@ -96,38 +140,22 @@ export class FaceSession {
       if (pending === id) break;
     }
     this.challenge.set(msg.subarray(17,33));
-    const held = msg[33] === 1;
-    const singles = msg.readUInt16BE(34);
-    const doubles = msg.readUInt16BE(36);
-    if (!this.connected(now)) this.stop();
-    else {
-      // One toggle per gesture. Repeated packets leave both counters unchanged.
-      if (!held) {
-        if (((doubles-this.doubles) & 0xffff) === 1) this.gesture("double");
-        else if (((singles-this.singles) & 0xffff) === 1) this.gesture("single");
-      }
-      if (!held) this.stop();
-      else if (!this.held) {
-        this.gesture("hold");
-        this.started = now;
-        this.voice(true, false);
-      } else if (this.started !== undefined) this.voice(true, true);
-    }
-    this.singles = singles;
-    this.doubles = doubles;
-    this.held = held;
-    this.last = now;
+    this.gestures.observe(now, { held: (msg[33] & 1) === 1, singles: msg.readUInt16BE(34), doubles: msg.readUInt16BE(36) });
+    if (msg[33] & 2) this.news?.();
   }
 }
 
 export function connectFace(ip: string, key: string, state: () => number, gesture: (kind: FaceGesture) => void,
-    voice: (pressed: boolean, renew: boolean) => void) {
-  const session = new FaceSession(key, gesture, voice);
+    voice: (pressed: boolean, renew: boolean) => void, news?: () => void) {
+  const session = new FaceSession(key, gesture, voice, news);
+  const waiter = new FrameWaiter();
   let closed = false;
   const socket = createSocket("udp4");
   socket.on("error", () => session.stop());
   socket.on("message", (msg, from) => {
-    if (from.address === ip && from.port === 42727) session.receive(performance.now(), msg);
+    if (from.address !== ip || from.port !== 42727) return;
+    if (isFrame(msg)) waiter.resolve(msg);
+    else session.receive(performance.now(), msg);
   });
   const timer = setInterval(() => {
     if (closed) return;
@@ -135,13 +163,25 @@ export function connectFace(ip: string, key: string, state: () => number, gestur
       if (err) session.stop();
     });
   }, 180);
+  const channel = new BoardChannel({
+    chunk: 1000,
+    exchange(frame) {
+      if (closed) return Promise.resolve(undefined);
+      const reply = waiter.expect(500);
+      socket.send(frame, 42727, ip, err => { if (err) waiter.resolve(); });
+      return reply;
+    },
+  }, key);
   return {
+    channel,
+    connected: () => session.connected(performance.now()),
     status: () => session.status(ip, performance.now()),
     stop: () => session.stop(),
     close() {
       if (closed) return;
       closed = true;
       clearInterval(timer);
+      waiter.resolve();
       socket.removeAllListeners("message");
       socket.close();
       session.stop();

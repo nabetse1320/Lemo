@@ -13,7 +13,9 @@ class EspBle {
     static readonly Guid Link = new Guid("f47d1e03-7a4b-4c9a-9e2e-00facecafe01");
 
     static async Task<T> Wait<T>(IAsyncOperation<T> op) {
-        while (op.Status == AsyncStatus.Started) await Task.Delay(8);
+        var done = new TaskCompletionSource<bool>();
+        op.Completed = (o, status) => done.TrySetResult(true);
+        await done.Task;
         return op.GetResults();
     }
 
@@ -33,6 +35,24 @@ class EspBle {
         } finally { watcher.Stop(); }
     }
 
+    // Returns null when the board has no such service.
+    static async Task<GattDeviceService> Open(BluetoothLEDevice device) {
+        GattDeviceServicesResult found = null;
+        try { found = await Wait(device.GetGattServicesForUuidAsync(Service,BluetoothCacheMode.Uncached)); }
+        catch (Exception ex) {
+            // The ESP32-S3 stack (NimBLE) rejects the search by UUID: ERROR_BAD_COMMAND. The full list works.
+            if (ex.HResult != unchecked((int)0x80070016)) throw;
+        }
+        if (found == null) found = await Wait(device.GetGattServicesAsync(BluetoothCacheMode.Uncached));
+        if (found.Status != GattCommunicationStatus.Success) return null;
+        GattDeviceService ours = null;
+        foreach (var service in found.Services) {
+            if (ours == null && service.Uuid == Service) ours = service;
+            else service.Dispose();
+        }
+        return ours;
+    }
+
     static async Task Run() {
         var adapter = await Wait(BluetoothAdapter.GetDefaultAsync());
         if (adapter == null || !adapter.IsCentralRoleSupported) { Console.WriteLine("NO_ADAPTER"); return; }
@@ -42,9 +62,8 @@ class EspBle {
         Console.WriteLine("FOUND");
         using (var device = await Wait(BluetoothLEDevice.FromBluetoothAddressAsync(address))) {
             if (device == null) throw new Exception();
-            var services = await Wait(device.GetGattServicesForUuidAsync(Service,BluetoothCacheMode.Uncached));
-            if (services.Status != GattCommunicationStatus.Success || services.Services.Count == 0) throw new Exception();
-            using (var service = services.Services[0]) {
+            using (var service = await Open(device)) {
+                if (service == null) throw new Exception();
                 var chars = await Wait(service.GetCharacteristicsForUuidAsync(Link,BluetoothCacheMode.Uncached));
                 if (chars.Status != GattCommunicationStatus.Success || chars.Characteristics.Count == 0) {
                     Console.WriteLine("NO_LINK"); return;
@@ -55,7 +74,7 @@ class EspBle {
                     string line = Console.ReadLine();
                     if (line == null || line == "STOP") return;
                     byte[] bytes = Convert.FromBase64String(line);
-                    if (bytes.Length != 66) return;
+                    if (bytes.Length < 49 || bytes.Length > 512) return;
                     using (var writer = new DataWriter()) {
                         writer.WriteBytes(bytes);
                         if (await Wait(link.WriteValueAsync(writer.DetachBuffer(),GattWriteOption.WriteWithResponse)) != GattCommunicationStatus.Success)

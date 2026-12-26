@@ -5,15 +5,25 @@ import app.lemo.android.protocol.AgentSendResponse
 import app.lemo.android.protocol.AgentUploadResponse
 import app.lemo.android.protocol.AgentSessionsResponse
 import app.lemo.android.protocol.BrainStatus
+import app.lemo.android.protocol.AgentBotsResponse
+import app.lemo.android.protocol.Bot
 import app.lemo.android.protocol.BrainModels
 import app.lemo.android.protocol.ErrorResponse
+import app.lemo.android.protocol.Group
 import app.lemo.android.protocol.LemoJson
+import app.lemo.android.protocol.MAIN_ID
+import app.lemo.android.protocol.MainPage
 import app.lemo.android.protocol.PairRequest
 import app.lemo.android.protocol.PairResponse
 import app.lemo.android.protocol.PhoneSecretResponse
 import app.lemo.android.protocol.PingResponse
 import app.lemo.android.protocol.ScreenActionResponse
+import app.lemo.android.protocol.PushRegisterResponse
+import app.lemo.android.protocol.SearchResponse
+import app.lemo.android.protocol.SearchResult
 import app.lemo.android.protocol.SessionDetail
+import app.lemo.android.protocol.SessionFileEntry
+import app.lemo.android.protocol.SessionFilesResponse
 import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionSummary
 import app.lemo.android.protocol.TaskPatch
@@ -120,20 +130,95 @@ object LemoApi {
     suspend fun brainStatus(c: LemoConnection): BrainStatus =
         decode(c, Request.Builder().get().url(c.baseUrl + "/v1/brain/status"), BrainStatus.serializer())
 
-    suspend fun listSessions(c: LemoConnection): List<SessionSummary> =
-        decode(
+    /** Una página de la lista, desde `before` (el `next` de la anterior). Un host antiguo la manda entera. */
+    suspend fun listSessions(c: LemoConnection, limit: Int, before: String?): AgentSessionsResponse {
+        val from = before?.let { "&before=" + pathSegment(it) }.orEmpty()
+        return decode(
             c,
-            Request.Builder().get().url(c.baseUrl + "/v1/agent/sessions"),
+            Request.Builder().get().url(c.baseUrl + "/v1/agent/sessions?limit=$limit$from"),
             AgentSessionsResponse.serializer(),
-        ).items
+        )
+    }
 
     suspend fun getSession(c: LemoConnection, id: String): SessionDetail =
         decode(c, Request.Builder().get().url(c.baseUrl + "/v1/c/sessions/$id"), SessionDetail.serializer())
+
+    /** Los últimos días de una conversación sin fin, o los anteriores a `before`. null si ese bot o ese grupo ya no existe o el portátil es anterior. */
+    suspend fun threadPage(c: LemoConnection, thread: String, before: String?): MainPage? = try {
+        val from = before?.let { "before=" + pathSegment(it) }
+        decode(c, Request.Builder().get().url(threadUrl(c, thread, from)), MainPage.serializer())
+    } catch (e: LemoException) {
+        if (e.status == 404 || e.status == 405) null else throw e
+    }
+
+    /** Borra un día de una conversación sin fin en todos los equipos. */
+    suspend fun deleteThreadDay(c: LemoConnection, thread: String, day: String) {
+        execute(c, Request.Builder().url(threadUrl(c, thread, "day=" + pathSegment(day))).delete())
+    }
+
+    /** Sin `thread` es la principal: así la pide también un portátil anterior a los bots. */
+    private fun threadUrl(c: LemoConnection, thread: String, query: String?): String {
+        val which = if (thread == MAIN_ID) null else "thread=" + pathSegment(thread)
+        val all = listOfNotNull(which, query).joinToString("&")
+        return c.baseUrl + "/v1/agent/main" + if (all.isEmpty()) "" else "?$all"
+    }
+
+    /** Los bots y los grupos. null si el portátil es anterior a los bots. */
+    suspend fun bots(c: LemoConnection): AgentBotsResponse? = try {
+        decode(c, Request.Builder().get().url(c.baseUrl + "/v1/agent/bots"), AgentBotsResponse.serializer())
+    } catch (e: LemoException) {
+        if (e.status == 404 || e.status == 405) null else throw e
+    }
+
+    /** Crea un bot (id vacío) o lo cambia. Devuelve cómo quedó. */
+    suspend fun saveBot(c: LemoConnection, bot: Bot): Bot {
+        val payload = LemoJson.encodeToString(Bot.serializer(), bot)
+        return decode(c, Request.Builder().url(c.baseUrl + "/v1/agent/bots").post(payload.toRequestBody(jsonType)), Bot.serializer())
+    }
+
+    /** Borra el bot con su conversación, su diario y sus recuerdos, en todos los equipos. */
+    suspend fun deleteBot(c: LemoConnection, id: String) {
+        execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/bots?id=" + pathSegment(id)).delete())
+    }
+
+    /** Crea un grupo (id vacío) o lo cambia. Devuelve cómo quedó. */
+    suspend fun saveGroup(c: LemoConnection, group: Group): Group {
+        val payload = LemoJson.encodeToString(Group.serializer(), group)
+        return decode(c, Request.Builder().url(c.baseUrl + "/v1/agent/groups").post(payload.toRequestBody(jsonType)), Group.serializer())
+    }
+
+    /** Borra el grupo con su conversación y su diario, en todos los equipos. Sus bots siguen. */
+    suspend fun deleteGroup(c: LemoConnection, id: String) {
+        execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/groups?id=" + pathSegment(id)).delete())
+    }
+
+    /** Archivos que compartió Lemo en la conversación. null si el portátil es anterior (404). */
+    suspend fun sessionFiles(c: LemoConnection, id: String): List<SessionFileEntry>? = try {
+        val url = c.baseUrl + "/v1/agent/sessions/" + pathSegment(id) + "/files"
+        decode(c, Request.Builder().get().url(url), SessionFilesResponse.serializer()).items
+    } catch (e: LemoException) {
+        if (e.status == 404 || e.status == 405) null else throw e
+    }
+
+    /** Busca en todas las conversaciones (POST: la consulta no va en la URL). null si el portátil es anterior. */
+    suspend fun search(c: LemoConnection, query: String): List<SearchResult>? = try {
+        val payload = buildJsonObject { put("query", query) }.toString()
+        val request = Request.Builder().url(c.baseUrl + "/v1/agent/search").post(payload.toRequestBody(jsonType))
+        decode(c, request, SearchResponse.serializer()).items
+    } catch (e: LemoException) {
+        if (e.status == 404 || e.status == 405) null else throw e
+    }
 
     /** Borrado lógico: lápida con deletedAt (se sincroniza con el escritorio). */
     suspend fun deleteSession(c: LemoConnection, id: String, deletedAt: Long) {
         val payload = buildJsonObject { put("deletedAt", deletedAt) }.toString()
         execute(c, Request.Builder().url(c.baseUrl + "/v1/c/sessions/$id").delete(payload.toRequestBody(jsonType)))
+    }
+
+    /** Olvida un recuerdo. Como las conversaciones, deja una lápida que llega al escritorio. */
+    suspend fun deleteMemory(c: LemoConnection, id: String, deletedAt: Long) {
+        val payload = buildJsonObject { put("deletedAt", deletedAt) }.toString()
+        execute(c, Request.Builder().url(c.baseUrl + "/v1/c/memories/" + pathSegment(id)).delete(payload.toRequestBody(jsonType)))
     }
 
     /**
@@ -234,6 +319,31 @@ object LemoApi {
             if (e.status == 404 || e.status == 405) throw LemoException("Actualiza Lemo Host en el portátil para que Lemo pueda usar tu teléfono.", e.status, e.code)
             throw e
         }
+    }
+
+    /** Da al portátil el token de FCM y la clave de los avisos. false: no puede avisar por FCM (sin clave, o anterior). */
+    suspend fun registerPush(c: LemoConnection, token: String, key: String): Boolean = try {
+        val payload = buildJsonObject {
+            put("token", token)
+            put("key", key)
+        }.toString()
+        val request = Request.Builder().url(c.baseUrl + "/v1/agent/push").put(payload.toRequestBody(jsonType))
+        decode(c, request, PushRegisterResponse.serializer()).available
+    } catch (e: LemoException) {
+        if (e.status == 404 || e.status == 405) false else throw e
+    }
+
+    suspend fun unregisterPush(c: LemoConnection) {
+        execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/push").delete())
+    }
+
+    /** El evento llegó por la conexión: el portátil no lo manda también por FCM. */
+    suspend fun ackPush(c: LemoConnection, epoch: String, seq: Long) {
+        val payload = buildJsonObject {
+            put("epoch", epoch)
+            put("seq", seq)
+        }.toString()
+        execute(c, Request.Builder().url(c.baseUrl + "/v1/agent/push/ack").post(payload.toRequestBody(jsonType)))
     }
 
     /** Resultado de una acción del teléfono. `image`: JPEG en base64 (sin prefijo). Nunca se registra. */

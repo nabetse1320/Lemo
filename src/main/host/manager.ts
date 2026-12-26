@@ -40,7 +40,7 @@ export interface HostManagerDeps {
 type RemoteIndexes = Record<HostCollection, IndexEntry[]>;
 
 function emptyRemote(): RemoteIndexes {
-  return { sessions: [], memories: [] };
+  return { sessions: [], memories: [], diary: [], bots: [], "bot-diary": [], groups: [], "group-diary": [] };
 }
 
 function sessionsLocal(store: SessionStore): LocalCollection<Session> {
@@ -61,11 +61,19 @@ function memoryLocal(store: MemoryStore): LocalCollection<MemoryItem> {
   };
 }
 
-function remoteOf<R extends { id: string }>(client: HostClient, collection: HostCollection): RemoteCollection<R> {
+function remoteOf<R extends { id: string; updatedAt: number }>(client: HostClient, collection: HostCollection): RemoteCollection<R> {
   return {
     index: () => client.index(collection),
     get: (id) => client.get<R>(collection, id),
-    put: (rec) => client.put(collection, rec),
+    put: async (rec) => {
+      try {
+        return await client.put(collection, rec);
+      } catch (err) {
+        // Un host anterior admite menos recuerdos: los que no caben se quedan aquí y el resto sigue.
+        if (collection === "memories" && err instanceof HostApiError && err.code === "coleccion_llena") return undefined;
+        throw err;
+      }
+    },
     del: (id, deletedAt) => client.del(collection, id, deletedAt),
   };
 }
@@ -232,6 +240,11 @@ export class HostManager {
     this.scheduleSync();
   }
 
+  /** Hay algo nuevo en el host: no se espera a la siguiente ronda. */
+  syncSoon(): void {
+    this.scheduleSync();
+  }
+
   private scheduleSync(): void {
     if (!this.eligible()) return;
     this.clearDebounce();
@@ -301,7 +314,19 @@ export class HostManager {
 
     try {
       const client = new HostClient(pairing);
-      // Primero las conversaciones, luego la memoria.
+      /** Un portátil anterior no conoce estas (404): se quedan en este PC y no cuentan como pendientes. */
+      const newer = async <R extends { id: string; updatedAt: number }>(name: HostCollection, local: LocalCollection<R>): Promise<void> => {
+        const result = await syncCollection(local, remoteOf<R>(client, name)).catch((err: unknown) => {
+          if (err instanceof HostApiError && err.status === 404) return undefined;
+          throw err;
+        });
+        if (epoch === this.epoch) this.remoteKnown[name] = result?.remote ?? local.index();
+      };
+      // Primero los bots y los grupos: con uno borrado se va también lo que tenga aquí. Después las conversaciones y la memoria.
+      await newer("bots", this.deps.sessions.bots);
+      if (epoch !== this.epoch || this.stopped) return;
+      await newer("groups", this.deps.sessions.groups);
+      if (epoch !== this.epoch || this.stopped) return;
       const sessions = await syncCollection(sessionsLocal(this.deps.sessions), remoteOf<Session>(client, "sessions"));
       if (epoch !== this.epoch || this.stopped) return;
       this.remoteKnown.sessions = sessions.remote;
@@ -309,6 +334,13 @@ export class HostManager {
       const memories = await syncCollection(memoryLocal(this.deps.memory), remoteOf<MemoryItem>(client, "memories"));
       if (epoch !== this.epoch || this.stopped) return;
       this.remoteKnown.memories = memories.remote;
+
+      await newer("diary", this.deps.sessions.diary);
+      if (epoch !== this.epoch || this.stopped) return;
+      await newer("bot-diary", this.deps.sessions.botDiary);
+      if (epoch !== this.epoch || this.stopped) return;
+      await newer("group-diary", this.deps.sessions.groupDiary);
+      if (epoch !== this.epoch || this.stopped) return;
 
       this.lastSyncAt = Date.now();
       this.backoffIndex = 0;
@@ -339,7 +371,12 @@ export class HostManager {
   private computePending(): number {
     return (
       countPending(this.deps.sessions.index(), this.remoteKnown.sessions) +
-      countPending(this.deps.memory.index(), this.remoteKnown.memories)
+      countPending(this.deps.memory.index(), this.remoteKnown.memories) +
+      countPending(this.deps.sessions.diary.index(), this.remoteKnown.diary) +
+      countPending(this.deps.sessions.bots.index(), this.remoteKnown.bots) +
+      countPending(this.deps.sessions.botDiary.index(), this.remoteKnown["bot-diary"]) +
+      countPending(this.deps.sessions.groups.index(), this.remoteKnown.groups) +
+      countPending(this.deps.sessions.groupDiary.index(), this.remoteKnown["group-diary"])
     );
   }
 

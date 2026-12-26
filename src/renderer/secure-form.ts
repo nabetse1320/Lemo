@@ -10,7 +10,7 @@ export interface SecureFormCard {
   site?: string;
   fields: SecureFormField[];
   deadline: number;
-  source?: "host";
+  source?: "host" | "errand";
   sessionTitle?: string;
 }
 
@@ -68,11 +68,6 @@ export class SecureFormPanel {
     this.el.hidden = this.cards.size === 0;
   }
 
-  /** Al cambiar de conversación los de este PC ya no aplican (main los cierra); los del portátil siguen. */
-  dropLocal(): void {
-    for (const [id, entry] of [...this.cards]) if (entry.card.source !== "host") this.close(id);
-  }
-
   private build(card: SecureFormCard): { el: HTMLElement; clear: () => void; focus: () => void } {
     const form = make("form", "secure-form interactive");
     form.autocomplete = "off";
@@ -83,8 +78,9 @@ export class SecureFormPanel {
     badge.innerHTML = LOCK_ICON;
     badge.append(" Formulario seguro");
     head.append(badge);
-    if (card.source === "host") {
-      head.append(make("span", "secure-form-source", card.sessionTitle ? `En el portátil · ${card.sessionTitle}` : "En el portátil"));
+    if (card.source) {
+      const where = card.source === "host" ? "En el portátil" : "En otra conversación";
+      head.append(make("span", "secure-form-source", card.sessionTitle ? `${where} · ${card.sessionTitle}` : where));
     }
     form.append(head, make("h3", "secure-form-title", card.title));
     if (card.reason) form.append(make("p", "secure-form-reason", card.reason));

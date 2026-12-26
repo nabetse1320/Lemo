@@ -110,7 +110,7 @@ function parseShot(item: unknown): TaskRunShot | null {
 
 function parseRun(item: unknown, taskId: string): TaskRun | null {
   if (!isRecord(item) || typeof item.id !== "string" || !isSafeRunId(item.id)) return null;
-  const trigger = item.trigger === "scheduled" || item.trigger === "manual" ? item.trigger : null;
+  const trigger = item.trigger === "scheduled" || item.trigger === "manual" || item.trigger === "event" ? item.trigger : null;
   const status = STATUSES.find((s) => s === item.status);
   if (trigger === null || status === undefined || typeof item.startedAt !== "number") return null;
   return {

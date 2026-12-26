@@ -29,14 +29,21 @@ data class AgentEnvelope(
     val event: JsonObject,
 )
 
+/** Un recuerdo tal como lo guarda el portátil. */
+@Serializable
+data class SavedMemory(val id: String, val text: String, val updatedAt: Long = 0L)
+
 /** Eventos que llegan dentro del sobre, más los que crea la propia app. */
 sealed interface AgentEvent {
     data class State(val state: String) : AgentEvent
     data class TextDelta(val text: String) : AgentEvent
     data class Progress(val text: String) : AgentEvent
     data class Action(val label: String) : AgentEvent
-    /** rest: lo que no llegó antes como MessagePart (null en hosts antiguos: entonces todo es nuevo). */
-    data class MessageDone(val text: String, val rest: String? = null) : AgentEvent
+    /**
+     * rest: lo que no llegó antes como MessagePart (null en hosts antiguos: entonces todo es nuevo).
+     * more: terminó uno de un grupo y el turno sigue; el último lleva `text` con lo de todos.
+     */
+    data class MessageDone(val text: String, val rest: String? = null, val more: Boolean = false) : AgentEvent
     /** Un mensaje terminado mientras Lemo sigue trabajando: va en su propia burbuja. */
     data class MessagePart(val text: String) : AgentEvent
     /** kind "handoff": Lemo necesita que el usuario haga algo en el portátil (iniciar sesión, captcha…). */
@@ -46,6 +53,18 @@ sealed interface AgentEvent {
     data class FileShared(val file: SharedFile) : AgentEvent
     data class ConversationReset(val reason: String) : AgentEvent
     data class Notice(val text: String) : AgentEvent
+
+    /** Lemo guardó recuerdos por su cuenta (al resumir la principal). */
+    data class MemoriesSaved(val items: List<SavedMemory>) : AgentEvent
+
+    /** En un grupo, a quién le toca: lo que llegue hasta el siguiente es suyo. */
+    data class SpeakerTurn(val who: Who) : AgentEvent
+
+    /** Un mensaje entre bots, tal como queda guardado (ver Notices.kt). */
+    data class BotMessage(val role: String, val text: String) : AgentEvent
+
+    /** Los encargos en marcha en el portátil y lo que un bot hace para otro: la lista entera, cada vez que cambia algo. */
+    data class Errands(val list: List<ErrandView>) : AgentEvent
 
     /** Mensajes en cola (por clientId) que ya le llegaron al modelo. */
     data class InterjectionRead(val ids: List<String>) : AgentEvent
@@ -74,6 +93,12 @@ sealed interface AgentEvent {
     /** Cambió la lista de tareas programadas (evento global, sessionId vacío): hay que recargarla. */
     data object TasksChanged : AgentEvent
 
+    /** El PC escribió en una conversación sin fin (la del evento), o se borró un día: volver a pedirla. */
+    data object MainChanged : AgentEvent
+
+    /** Se creó, cambió o borró un bot o un grupo (evento global). */
+    data object BotsChanged : AgentEvent
+
     /** El host no tiene el hueco del cliente en su búfer: recargar todo. */
     data object Resync : AgentEvent
 
@@ -82,6 +107,12 @@ sealed interface AgentEvent {
 
     data class Unknown(val type: String) : AgentEvent
 }
+
+/** Eventos que el portátil manda por FCM si el móvil no confirma que le llegaron (PUSH_EVENT_TYPES del host). */
+internal val PUSH_ACK_TYPES = setOf("notification", "approval_request", "secure_form_request", "message_done", "error")
+
+@Serializable
+data class PushRegisterResponse(val available: Boolean)
 
 /** Lee un mensaje SSE (`data:` con JSON de AgentEnvelope). Lanza excepción si no es válido. */
 fun parseEnvelope(data: String): AgentEnvelope = LemoJson.decodeFromString(AgentEnvelope.serializer(), data)
@@ -95,7 +126,8 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             "text_delta" -> AgentEvent.TextDelta(obj.str("text"))
             "progress" -> AgentEvent.Progress(obj.str("text"))
             "action" -> AgentEvent.Action(obj.str("label"))
-            "message_done" -> AgentEvent.MessageDone(obj.str("text"), (obj["rest"] as? JsonPrimitive)?.contentOrNull)
+            "message_done" -> AgentEvent.MessageDone(obj.str("text"), (obj["rest"] as? JsonPrimitive)?.contentOrNull, obj.bool("more"))
+            "speaker" -> AgentEvent.SpeakerTurn(Who(obj.str("bot"), obj.str("name")))
             "message_part" -> AgentEvent.MessagePart(obj.str("text"))
             "approval_request" -> AgentEvent.ApprovalRequest(obj.str("id"), obj.str("summary"), obj.str("kind"),
                 obj["choices"]?.let { LemoJson.decodeFromJsonElement<List<String>>(it) }.orEmpty())
@@ -111,6 +143,9 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             )
             "conversation_reset" -> AgentEvent.ConversationReset(obj.str("reason"))
             "notice" -> AgentEvent.Notice(obj.str("text"))
+            "memories_saved" -> AgentEvent.MemoriesSaved(LemoJson.decodeFromJsonElement<List<SavedMemory>>(obj.getValue("items")))
+            "bot_message" -> AgentEvent.BotMessage(obj.str("role"), obj.str("text"))
+            "errands" -> AgentEvent.Errands(listOfNotNull(obj["list"], obj["bots"]).flatMap { LemoJson.decodeFromJsonElement<List<ErrandView>>(it) })
             "error" -> AgentEvent.Error(obj.str("message"))
             "approval_resolved" -> AgentEvent.ApprovalResolved(obj.str("id"), obj.bool("allow"))
             "session_updated" -> AgentEvent.SessionUpdated(
@@ -133,6 +168,8 @@ fun parseAgentEvent(obj: JsonObject): AgentEvent {
             )
             "secure_form_resolved" -> AgentEvent.SecureFormResolved(obj.str("id"), obj.bool("ok"))
             "tasks_changed" -> AgentEvent.TasksChanged
+            "main_changed" -> AgentEvent.MainChanged
+            "bots_changed" -> AgentEvent.BotsChanged
             "end_call" -> AgentEvent.EndCall
             "interjection_read" -> AgentEvent.InterjectionRead(obj.strings("ids"))
             "interjection_dropped" -> AgentEvent.InterjectionDropped(obj.strings("ids"))

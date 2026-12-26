@@ -1,6 +1,9 @@
 // Pantalla del Lemo Host: implementa IComputer enviando cada acción por HTTPS (/v1/screen/action).
 import type { ScreenActionRequest, ScreenActionResponse } from "../../shared/host-protocol";
-import type { IComputer, ToolOutput, ToolOutputBlock } from "../computer/types";
+import {
+  READ_ONLY_ACTIONS, type AfterInputShot, type BatchProbe, type BatchStart, type BatchWait, type ExecuteOptions, type IComputer,
+  type ToolOutput, type ToolOutputBlock,
+} from "../computer/types";
 import { HostAbortedError, HostApiError, HostNetworkError, type HostClient } from "../host/client";
 
 export const SCREEN_DISABLED_MESSAGE = "La pantalla del host está desactivada. En el host: «lemo-host screen on».";
@@ -42,6 +45,8 @@ export class RemoteComputer implements IComputer {
   private readonly hostName: string;
   private readonly describeLocal: (name: string, input: Record<string, unknown>) => string;
   private readonly onImage: ((shot: RemoteShot) => void) | undefined;
+  /** Si el host sabe encadenar acciones (los anteriores a 0.1.98, no). Se pregunta una vez. */
+  private batches: Promise<boolean> | undefined;
 
   constructor(deps: RemoteComputerDeps) {
     this.client = deps.client;
@@ -56,8 +61,41 @@ export class RemoteComputer implements IComputer {
     return { data: res.image.data, mediaType: "image/jpeg", width: res.image.width, height: res.image.height };
   }
 
-  async execute(name: string, input: Record<string, unknown>): Promise<ToolOutput> {
-    const res = await this.act({ name, input });
+  private canBatch(): Promise<boolean> {
+    return (this.batches ??= this.client.screenInfo().then((i) => i.batch === true, () => {
+      this.batches = undefined;
+      return false;
+    }));
+  }
+
+  async beginBatch(points: Array<[number, number]>, signal: AbortSignal): Promise<BatchStart | undefined> {
+    if (!(await this.canBatch())) return undefined;
+    const r = await this.client.screenBatch({ step: "begin", points }, signal).catch((err: unknown) => { throw hostFailure(err, this.hostName); });
+    return typeof r.front === "string" && Array.isArray(r.windows) ? { front: r.front, under: r.windows } : undefined;
+  }
+
+  async probe(point: [number, number] | undefined, wait: BatchWait, signal: AbortSignal): Promise<BatchProbe> {
+    const r = await this.client.screenBatch({ step: "probe", ...(point ? { point } : {}), min: wait.min, quiet: wait.quiet, max: wait.max }, signal);
+    if (typeof r.front !== "string" || typeof r.screen !== "number") throw new Error("El portátil no pudo comprobar la pantalla.");
+    return { front: r.front, screen: r.screen, ...(point ? { under: r.under ?? "", target: r.target ?? 1 } : {}) };
+  }
+
+  async afterInput(signal: AbortSignal): Promise<AfterInputShot> {
+    if (!(await this.canBatch())) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      signal.throwIfAborted();
+      return this.screenshot();
+    }
+    const r = await this.client.screenBatch({ step: "settle" }, signal).catch((err: unknown) => { throw hostFailure(err, this.hostName); });
+    if (!r.image) throw new Error("El host no devolvió ninguna captura.");
+    const { data, width, height } = r.image;
+    this.onImage?.({ data, width, height });
+    return { data, mediaType: "image/jpeg", width, height, still: r.still, unchanged: r.unchanged };
+  }
+
+  async execute(name: string, input: Record<string, unknown>, options: ExecuteOptions = {}): Promise<ToolOutput> {
+    const fast = !!options.noPause && !READ_ONLY_ACTIONS.has(name) && (await this.canBatch());
+    const res = await this.act({ name, input, ...(fast ? { fast, mark: !options.batched && name !== "mouse_move" } : {}) });
     const blocks: ToolOutputBlock[] = [];
     if (res.text !== undefined && res.text !== "") blocks.push({ type: "text", text: res.text });
     if (res.image) {

@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -12,13 +14,51 @@ android {
         applicationId = "app.lemo.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.8.17"
+        versionCode = 45
+        versionName = "0.19.1"
+
+        // Avisos por FCM: lo que haría el plugin google-services. El archivo se descarga de la consola de
+        // Firebase y no va en Git; sin él la app compila igual y usa la conexión permanente.
+        val firebase = file("google-services.json")
+        if (firebase.exists()) {
+            fun Any?.at(vararg path: Any): Any? = path.fold(this) { node, key ->
+                if (key is Int) (node as List<*>)[key] else (node as Map<*, *>)[key]
+            }
+            val json: Any? = JsonSlurper().parse(firebase)
+            val client = (json.at("client") as List<*>).first {
+                it.at("client_info", "android_client_info", "package_name") == applicationId
+            }
+            resValue("string", "google_app_id", client.at("client_info", "mobilesdk_app_id").toString())
+            resValue("string", "google_api_key", client.at("api_key", 0, "current_key").toString())
+            resValue("string", "gcm_defaultSenderId", json.at("project_info", "project_number").toString())
+            resValue("string", "project_id", json.at("project_info", "project_id").toString())
+        }
+    }
+
+    // La release se firma con el certificado de depuración de esta máquina (~/.android/debug.keystore),
+    // el mismo de los APK ya entregados: así se instala encima sin desinstalar ni volver a emparejar.
+    // Otra clave: -Plemo.keystore=… (o la variable LEMO_KEYSTORE) y sus compañeras.
+    signingConfigs {
+        create("entrega") {
+            val debug = getByName("debug")
+            fun ajuste(propiedad: String, variable: String): String? =
+                providers.gradleProperty(propiedad).orElse(providers.environmentVariable(variable))
+                    .orNull?.takeIf { it.isNotBlank() }
+            storeFile = ajuste("lemo.keystore", "LEMO_KEYSTORE")?.let { rootProject.file(it) } ?: debug.storeFile
+            storePassword = ajuste("lemo.keystorePassword", "LEMO_KEYSTORE_PASSWORD") ?: debug.storePassword
+            keyAlias = ajuste("lemo.keyAlias", "LEMO_KEY_ALIAS") ?: debug.keyAlias
+            keyPassword = ajuste("lemo.keyPassword", "LEMO_KEY_PASSWORD") ?: debug.keyPassword
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Sin depuración (el valor por defecto): la app guarda el token del portátil y controla
+            // el teléfono. R8 quita el código y los recursos que no se usan.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("entrega")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
@@ -29,6 +69,7 @@ android {
 
     buildFeatures {
         compose = true
+        resValues = true
     }
 
     testOptions {
@@ -76,6 +117,11 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // Escáner del QR de emparejamiento (trae zxing-core de forma transitiva).
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
+    // Avisos por FCM (push/), sin Analytics.
+    implementation("com.google.firebase:firebase-messaging:23.4.0")
+    // Los servicios de Google traen fragment 1.0, que no se lleva bien con los permisos de activity-compose.
+    implementation("androidx.fragment:fragment:1.8.9")
 
     testImplementation("junit:junit:4.13.2")
 }

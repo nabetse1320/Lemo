@@ -42,7 +42,8 @@ const settings = () => ({ sttEngine: "whisper", whisperModel: "small" });
 const holder = new SttHolder();
 async function prepare() {
   const ready = holder.ready(settings(), () => {});
-  await Promise.resolve();
+  // Antes de abrir el Worker, Whisper pregunta si hay motor nativo (varios turnos de promesas).
+  await new Promise((done) => setImmediate(done));
   assert.equal(timers.size, 0);
   worker.complete();
   await ready;
@@ -77,6 +78,7 @@ assert.ok(!worker.closed);
 call.hangUp();
 expire();
 const pending = prepareWhisper("small");
+await new Promise((done) => setImmediate(done));
 holder.dispose();
 assert.ok(!worker.closed);
 worker.complete();

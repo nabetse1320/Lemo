@@ -64,7 +64,7 @@ async function test() {
     computer: { reset: async () => {}, promptSection: () => "" },
     hands: { isEnabled: () => false },
     emit: (e: AssistantEvent) => { events.push(e); recorder.onAssistantEvent(e); },
-    getSummary: () => recorder.lastCheckpoint()?.summary,
+    getSummary: () => recorder.summary(),
     saveCheckpoint: (summary: string, previous?: SessionTurn[]) => recorder.saveCheckpoint(summary, previous),
     history: () => recorder.history(),
   } as unknown as EngineDeps, {getTranscript: () => recorder.modelTurns()});
@@ -144,7 +144,7 @@ async function test() {
   store.recovery().clear(id);
   console.log("ok: punto de recuperación autenticado en un nuevo proceso de Electron");
   open(id);
-  assert.equal(recorder.lastCheckpoint()?.summary, expected);
+  assert.equal(recorder.summary(), expected);
   await send("Busca la ruta que acordamos");
   assert.equal(summaries, 0);
   assert.equal(requests.length, 2);
@@ -262,12 +262,12 @@ async function test() {
   const replace = db.prepare("UPDATE sessions SET checkpoint = ? WHERE id = ?");
   replace.run(Buffer.alloc(32), archiveId);
   open(archiveId);
-  assert.equal(recorder.lastCheckpoint(), undefined);
+  assert.equal(recorder.summary(), undefined);
   assert.equal(recorder.modelTurns()[0].text, archiveText);
   replace.run(savedBlob, archiveId);
   db.close();
   open(archiveId);
-  assert.equal(recorder.lastCheckpoint()?.through, 1207);
+  assert.equal(store.checkpoint(archiveId)?.through, 1207);
   // El host sustituye un mensaje fuera de la vista previa y conserva el mismo último mensaje.
   const other = store.get(archiveId)!;
   other.messages[0].text = "Corrección remota del primer mensaje";

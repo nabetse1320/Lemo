@@ -1,5 +1,6 @@
 package app.lemo.android.overlay
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -7,6 +8,7 @@ import android.os.Build
 import android.view.WindowInsets
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -47,6 +49,24 @@ class OverlayWindow(
     var expanded by mutableStateOf(false)
         private set
 
+    /** Los interruptores están abiertos junto a la burbuja (al mantenerla pulsada). */
+    var menuOpen by mutableStateOf(false)
+        private set
+
+    /** La burbuja está en el borde derecho: lo que sale a su lado va a la izquierda, para que quepa. */
+    var onRight by mutableStateOf(false)
+        private set
+
+    /** Hay un dedo sobre la ventana: la burbuja no se vuelve transparente. */
+    var touched by mutableStateOf(false)
+        private set
+
+    /** El chat (no solo la burbuja) está abierto con esa conversación y la pantalla deja verlo. */
+    fun isShowing(sessionId: String): Boolean =
+        added && expanded && vm.chat.value.sessionId == sessionId &&
+            context.getSystemService(PowerManager::class.java).isInteractive &&
+            !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+
     private var bubbleX = 0
     private var bubbleY = (180 * density).roundToInt()
     private var panelX = (8 * density).roundToInt()
@@ -66,7 +86,7 @@ class OverlayWindow(
         BUBBLE_FLAGS,
         PixelFormat.TRANSLUCENT,
     ).apply {
-        gravity = Gravity.TOP or Gravity.START
+        gravity = FROM_LEFT
         x = bubbleX
         y = bubbleY
         softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
@@ -85,10 +105,17 @@ class OverlayWindow(
     private val view = object : FrameLayout(context) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                closeMenu()
                 releaseFocus()
                 return false
             }
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN) takeFocus()
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    touched = true
+                    takeFocus()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> touched = false
+            }
             return super.dispatchTouchEvent(ev)
         }
 
@@ -129,7 +156,10 @@ class OverlayWindow(
      * Las ventanas flotantes no reciben las medidas del teclado como insets, pero su área visible sí
      * termina donde empieza el teclado: de ahí sale imeTop.
      */
-    private val imeWatcher = android.view.ViewTreeObserver.OnGlobalLayoutListener { checkIme() }
+    private val imeWatcher = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+        checkIme()
+        fitBubble()
+    }
 
     /** Con el chat encogido, cerrar el teclado no provoca un nuevo layout: se mira cada medio segundo. */
     private val imePoll = object : Runnable {
@@ -185,6 +215,10 @@ class OverlayWindow(
         val (sw, sh) = realScreen(context)
         val w = view.width.takeIf { it > 0 } ?: (64 * density).roundToInt()
         val h = view.height.takeIf { it > 0 } ?: (64 * density).roundToInt()
+        if (params.gravity == FROM_RIGHT) {
+            params.gravity = FROM_LEFT
+            params.x = sw - w
+        }
         params.x = (params.x + dx.roundToInt()).coerceIn(0, maxOf(0, sw - w))
         params.y = (params.y + dy.roundToInt()).coerceIn(0, maxOf(0, sh - h))
         if (expanded) {
@@ -199,22 +233,77 @@ class OverlayWindow(
 
     /** Al soltar la burbuja, se pega al borde más cercano. */
     fun snapBubble() {
-        if (expanded) return
+        if (expanded || params.gravity == FROM_RIGHT) return
         val (sw, _) = realScreen(context)
         val w = view.width.takeIf { it > 0 } ?: (64 * density).roundToInt()
-        params.x = if (params.x + w / 2 < sw / 2) 0 else sw - w
-        bubbleX = params.x
+        // La ventana puede llevar algo al lado: cuenta dónde está la burbuja, no el centro de las dos.
+        val half = ((BubbleSize.dp.value / 2f + BUBBLE_MARGIN_DP) * density).roundToInt()
+        val center = if (onRight) params.x + w - half else params.x + half
+        onRight = center > sw / 2
+        bubbleX = 0
+        placeBubble()
         update()
+    }
+
+    /** En el borde derecho la ventana se mide desde allí: al crecer (avisos, interruptores) no se sale. */
+    private fun placeBubble() {
+        params.gravity = if (onRight) FROM_RIGHT else FROM_LEFT
+        params.x = if (onRight) 0 else bubbleX
+        params.y = bubbleY
+    }
+
+    /** Muestra los interruptores junto a la burbuja. Se cierran al tocar fuera, moverla o usar el teléfono. */
+    fun openMenu() {
+        if (expanded || menuOpen) return
+        menuOpen = true
+        params.flags = params.flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        update()
+    }
+
+    fun closeMenu() {
+        if (!menuOpen) return
+        menuOpen = false
+        params.flags = params.flags and WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv()
+        params.y = bubbleY
+        update()
+    }
+
+    /** Con la burbuja muy abajo, sube lo justo para que ni ella (al agrandarla) ni los interruptores se salgan. */
+    private fun fitBubble() {
+        if (expanded || !added) return
+        val (_, sh) = realScreen(context)
+        val margin = if (menuOpen) (MENU_BOTTOM_DP * density).roundToInt() else 0
+        val y = min(bubbleY, maxOf(0, sh - view.height - margin))
+        if (y == params.y) return
+        params.y = y
+        update()
+    }
+
+    /** El chat estaba abierto al apartarse ([stepAside]). */
+    private var reopen = false
+
+    /** Deja sitio a un aviso de Android; [comeBack] vuelve a dejarlo como estaba. */
+    fun stepAside() = onMain {
+        reopen = expanded
+        closeMenu()
+        collapse()
+    }
+
+    fun comeBack() = onMain {
+        if (reopen) expand()
+        reopen = false
     }
 
     fun expand() {
         if (expanded) return
+        closeMenu()
         val (sw, sh) = realScreen(context)
         val margin = (8 * density).roundToInt()
         val width = min(sw - 2 * margin, (400 * density).roundToInt())
         val height = panelHeight(sh)
         params.width = width
         params.height = height
+        params.gravity = FROM_LEFT
         params.x = panelX.coerceIn(0, maxOf(0, sw - width))
         params.y = panelY.coerceIn(0, maxOf(0, sh - height))
         params.flags = PANEL_FLAGS
@@ -257,14 +346,16 @@ class OverlayWindow(
         main.removeCallbacks(imePoll)
         params.width = WindowManager.LayoutParams.WRAP_CONTENT
         params.height = WindowManager.LayoutParams.WRAP_CONTENT
-        params.x = bubbleX
-        params.y = bubbleY
+        placeBubble()
         params.flags = BUBBLE_FLAGS
         expanded = false
         update()
     }
 
-    override fun minimize() = onMain { collapse() }
+    override fun minimize() = onMain {
+        closeMenu()
+        collapse()
+    }
 
     override fun setHidden(hidden: Boolean) = onMain {
         view.alpha = if (hidden) 0f else 1f
@@ -308,6 +399,10 @@ class OverlayWindow(
     }
 
     private companion object {
+        const val FROM_LEFT = Gravity.TOP or Gravity.LEFT
+        const val FROM_RIGHT = Gravity.TOP or Gravity.RIGHT
+
+        const val MENU_BOTTOM_DP = 72
         const val BUBBLE_FLAGS = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
@@ -315,6 +410,9 @@ class OverlayWindow(
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
     }
 }
+
+/** Margen de la ventana alrededor de la burbuja, donde cabe su sombra. */
+internal const val BUBBLE_MARGIN_DP = 6
 
 /** Lo que la ventana flotante puede pedir al servicio. */
 interface FloatingActions {
@@ -326,4 +424,10 @@ interface FloatingActions {
 
     /** Detiene a Lemo mientras usa el teléfono. */
     fun stopWork()
+
+    /** Enciende «Ver la pantalla» (con el aviso de Android) o la apaga. */
+    fun setSee(on: Boolean)
+
+    /** Abre los ajustes de accesibilidad de Android, si Lemo no puede encender su servicio. */
+    fun openAccessibility()
 }

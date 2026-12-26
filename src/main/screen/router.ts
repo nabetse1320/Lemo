@@ -1,7 +1,7 @@
 // Reparte el computer use entre la pantalla de este PC y la del Lemo Host emparejado.
 import type { ScreenInfo } from "../../shared/host-protocol";
 import type { AssistantEvent, ScreenTarget } from "../../shared/types";
-import { afterInput, type IComputer, type ToolOutput } from "../computer/types";
+import { afterInput, type BatchProbe, type BatchStart, type BatchWait, type ExecuteOptions, type IComputer, type ToolOutput } from "../computer/types";
 import type { HostClient } from "../host/client";
 import { RemoteComputer, SCREEN_DISABLED_MESSAGE, hostFailure, type RemoteShot } from "./remote";
 import { type IScreenRouter, type ScreenRouterDeps } from "./types";
@@ -202,8 +202,18 @@ export class ScreenRouter implements IScreenRouter {
     return this.current().screenshot();
   }
 
-  execute(name: string, input: Record<string, unknown>): Promise<ToolOutput> {
-    return this.current().execute(name, input);
+  execute(name: string, input: Record<string, unknown>, options?: ExecuteOptions): Promise<ToolOutput> {
+    return this.current().execute(name, input, options);
+  }
+
+  async beginBatch(points: Array<[number, number]>, signal: AbortSignal): Promise<BatchStart | undefined> {
+    return this.current().beginBatch?.(points, signal);
+  }
+
+  async probe(point: [number, number] | undefined, wait: BatchWait, signal: AbortSignal): Promise<BatchProbe> {
+    const probe = await this.current().probe?.(point, wait, signal);
+    if (!probe) throw new Error("Esta pantalla no se puede comprobar entre acciones.");
+    return probe;
   }
 
   describe(name: string, input: Record<string, unknown>): string {

@@ -175,6 +175,118 @@ test("existing Wi-Fi migrates; switching closes before opening and keeps the oth
   assert.deepEqual(events,["open wifi","close wifi","open ble","close ble","open wifi","close wifi","open ble","close ble"]);
 });
 
+test("USB touch board: same gestures, no key, stale lines ignored, stalled hold and unplug stop dictation",async()=>{
+  const {connectUsb,parseTouch}=await load("src/main/esp-usb.ts");
+  assert.deepEqual(parseTouch("DATA 1 3 65535 1"),{singles:3,doubles:65535,held:true});
+  for(const bad of ["DATA 1 3 65536 1","DATA 2 3 4 1","DATA 1 3 4","DATA 1 3 4 2","READY","1 3 4 1"]) assert.equal(parseTouch(bad),null);
+  const helper=`
+    const say=(t,line)=>setTimeout(()=>console.log(line),t);
+    say(0,"READY");
+    say(20,"DATA 1 0 0 0"); say(60,"DATA 1 1 0 0");           // Queued while nobody was listening.
+    say(700,"DATA 1 1 0 0"); say(800,"DATA 1 2 0 0"); say(850,"DATA 1 2 0 0");
+    say(950,"DATA 1 2 1 0");
+    say(1100,"DATA 1 2 1 1"); say(1300,"DATA 1 2 1 1"); say(1500,"DATA 1 2 1 0");
+    say(1700,"DATA 1 2 1 1");                                   // Hold, then silence.
+    say(4000,"DATA 1 2 1 0"); say(4100,"DATA 1 2 1 1"); say(4200,"LOST"); // Unplugged while held.
+    say(4300,"READY"); say(4900,"DATA 1 0 0 0"); say(5000,"DATA 1 1 0 0"); // Counters restart at zero.
+    process.stdin.resume();`;
+  const events=[];
+  const link=connectUsb(k=>events.push(k),(on,renew)=>{if(!renew)events.push(on);},process.execPath,["-e",helper]);
+  try {
+    for(let i=0;i<50 && events.length<8;i++) await wait(100);
+    assert.deepEqual(events,["single","double","hold",true,false,"hold",true,false]);
+    for(let i=0;i<50 && events.length<12;i++) await wait(100);
+    assert.match(link.status(),/Conectado/);
+    assert.deepEqual(events.slice(8),["hold",true,false,"single"]);
+  } finally { link.close(); }
+});
+
+test("USB needs no key and keeps the ESP-Face pairing",async()=>{
+  const {FaceConnection,loadFaceConfig}=await load("src/main/esp-config.ts");
+  let saved;
+  const events=[];
+  const open=config=>{events.push("open "+config.mode);return {status:()=>config.mode,close:()=>events.push("close "+config.mode)};};
+  const fresh=new FaceConnection(loadFaceConfig(undefined),value=>saved=value,open);
+  assert.deepEqual(events,[]);
+  assert.deepEqual(fresh.handle({action:"select",mode:"usb"}),{mode:"usb",ip:"",paired:true,status:"usb"});
+  assert.equal(loadFaceConfig(saved).mode,"usb");
+  fresh.handle({action:"connect",mode:"usb"});
+  fresh.close();
+  assert.deepEqual(events,["open usb","close usb","open usb","close usb"]);
+  const paired=new FaceConnection(loadFaceConfig({mode:"ble",ip:"192.168.1.172",key}),value=>saved=value,open);
+  paired.handle({action:"select",mode:"usb"});
+  assert.deepEqual(saved,{mode:"usb",ip:"192.168.1.172",key});
+  assert.equal(paired.handle({action:"select",mode:"wifi"}).status,"wifi");
+  paired.close();
+});
+
+test("USB cable hands over the key and Wi-Fi, reports failures and refreshes the IP",async()=>{
+  const {connectUsb,parseNet,keyPrint,wifiFailure}=await load("src/main/esp-usb.ts");
+  assert.deepEqual(parseNet("NET 1 0a0b0c0d0e0f 0a1b2c3d ff ok 192.168.1.50"),{print:"0a1b2c3d",turn:"ff",state:"ok",ip:"192.168.1.50"});
+  assert.deepEqual(parseNet("NET 1 0a0b0c0d0e0f - 0 apagado -"),{print:"",turn:"0",state:"apagado",ip:""});
+  for(const bad of ["NET 1 0a0b0c0d0e0f 0a1b2c3d ff listo -","NET 2 0a0b0c0d0e0f - 0 ok -","NET 1 zz - 0 ok -"]) assert.equal(parseNet(bad),null);
+  assert.match(wifiFailure("fallo:15"),/contraseña/);
+  assert.match(wifiFailure("fallo:201"),/no encuentra/);
+  // Placa simulada: guarda lo que llega y solo entra en la red si la contraseña es buena.
+  const helper=`
+    let print="-",turn="0",state="apagado",ip="-";
+    const say=line=>console.log(line);
+    const net=()=>say(["NET 1 0a0b0c0d0e0f",print,turn,state,ip].join(" "));
+    say("READY"); setInterval(()=>{say("DATA 1 0 0 0");net();},150);
+    require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+      const [cmd,v,t,key,ssid,pass]=line.split(" ");
+      if(cmd!=="LEMO-CONFIG"||v!=="1"||!/^[0-9A-F]{32}$/.test(key)) process.exit(1);
+      const text=x=>x==="-"?"":Buffer.from(x,"base64").toString();
+      turn=t; print=require("node:crypto").createHmac("sha256",key).update("LEMO-HUELLA").digest("hex").slice(0,8);
+      if(!text(ssid)) { state="apagado"; ip="-"; return; }
+      state="buscando"; ip="-";
+      setTimeout(()=>{ if(text(ssid)==="Casa ñ 5"&&text(pass)==="clave con espacios") {state="ok";ip="192.168.1.50";} else state="fallo:15"; },300);
+    });`;
+  const link=connectUsb(()=>{},()=>{},process.execPath,["-e",helper]);
+  try {
+    await assert.rejects(link.prepare(key,"",""),/Conecta antes/);
+    for(let i=0;i<50 && !/Conectado/.test(link.status());i++) await wait(100);
+    assert.equal(link.net(key),undefined);
+    assert.equal(await link.prepare(key,"",""),"");
+    assert.equal(link.net(key).state,"apagado");
+    assert.equal(link.net(randomBytes(16).toString("hex").toUpperCase()),undefined);
+    assert.equal(await link.prepare(key,"Casa ñ 5","clave con espacios"),"192.168.1.50");
+    assert.deepEqual([link.net(key).state,link.net(key).ip,link.net(key).print],["ok","192.168.1.50",keyPrint(key)]);
+    const wrong=link.prepare(key,"Casa ñ 5","otra clave");
+    await assert.rejects(link.prepare(key,"",""),/Ya se está preparando/);
+    await assert.rejects(wrong,/contraseña/);
+  } finally { link.close(); }
+});
+
+test("wireless setup validates input, keeps one key and never stores the Wi-Fi password",async()=>{
+  const {FaceConnection,loadFaceConfig}=await load("src/main/esp-config.ts");
+  const saved=[], sent=[];
+  let net;
+  const open=()=>({status:()=>"ok",close(){},stop(){},net:k=>sent.length&&k===sent[0][0]?net:undefined,
+    prepare:async(...args)=>{sent.push(args);net=args[1]?{state:"ok",ip:"192.168.1.50"}:{state:"apagado",ip:""};return net.ip;}});
+  const face=new FaceConnection(loadFaceConfig(undefined),value=>saved.push(value),open);
+  await assert.rejects(face.handle({action:"prepare"}),/Elige USB/);
+  face.handle({action:"select",mode:"usb"});
+  await assert.rejects(face.handle({action:"prepare",ssid:"Casa",password:"corta"}),/entre 8 y 63/);
+  await assert.rejects(face.handle({action:"prepare",ssid:"",password:"clave larga"}),/nombre de la red/);
+  await assert.rejects(face.handle({action:"prepare",ssid:"ñ".repeat(17),password:""}),/demasiado largo/);
+  assert.equal(sent.length,0);
+  const ble=await face.handle({action:"prepare",ssid:"",password:""});
+  assert.equal(ble.wireless,"Preparada para Bluetooth.");
+  assert.match(sent[0][0],/^[A-F0-9]{32}$/);
+  const both=await face.handle({action:"prepare",ssid:"Casa",password:"secreta-1234"});
+  assert.equal(sent[1][0],sent[0][0]);
+  assert.match(both.wireless,/Wi-Fi \(192\.168\.1\.50\)/);
+  net={state:"ok",ip:"192.168.1.77"};
+  assert.equal(face.handle().ip,"192.168.1.77");
+  assert.deepEqual(loadFaceConfig(saved.at(-1)),{mode:"usb",ip:"192.168.1.77",key:sent[0][0]});
+  assert.ok(!JSON.stringify(saved).includes("secreta"));
+  // Con una clave ya guardada (la placa con pantalla), se reutiliza.
+  const old=new FaceConnection(loadFaceConfig({mode:"usb",ip:"",key}),()=>{},open);
+  await old.handle({action:"prepare"});
+  assert.equal(sent.at(-1)[0],key);
+});
+
 test("BLE bridge uses a separate MAC, authenticates gestures and stops a stalled hold",async()=>{
   const {connectBluetooth}=await load("src/main/esp-ble.ts");
   const events=[];

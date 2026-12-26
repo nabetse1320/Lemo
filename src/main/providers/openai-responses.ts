@@ -3,8 +3,11 @@ import { prepareAttachments, responsesContent, type EngineAttachment } from "./a
 import { interjectionPrompt, joinInterjections } from "./interject";
 import { EXPRESSIONS_TOOL_DESCRIPTION, EXPRESSIONS_TOOL_NAME, EXPRESSIONS_TOOL_PARAMETERS } from "../expressions";
 import { END_CALL_TOOL_DESCRIPTION, END_CALL_TOOL_NAME, END_CALL_TOOL_PARAMETERS } from "../voice-call";
-import { doneEvent, emitPart } from "./visible";
+import { CUT_OFF, doneEvent, emitPart } from "./visible";
+import { BOARD_TOOL_DESCRIPTION, BOARD_TOOL_NAME, BOARD_TOOL_PARAMETERS } from "../board/tool";
 import { CAMERA_TOOL_DESCRIPTION, CAMERA_TOOL_NAME, CAMERA_TOOL_PARAMETERS } from "../camera";
+import { SHOW_IMAGE_TOOL } from "../agent/show-image";
+import { SUBAGENTS_TOOL, workerPrompt, workerTools } from "../agent/subagents";
 import { PHONE_TOOL_DESCRIPTION, PHONE_TOOL_NAME, PHONE_TOOL_PARAMETERS } from "../phone";
 import { PC_TOOL_DESCRIPTION, PC_TOOL_NAME, PC_TOOL_PARAMETERS, PC_TOOL_PARAMETERS_TEXT } from "../pc";
 import { SECURE_FORM_TOOL_DESCRIPTION, SECURE_FORM_TOOL_NAME, SECURE_FORM_TOOL_PARAMETERS } from "../secure-form";
@@ -19,14 +22,22 @@ import { FINISH_SKILL, SkillLearner } from "../skill-learning";
 import { TaskRoute, SHORT_PROMPT } from "./auto-model";
 import { markResult, markScreen } from "../context/repeated-results";
 import { PLAN, CHECK, CHECK_PROMPT, controlTool, draftMessage, forgetDrafts } from "../agent/work";
+import { NOTE_RULE, stateNote } from "../agent/note";
+import { NoteFilter, stripNotes } from "../../shared/state-note";
 import { ASK_USER } from "../agent/decision";
-import { HISTORY_TOOL } from "../context/history";
-import { HistoryCompactor, estimateTokens } from "../context/compact";
+import { historyTool } from "../context/history";
+import { HistoryCompactor, estimateTokens, type CompleteFn } from "../context/compact";
+import { autoMemories } from "../memory/auto";
+import { BOTS_TOOL } from "../bots";
+import { ERRANDS_PROMPT, ERRANDS_TOOL } from "../errands/errands";
+import { diaryContext } from "../sessions/diary";
 import {
   MEMORY_TOOL_DESCRIPTION,
   MEMORY_TOOL_NAME,
   MEMORY_TOOL_PARAMETERS,
+  lastSaid,
   memoryPromptSection,
+  showsForgotten,
 } from "../memory/tool";
 import { WEB_SEARCH_PROMPT, searchLabel } from "../search/tavily";
 import { FILES_TOOL_NAME, COMMAND_TOOL_NAME } from "../hands/types";
@@ -58,6 +69,7 @@ import {
   genericSystemPrompt,
   keepRecentResponseImages,
   runComputerCalls,
+  screenActions,
   type ComputerImage,
 } from "./shared";
 
@@ -65,7 +77,6 @@ type InputItem = OpenAI.Responses.ResponseInputItem;
 type ResponsesCreateParams = OpenAI.Responses.ResponseCreateParamsStreaming;
 
 const BASE_URL = "https://api.openai.com/v1";
-const CUT_OFF = "(respuesta cortada)";
 
 interface PendingCall {
   call_id: string;
@@ -80,6 +91,8 @@ interface StreamedTurn {
   /** Uso que devolvió la API al completar la respuesta. */
   /** Uso que devolvió la API, si lo dio. `input` no incluye `cache`. */
   usage?: { input: number; output: number; cache: number };
+  /** ms hasta el primer dato de la respuesta. */
+  first?: number;
 }
 
 export class ResponsesAssistant implements IAssistant {
@@ -87,6 +100,8 @@ export class ResponsesAssistant implements IAssistant {
   private items: InputItem[] = [];
   /** Memoria de la conversación (vacía si estaba desactivada al empezarla); no se recalcula por petición. */
   private memorySection = "";
+  /** El trabajo del bot, con el salto que lo separa. Vacío fuera de la conversación de uno. */
+  private persona = "";
   /** Búsqueda web de la conversación (fijada al empezar, como la memoria). */
   private webSearchActive = false;
   /** Manos de la conversación (fijadas al empezar, como la memoria). */
@@ -102,7 +117,8 @@ export class ResponsesAssistant implements IAssistant {
   /** Tareas programadas y aviso al móvil fijados al empezar la conversación (ver tasks/tool.ts). */
   private tasksActive = false;
   private notifyActive = false;
-  /** Sección «## Tareas programadas» del prompt, fijada con tasksActive / notifyActive. */
+  private errandsActive = false;
+  /** Secciones «## Tareas programadas» y «## Encargos» del prompt, fijadas con lo anterior. */
   private tasksSection = "";
   /** Sección "## Pantalla" del prompt, fijada al empezar la conversación (ver IScreenRouter.promptSection). */
   private screenSection = "";
@@ -120,6 +136,7 @@ export class ResponsesAssistant implements IAssistant {
   private readonly compactor = new HistoryCompactor<InputItem>(
     e => this.deps.emit(e),
     (summary, previous) => this.deps.saveCheckpoint?.(summary, previous),
+    () => autoMemories(this.deps),
   );
   private abort: AbortController | null = null;
   private _busy = false;
@@ -175,7 +192,7 @@ export class ResponsesAssistant implements IAssistant {
       history = this.items;
       // Al empezar la conversación se fija la memoria; durante toda ella se usa esa misma copia.
       if (history.length === 0) {
-        this.memorySection = settings.memory ? memoryPromptSection(this.deps.memory.list()) : "";
+        this.remember(text);
         this.webSearchActive = this.webSearchFor(settings);
         this.handsActive = this.deps.hands.isEnabled();
         this.handsSection = "";
@@ -186,6 +203,8 @@ export class ResponsesAssistant implements IAssistant {
         this.screenPending = true;
         this.mcp = null;
         this.mcpPending = this.deps.mcp !== undefined;
+      } else if (this.deps.longThread?.() && (this.compactor.cold || showsForgotten(this.memorySection, this.deps.memory.list()))) {
+        this.remember(text);
       }
       if (this.mcpPending) {
         this.mcp = (await this.deps.mcp?.toolset().catch(() => null)) ?? null;
@@ -204,11 +223,14 @@ export class ResponsesAssistant implements IAssistant {
       const config = settings.providers[this.provider];
       const prepared = prepareAttachments(attachments, this.provider, config.model, config.vision);
       for (const notice of prepared.notices) this.deps.emit({ type: "notice", text: notice });
+      // Lo que se habló en el otro equipo desde la última vez (conversación principal), en su sitio del historial.
+      for (const t of this.deps.news?.() ?? []) history.push(savedMessage(t));
       this.compactor.beginTurn(history.length);
       if (this.deps.skills) await this.compactor.loadSkills(this.deps.skills, text, abort.signal);
       history.push({ role: "user", content: responsesContent(text, prepared) });
       ctx = new ComputerTurn(text, abort.signal, this.deps, settings);
       ctx.mcp = this.mcp;
+      ctx.history = history;
       this.setState("thinking");
 
       const route = new TaskRoute(settings, this.deps, text, !!attachments?.length || this.compactor.usingSkill, this.compactor.usingSkill ? undefined : prepared.included);
@@ -261,6 +283,7 @@ export class ResponsesAssistant implements IAssistant {
     this.browserSection = "";
     this.tasksActive = false;
     this.notifyActive = false;
+    this.errandsActive = false;
     this.tasksSection = "";
     this.screenSection = "";
     this.screenPending = false;
@@ -269,11 +292,26 @@ export class ResponsesAssistant implements IAssistant {
     this.deps.emit({ type: "conversation_reset", reason });
   }
 
-  /** Fija las tareas programadas y el aviso de la conversación (síncrono, como el navegador). */
+/**
+   * Lo que recuerda del usuario y, en la principal, el diario. Se fija al empezar la conversación; en la principal,
+   * que no se acaba, se renueva cuando la caché del proveedor ya no vale.
+   */
+  private remember(about: string): void {
+    const persona = this.deps.persona?.();
+    this.persona = persona ? `\n\n${persona}` : "";
+    this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list(), about, this.deps.memory.own) : "";
+    this.compactor.background = diaryContext(this.deps);
+  }
+
+  /** Fija las tareas programadas, el aviso y los encargos de la conversación (síncrono, como el navegador). */
   private fixTasks(): void {
     this.tasksActive = this.deps.tasks?.isAvailable() ?? false;
     this.notifyActive = this.deps.notify !== undefined;
-    this.tasksSection = this.tasksActive || this.notifyActive ? tasksPromptSection(this.notifyActive) : "";
+    this.errandsActive = this.deps.errands?.isAvailable() ?? false;
+    this.tasksSection = [
+      this.tasksActive || this.notifyActive ? tasksPromptSection(this.notifyActive) : "",
+      this.errandsActive ? ERRANDS_PROMPT : "",
+    ].filter(Boolean).join("\n\n");
   }
 
   /** Fija el navegador de la conversación (síncrono: disponibilidad y sección del prompt). */
@@ -291,13 +329,8 @@ export class ResponsesAssistant implements IAssistant {
     this.stop();
     // Array nuevo (no se modifica el anterior) para que una petición en curso no contamine la conversación cargada.
     const restored = this.compactor.restore(turns, this.deps.getSummary?.());
-    this.items = restored.map(
-      (t): InputItem =>
-        t.role === "user"
-          ? { role: "user", content: [{ type: "input_text", text: t.text }] }
-          : { role: "assistant", content: t.text },
-    );
-    this.memorySection = this.deps.getSettings().memory ? memoryPromptSection(this.deps.memory.list()) : "";
+    this.items = restored.map(savedMessage);
+    this.remember(lastSaid(turns));
     this.webSearchActive = this.webSearchFor(this.deps.getSettings());
     // La sección de manos se calcula en la siguiente petición (es asíncrona).
     this.handsActive = this.deps.hands.isEnabled();
@@ -350,8 +383,10 @@ export class ResponsesAssistant implements IAssistant {
       const client = await this.clientFor(label);
       keepRecentResponseImages(history);
       const learn = !ctx.work.incomplete && await learner.available();
+      ctx.clock.start();
       const { value: turn, used } = await route.run(signal, selected =>
-        this.fitTurn(client, selected, history, signal, ctx.work.guidance, learn, route.compact, ctx.work.checkOnly));
+        this.fitTurn(client, selected, history, signal, ctx.work.guidance, learn, route.compact, ctx.work.checkOnly, ctx.requestText), ctx.work.calm);
+      ctx.clock.thought(used, turn.first, turn.usage);
       if (ctx.work.checkOnly && turn.calls.some(call => call.name !== PLAN.name))
         throw new Error("Se rechazó una acción ajena a la verificación.");
       if (turn.calls.length === 1 && turn.calls[0].name === FINISH_SKILL.name && !turn.incomplete) {
@@ -392,11 +427,10 @@ export class ResponsesAssistant implements IAssistant {
         ctx,
       );
       // Se envían todos los resultados juntos, también si se detuvo a mitad del lote.
-      const observations = turn.calls.map((call, i) => ({
-        name: call.name, input: call.arguments, failed: run.results[i]?.isError ?? true, output: run.results[i]?.text,
-      }));
+      const { observations } = run;
+      ctx.clock.acted(screenActions(observations, ctx.work.toolName), !!run.attention);
       const hasImage = run.images.length > 0;
-      ctx.work.observe(observations, hasImage,run.images[0]?.data);
+      ctx.work.observe(observations, hasImage,run.images[0]?.data,run.attention);
       learner.observe(observations, hasImage);
       const proposal = await ctx.work.assist(observations,signal,run.images.length === 1 ? run.images[0] : undefined);
       if (proposal) run.results[0].text += "\n" + proposal;
@@ -431,6 +465,14 @@ export class ResponsesAssistant implements IAssistant {
     const cfg = settings.providers[this.provider];
     const vision = cfg.vision;
     const tools: OpenAI.Responses.Tool[] = [];
+    if (this.deps.worker) {
+      // Subagente: solo leer.
+      for (const { name, description, parameters } of workerTools(this.deps.worker, this.handsActive, this.mcp, false)) {
+        tools.push({ type: "function", name, description, parameters, strict: false });
+      }
+      if (this.webSearchActive) tools.push({ type: "web_search" });
+      return { instructions: workerPrompt(this.deps.worker, [this.handsSection, this.mcp?.section, this.webSearchActive && WEB_SEARCH_PROMPT]), tools };
+    }
     if (vision) {
       tools.push(
         {
@@ -454,7 +496,7 @@ export class ResponsesAssistant implements IAssistant {
       tools.push({ type: "function", ...tool, strict: false });
     }
     tools.push({ type: "function", ...ASK_USER, strict: false });
-    if (this.deps.history) tools.push({ type: "function", ...HISTORY_TOOL, strict: false });
+    if (this.deps.history) tools.push({ type: "function", ...historyTool(this.deps), strict: false });
     // La memoria se ofrece con o sin visión, según la fijada al empezar la conversación.
     if (this.memorySection) {
       tools.push({
@@ -475,6 +517,8 @@ export class ResponsesAssistant implements IAssistant {
         strict: false,
       });
     }
+    // Enseñar en el chat una imagen que ya recibió: solo con visión.
+    if (vision && this.deps.showImage) tools.push({ type: "function", ...SHOW_IMAGE_TOOL, strict: false });
     // Cámara del PC: solo con visión (el modelo tiene que ver la foto).
     if (vision && this.deps.camera) {
       tools.push({
@@ -482,6 +526,16 @@ export class ResponsesAssistant implements IAssistant {
         name: CAMERA_TOOL_NAME,
         description: CAMERA_TOOL_DESCRIPTION,
         parameters: CAMERA_TOOL_PARAMETERS,
+        strict: false,
+      });
+    }
+    // Placa ESP32 vinculada a este PC: texto, así que con o sin visión.
+    if (this.deps.board?.isAvailable()) {
+      tools.push({
+        type: "function",
+        name: BOARD_TOOL_NAME,
+        description: BOARD_TOOL_DESCRIPTION,
+        parameters: BOARD_TOOL_PARAMETERS,
         strict: false,
       });
     }
@@ -545,6 +599,8 @@ export class ResponsesAssistant implements IAssistant {
         strict: false,
       });
     }
+    if (this.errandsActive) tools.push({ type: "function", ...ERRANDS_TOOL, strict: false });
+    if (this.deps.bots) tools.push({ type: "function", ...BOTS_TOOL, strict: false });
     if (this.notifyActive) {
       tools.push({
         type: "function",
@@ -583,12 +639,14 @@ export class ResponsesAssistant implements IAssistant {
         strict: false,
       });
     }
+    // Subagentes: texto, así que con o sin visión.
+    if (this.deps.subagents?.isAvailable()) tools.push({ type: "function", ...SUBAGENTS_TOOL, strict: false });
     // Búsqueda web nativa de OpenAI: herramienta "web_search" del propio proveedor.
     if (this.webSearchActive) {
       tools.push({ type: "web_search" });
     }
     const instructions =
-      genericSystemPrompt(vision) +
+      genericSystemPrompt(vision) + "\n" + NOTE_RULE + this.persona +
       (this.memorySection ? `\n\n${this.memorySection}` : "") +
       (vision && this.screenSection ? `\n\n${this.screenSection}` : "") +
       (this.handsActive && this.handsSection ? `\n\n${this.handsSection}` : "") +
@@ -602,37 +660,60 @@ export class ResponsesAssistant implements IAssistant {
   }
 
   /** Un turno que cabe en el contexto: resume el historial antes si hace falta (o si el servidor lo rechaza). */
-  private fitTurn(client: OpenAI, settings: Settings, history: InputItem[], signal: AbortSignal, guidance: string, learn: boolean, compact: boolean, checking:boolean): Promise<StreamedTurn> {
+  private fitTurn(client: OpenAI, settings: Settings, history: InputItem[], signal: AbortSignal, guidance: string, learn: boolean, compact: boolean, checking:boolean, text: string): Promise<StreamedTurn> {
     const model = settings.providers[this.provider].model.trim();
-    const prompt = checking ? {instructions:CHECK_PROMPT,tools:[{type:"function" as const,...CHECK,strict:false}]} : compact
-      ? { instructions: SHORT_PROMPT + (this.memorySection ? "\n" + this.memorySection : ""), tools: [] }
-      : this.buildPrompt(settings, learn);
-    if (guidance) prompt.instructions += "\n" + guidance;
+    // Las fases de una sola consulta llevan el estado en el prompt; en las demás va al final (ver note.ts).
+    const single = checking || compact;
+    const build = () => {
+      const prompt = checking ? {instructions:CHECK_PROMPT,tools:[{type:"function" as const,...CHECK,strict:false}]} : compact
+        ? { instructions: SHORT_PROMPT + this.persona + (this.memorySection ? "\n" + this.memorySection : ""), tools: [] }
+        : this.buildPrompt(settings, learn);
+      if (guidance && single) prompt.instructions += "\n" + guidance;
+      return prompt;
+    };
+    let prompt = build();
+    const note = single ? "" : stateNote(guidance);
     return this.compactor.guard(history, {
       signal,
       window: async () => capWindow(await contextWindow(this.provider, model), this.deps.getSettings().contextLimit).tokens,
-      promptTokens: estimateTokens([prompt]),
+      promptTokens: estimateTokens([prompt, note]),
+      restWhenCold: this.deps.longThread?.(),
       onWindow: (tokens) => rememberWindow(this.provider, model, tokens),
-      complete: async (system, user, sig) => {
-        // En streaming y sin max_output_tokens: el plan de ChatGPT no acepta otra cosa.
-        const stream = await client.responses.create(
-          {
-            model,
-            instructions: system,
-            input: [{ role: "user", content: [{ type: "input_text", text: user }] }],
-            stream: true,
-            store: false,
-          },
-          { signal: sig },
-        );
-        let text = "";
-        for await (const event of stream) {
-          if (event.type === "response.output_text.delta") text += event.delta;
-        }
-        return text;
+      onCompacted: () => {
+        if (!this.deps.longThread?.()) return;
+        this.remember(text);
+        prompt = build();
       },
-      request: () => this.streamTurn(client, settings, prompt, this.compactor.withSummary(history, "input_text"), signal),
+      complete: (...query) => this.complete(client, model, ...query),
+      request: () => this.streamTurn(client, settings, prompt, [
+        ...this.compactor.withSummary(history, "input_text"),
+        ...(note ? [{ role: "developer" as const, content: note }] : []),
+      ], signal),
     });
+  }
+
+  private async complete(client: OpenAI, model: string, ...[system, user, signal]: Parameters<CompleteFn>): Promise<string> {
+    // En streaming y sin max_output_tokens: el plan de ChatGPT no acepta otra cosa.
+    const stream = await client.responses.create(
+      {
+        model,
+        instructions: system,
+        input: [{ role: "user", content: [{ type: "input_text", text: user }] }],
+        stream: true,
+        store: false,
+      },
+      { signal },
+    );
+    let text = "";
+    for await (const event of stream) {
+      if (event.type === "response.output_text.delta") text += event.delta;
+    }
+    return text;
+  }
+
+  async ask(...query: Parameters<CompleteFn>): Promise<string> {
+    const settings = this.deps.getSettings();
+    return this.complete(await this.clientFor(getProvider(this.provider).label), settings.providers[this.provider].model.trim(), ...query);
   }
 
   /** Un turno con reintento sin parámetros de razonamiento si el proveedor los rechaza. */
@@ -652,6 +733,7 @@ export class ResponsesAssistant implements IAssistant {
     } catch (err) {
       if (sentEffort && !signal.aborted && isReasoningRejection(err)) {
         this.omitReasoning.add(settings.providers[this.provider].model);
+        if (this.deps.worker) this.deps.worker.effortRejected = true;
         return this.streamOnce(client, settings, prompt, history, {}, signal);
       }
       throw err;
@@ -703,22 +785,30 @@ export class ResponsesAssistant implements IAssistant {
 
     this.talking = false;
     let text = "";
+    const notes = new NoteFilter();
+    const show = (shown: string): void => {
+      if (!shown) return;
+      text += shown;
+      if (!this.talking) {
+        this.talking = true;
+        this.setState("talking");
+      }
+      this.deps.emit({ type: "text_delta", text: shown });
+    };
     const calls: PendingCall[] = [];
     let completed = false;
     let incomplete = false;
     let usage: StreamedTurn["usage"];
+    const began = Date.now();
+    let first = 0;
     // Búsquedas ya anunciadas (una sola línea de estado por llamada).
     const searchesNoted = new Set<string>();
 
     for await (const event of stream) {
+      first ||= Date.now() - began || 1;
       switch (event.type) {
         case "response.output_text.delta":
-          text += event.delta;
-          if (!this.talking) {
-            this.talking = true;
-            this.setState("talking");
-          }
-          this.deps.emit({ type: "text_delta", text: event.delta });
+          show(notes.push(event.delta));
           break;
         case "response.web_search_call.in_progress":
         case "response.web_search_call.searching":
@@ -760,7 +850,8 @@ export class ResponsesAssistant implements IAssistant {
     if (!completed) {
       throw new Error("La conexión se cortó antes de terminar la respuesta.");
     }
-    return { text, calls, incomplete, usage };
+    show(notes.end(calls.length === 0));
+    return { text, calls, incomplete, usage, first };
   }
 
   /** Emite el uso de contexto tras una respuesta. No bloquea: la ventana del modelo se pide aparte. */
@@ -779,7 +870,9 @@ export class ResponsesAssistant implements IAssistant {
       });
     }
     if (!request) return;
-    this.compactor.recordUsage(history.length, usage);
+    // Lo leído de la caché cuesta menos, pero ocupa el mismo contexto.
+    const actual = usage && { input: usage.input + usage.cache, output: usage.output };
+    this.compactor.recordUsage(history.length, actual);
     const snapshot = [...this.compactor.withSummary(history, "input_text")];
     const memory = this.memorySection;
     const mcp = this.mcp?.section ?? "";
@@ -795,7 +888,7 @@ export class ResponsesAssistant implements IAssistant {
           system: { instructions: request.system.replace(memory, "").replace(mcp, ""), memory, mcp },
           tools: request.tools,
           history: snapshot,
-          actual: usage && usage.input > 0 ? usage : undefined,
+          actual: actual && actual.input > 0 ? actual : undefined,
           limit: window.tokens,
           modelLimit: window.max,
           limitKnown: window.known,
@@ -852,4 +945,11 @@ function isReasoningRejection(err: unknown): boolean {
   if (!(err instanceof OpenAI.BadRequestError)) return false;
   // err.param puede ser null o undefined; ?? "" lo cubre.
   return /reasoning/i.test(err.message) || /reasoning/i.test(err.param ?? "");
+}
+
+/** Un mensaje guardado, tal como va en el historial de este motor. */
+function savedMessage(t: SessionTurn): InputItem {
+  return t.role === "user"
+    ? { role: "user", content: [{ type: "input_text", text: t.text }] }
+    : { role: "assistant", content: stripNotes(t.text) };
 }

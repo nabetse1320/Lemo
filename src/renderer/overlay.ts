@@ -23,8 +23,10 @@ export function trackOverlayRegions(
 
   function update(): void {
     frame = 0;
+    // La imagen ampliada tapa la ventana entera: con la forma del chat saldría recortada.
+    const modal = document.querySelector<HTMLElement>("dialog:modal");
     const regions = getLayout() && !stage.classList.contains("relayouting")
-      ? [character, panel, tail].flatMap(visibleRegion)
+      ? (modal ? [modal] : [character, panel, tail]).flatMap(visibleRegion)
       : [];
     const key = JSON.stringify(regions);
     if (key !== lastRegions) {
@@ -48,6 +50,8 @@ export function trackOverlayRegions(
   new ResizeObserver(scheduleUpdate).observe(panel);
   character.addEventListener("pointerenter", scheduleUpdate);
   window.addEventListener("resize", scheduleUpdate);
+  // Al abrir y cerrar un diálogo (toggle no burbujea).
+  document.addEventListener("toggle", scheduleUpdate, { capture: true });
   scheduleUpdate();
   return scheduleUpdate;
 }

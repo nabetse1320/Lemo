@@ -1,5 +1,7 @@
-import { CHAT_SIZE_LIMITS, DEFAULT_SETTINGS, MODEL_EFFORTS, PROVIDERS, VOICE_LIMITS, WHISPER_MODELS, defaultProviderConfigs, getProvider, modelEffortChoice, modelEffortLevels, normalizeApiBaseUrl, providerEffortStyle, webSearchMode } from "../shared/types";
+import { CHAT_SIZE_LIMITS, DEFAULT_SETTINGS, MODEL_EFFORTS, PROVIDERS, SUBAGENTS_LIMITS, VOICE_LIMITS, WHISPER_MODELS, defaultProviderConfigs, getProvider, modelEffortChoice, modelEffortLevels, normalizeApiBaseUrl, providerEffortStyle, webSearchMode } from "../shared/types";
 import type {
+  BoardPanel,
+  BoardPanelCommand,
   FaceCommand,
   FaceMode,
   Effort,
@@ -28,11 +30,17 @@ import {
   type BrainStatus,
   type PairCodeResponse,
 } from "../shared/host-protocol";
-import { isProviderReady } from "./providers";
+import { projectKey, splitProject } from "../shared/memory";
+import { EFFORTS, isProviderReady } from "./providers";
+import { loadBots, placeName } from "./bots";
 import qrcode from "qrcode-generator";
 import { TasksPanel } from "./tasks-panel";
 import { ConnectorsPanel } from "./connectors-panel";
-import { cancelSpeech, isSpanishVoice, isSpeaking, listVoices, onVoicesChanged, speak } from "./voice";
+import { DiaryPanel } from "./diary-panel";
+import { backButton, iconEl, TAB_ICONS } from "./icons";
+import { languageName, LocalVoicesPanel } from "./local-voices";
+import { localVoiceName, parseLocalVoice } from "../shared/local-voice";
+import { cancelSpeech, isSpanishVoice, isSpeaking, listVoices, onVoicesChanged, speak, warmUpSpeech } from "./voice";
 import { createRecognizer, hasWebGpu, prepareWhisper, whisperModelStatus, type Recognizer } from "./stt";
 
 /** Vista de ajustes dentro del panel de chat. */
@@ -169,14 +177,14 @@ function buildSttControls(): SttControls {
   testRow.append(testBtn, meter);
 
   const el = section(
-    "Reconocimiento de voz (dictado y llamadas)",
+    "Dictado y llamadas",
+    "Quién entiende tu voz cuando dictas o llamas a Lemo.",
     options,
     whisperBlock,
     windowsBlock,
     openaiBlock,
-    testRow,
-    testResult,
     msg,
+    group("Prueba", testRow, testResult),
   );
 
   return {
@@ -204,14 +212,6 @@ function formatPercent(fraction: number): string {
   return `${Math.round(Math.min(1, Math.max(0, fraction)) * 100)} %`;
 }
 
-const EFFORTS: ReadonlyArray<{ value: Effort; label: string }> = [
-  { value: "low", label: "Bajo" },
-  { value: "medium", label: "Medio" },
-  { value: "high", label: "Alto" },
-  { value: "xhigh", label: "Muy alto" },
-  { value: "max", label: "Máximo" },
-];
-
 const MODEL_EFFORT_LABELS: Record<ModelEffortChoice, string> = {
   auto: "Predeterminado del modelo",
   none: "Desactivado",
@@ -223,22 +223,32 @@ const MODEL_EFFORT_LABELS: Record<ModelEffortChoice, string> = {
   max: "Máximo",
 };
 
-export type SettingsTab = "ia" | "memory" | "skills" | "tasks" | "connectors" | "internet" | "voice" | "general";
+/** Con pocos recuerdos, buscar sobra. */
+const MEMORY_SEARCH_FROM = 8;
+
+export type SettingsTab = "ia" | "voice" | "memory" | "permissions" | "general" | "devices" | "tasks" | "skills" | "connectors";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "ia", label: "IA" },
-  { id: "memory", label: "Memoria" },
-  { id: "skills", label: "Skills" },
-  { id: "tasks", label: "Tareas" },
-  { id: "connectors", label: "Conectores" },
-  { id: "internet", label: "Internet" },
   { id: "voice", label: "Voz" },
+  { id: "memory", label: "Memoria" },
+  { id: "permissions", label: "Permisos" },
   { id: "general", label: "General" },
+  { id: "devices", label: "Dispositivos" },
+  { id: "tasks", label: "Tareas" },
+  { id: "skills", label: "Skills" },
+  { id: "connectors", label: "Conectores" },
 ];
+
+/** De qué equipo es la IA que se ve en la pestaña IA. */
+type AiMachine = "pc" | "host";
 
 const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 const CHATGPT_NOTICE_KEY = "lemo.chatgptNoticeShown";
 const TAVILY_URL = "https://app.tavily.com";
+const QUOTA_NOTE =
+  "Lemo sigue con estos proveedores, en orden. Cada uno puede recibir historial, memoria, adjuntos, capturas y resultados de " +
+  "herramientas, y cobrar por uso, aunque no los permitas en la elección automática. Si no eliges ninguno, no cambia.";
 const VOICE_PREVIEW_TEXT = "¡Hola! Soy Lemo. Así sonará mi voz al leer tus respuestas.";
 
 /** Proveedores que dejan elegir la URL de la API. */
@@ -262,11 +272,36 @@ function textInput(id: string, type: "text" | "password" | "number"): HTMLInputE
   return input;
 }
 
-function checkbox(input: HTMLInputElement, text: string): HTMLLabelElement {
+/** Fila de interruptor: qué hace y su explicación a la izquierda, el interruptor a la derecha. */
+function toggleRow(input: HTMLInputElement, title: string, hint = ""): HTMLLabelElement {
   input.type = "checkbox";
-  const label = make("label", "check");
-  label.append(input, make("span", "", text));
-  return label;
+  input.setAttribute("role", "switch");
+  input.setAttribute("aria-label", title);
+  const text = make("span", "toggle-text");
+  text.append(make("span", "toggle-title", title));
+  if (hint) {
+    input.setAttribute("aria-description", hint);
+    text.append(make("span", "hint", hint));
+  }
+  const control = make("span", "switch");
+  control.append(input, make("span", "switch-track"));
+  const row = make("label", "toggle-row interactive");
+  row.append(text, control);
+  return row;
+}
+
+/** Subgrupo dentro de una tarjeta, separado de lo anterior por una línea. */
+function group(title: string | HTMLElement, ...children: Node[]): HTMLDivElement {
+  const wrap = make("div", "setting-group");
+  wrap.append(typeof title === "string" ? make("p", "field-label", title) : title, ...children);
+  return wrap;
+}
+
+/** Controles que solo cuentan con el interruptor de arriba encendido: apagado, no se ven (styles.css). */
+function depends(...children: Node[]): HTMLDivElement {
+  const wrap = make("div", "depends");
+  wrap.append(...children);
+  return wrap;
 }
 
 /** Grupo de radios con texto (una opción por fila). Devuelve el contenedor y los inputs por valor. */
@@ -305,15 +340,139 @@ function field(label: string, forId: string, ...content: Node[]): HTMLDivElement
   return wrap;
 }
 
+/** Programas guardados en la placa y reglas de este PC. Los crea Lemo; aquí se ven, se paran y se borran. */
+function boardSection(): HTMLElement {
+  const programs = make("div", "board-list");
+  const rules = make("div", "board-list");
+  const note = make("p", "hint");
+  note.hidden = true;
+  note.setAttribute("aria-live", "polite");
+  let timer: number | undefined;
+  let visible = false;
+  let revision = 0;
+  let shown = "";
+  /** Nombre del elemento cuyo borrado espera la segunda pulsación. */
+  let deleting = "";
+
+  async function update(command?: BoardPanelCommand): Promise<void> {
+    window.clearTimeout(timer);
+    const request = ++revision;
+    let problem = "";
+    let panel: BoardPanel | undefined;
+    try {
+      panel = await window.lemo.boardPanel(command);
+    } catch (err) {
+      problem = String(err).replace(/^(Error: )?Error invoking remote method '[^']+': (\w*Error: )?/, "");
+      if (command) panel = await window.lemo.boardPanel().catch(() => undefined);
+    }
+    if (request !== revision) return;
+    if (panel) render(panel, problem);
+    else { note.textContent = problem; note.hidden = false; }
+    if (visible) timer = window.setTimeout(() => void update(), problem ? 6000 : 2500);
+  }
+
+  function button(label: string, title: string, run: () => void, danger = false): HTMLButtonElement {
+    const btn = make("button", danger ? "btn btn-danger" : "btn", label);
+    btn.type = "button";
+    btn.setAttribute("aria-label", title);
+    btn.onclick = run;
+    return btn;
+  }
+  function remove(id: string, title: string, command: BoardPanelCommand): HTMLButtonElement {
+    const sure = deleting === id;
+    return button(sure ? "¿Seguro?" : "Borrar", sure ? `Confirmar: ${title}` : title, () => {
+      deleting = sure ? "" : id;
+      if (sure) void update(command);
+      else { shown = ""; void update(); }
+    }, sure);
+  }
+  function item(title: string, text: string, state: string, error: string | undefined, ...buttons: Node[]): HTMLElement {
+    const row = make("div", "board-item");
+    const actions = make("div", "auth-actions");
+    actions.append(...buttons);
+    row.append(make("p", "board-name", title), make("p", "hint", text));
+    if (state) row.append(make("p", "hint", state));
+    if (error) row.append(make("p", "board-error", error));
+    row.append(actions);
+    return row;
+  }
+
+  function render(panel: BoardPanel, problem: string): void {
+    // Sin cambios no se toca: quien esté con el teclado en un botón no pierde el sitio.
+    const next = JSON.stringify([panel, problem, deleting]);
+    if (next === shown) return;
+    shown = next;
+    note.textContent = problem || panel.note ||
+      (panel.connected ? "" : "La placa no está conectada: sus programas no se ven, pero siguen funcionando si tiene corriente.");
+    note.hidden = !note.textContent;
+    const states = new Map(Object.entries({
+      nunca: "Sin ejecutar desde que se encendió", corriendo: "Funcionando", terminado: "Terminó bien", parado: "Parado", fallo: "Falló",
+    }));
+    programs.replaceChildren(...panel.programs.map(p => item(p.name, p.description || "Sin descripción.",
+      `${states.get(p.state) ?? p.state} · ${p.pins.length ? `Pines ${p.pins.join(", ")}` : "Sin pines"}${p.autostart ? " · Arranca solo" : ""}`, p.error,
+      p.running ? button("Parar", `Parar ${p.name}`, () => void update({ action: "program_stop", name: p.name }))
+        : button("Ejecutar", `Ejecutar ${p.name}`, () => void update({ action: "program_run", name: p.name })),
+      button(p.autostart ? "No arrancar solo" : "Arrancar solo", `${p.autostart ? "No arrancar" : "Arrancar"} solo ${p.name} al encender la placa`,
+        () => void update({ action: "program_autostart", name: p.name, on: !p.autostart })),
+      remove(`p:${p.name}`, `Borrar el programa ${p.name}`, { action: "program_delete", name: p.name }))));
+    if (panel.connected && !panel.programs.length && !panel.note) programs.append(make("p", "hint", "Ninguno todavía."));
+    rules.replaceChildren(...panel.rules.map(r => item(r.name, r.text,
+      [r.enabled ? "" : "Desactivada", r.last ? `Última vez: ${new Date(r.last).toLocaleString("es", { dateStyle: "short", timeStyle: "short" })}` : ""].filter(Boolean).join(" · "),
+      r.error,
+      button("Probar", `Probar la regla ${r.name}`, () => void update({ action: "rule_test", name: r.name })),
+      button(r.enabled ? "Desactivar" : "Activar", `${r.enabled ? "Desactivar" : "Activar"} la regla ${r.name}`,
+        () => void update({ action: "rule_toggle", name: r.name, on: !r.enabled })),
+      remove(`r:${r.name}`, `Borrar la regla ${r.name}`, { action: "rule_delete", name: r.name }))));
+    if (!panel.rules.length) rules.append(make("p", "hint", "Ninguna todavía."));
+  }
+
+  const el = section("Programas y reglas de la placa",
+    "Pídeselos a Lemo con tus palabras, por ejemplo: «cuando llegue una notificación de WhatsApp, haz vibrar el motor del pin 5».",
+    group("Programas guardados en la placa", note, programs), group("Reglas de este PC", rules));
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    if (visible) void update();
+    else window.clearTimeout(timer);
+  }).observe(el);
+  return el;
+}
+
 function faceSection(): HTMLElement {
-  const modes = choiceGroup<FaceMode>("esp-method", [["wifi", "Wi-Fi"], ["ble", "Bluetooth"]]);
-  modes.el.classList.add("esp-method");
-  modes.el.setAttribute("aria-label", "Conexión de ESP-Face");
+  const modes = choiceGroup<FaceMode>("esp-method", [["wifi", "Wi-Fi"], ["ble", "Bluetooth"], ["usb", "USB"]]);
+  modes.el.classList.add("segmented");
+  modes.el.setAttribute("aria-label", "Conexión del sensor");
   const ip = textInput("esp-ip", "text");
   const key = textInput("esp-key", "password");
   const wifi = field("IP del ESP32", ip.id, ip);
   const bluetooth = make("p", "hint provider-note",
-    "Lemo busca ESP-Face por Bluetooth LE. Si el teléfono está conectado por Bluetooth, desconéctalo primero.");
+    "Lemo busca la placa por Bluetooth. Ten encendida solo una y desconecta el teléfono si está usando ESP-Face.");
+  const usb = make("p", "hint provider-note",
+    "Para la placa solo táctil, sin pantalla. Enchúfala a este PC: no necesita clave. Si vas a grabarla, elige antes otro método.");
+  const ssid = textInput("esp-ssid", "text");
+  const pass = textInput("esp-wifi-pass", "password");
+  ssid.placeholder = "Vacío: solo Bluetooth";
+  const ready = make("p", "hint provider-note");
+  ready.setAttribute("aria-live", "polite");
+  const prepare = action("Preparar", () => void (async () => {
+    prepare.disabled = true;
+    ready.textContent = "Preparando la placa… Puede tardar medio minuto.";
+    try {
+      const result = await window.lemo.faceDevice({ action: "prepare", ssid: ssid.value, password: pass.value });
+      pass.value = "";
+      ready.textContent = `${result.wireless ?? "Preparada."} Elige el método arriba y enchúfala a un cargador.`;
+    } catch (err) {
+      ready.textContent = String(err).replace(/^(Error: )?Error invoking remote method '[^']+': (Error: )?/, "");
+    }
+    prepare.disabled = false;
+  })());
+  const wireless = document.createElement("details");
+  wireless.className = "pair-manual";
+  const form = make("div", "wireless-setup");
+  form.append(
+    make("p", "hint", "Con la placa enchufada, Lemo le pasa la clave y tu red. La contraseña solo se guarda en la placa."),
+    field("Red Wi-Fi de 2,4 GHz", ssid.id, ssid), field("Contraseña del Wi-Fi", pass.id, pass), prepare, ready);
+  wireless.append(make("summary", "", "Usarla sin cable"), form);
+  const secret = field("Clave local", key.id, key);
   const status = make("div", "hint");
   status.setAttribute("aria-live", "polite");
   const note = make("p", "hint provider-note");
@@ -328,6 +487,8 @@ function faceSection(): HTMLElement {
     modes.inputs.get(mode)!.checked = true;
     wifi.hidden = ip.disabled = mode !== "wifi";
     bluetooth.hidden = mode !== "ble";
+    usb.hidden = wireless.hidden = mode !== "usb";
+    secret.hidden = key.disabled = note.hidden = forget.hidden = mode === "usb";
   }
   async function update(command?: FaceCommand): Promise<void> {
     window.clearTimeout(timer);
@@ -342,12 +503,13 @@ function faceSection(): HTMLElement {
         key.placeholder = result.paired ? "Clave guardada" : "32 caracteres";
         note.textContent = result.paired
           ? "El cambio se aplica al instante y conserva la clave. Solo un método puede estar activo."
-          : "Pulsa BOOT tres veces para ver la clave. Vincular permite mostrar Lemo y dictar con el sensor.";
+          : "Con pantalla: pulsa BOOT tres veces para ver la clave. Sin pantalla: elige USB y prepárala con el cable.";
         connect.textContent = result.paired ? "Reconectar" : "Vincular";
-        forget.hidden = !result.paired;
+        forget.hidden = !result.paired || result.mode === "usb";
         initialized = true;
       }
       if (result.status !== status.textContent) status.textContent = result.status;
+      if (result.wireless && !ready.textContent) ready.textContent = result.wireless;
       if (visible) timer = window.setTimeout(() => void update(), 1000);
     } catch (err) {
       if (request !== revision) return;
@@ -362,12 +524,14 @@ function faceSection(): HTMLElement {
     btn.onclick = run;
     return btn;
   }
+  const buttons = make("div", "auth-actions");
   const connect = action("Vincular", () => void update({
     action: "connect", mode: current, ip: current === "wifi" ? ip.value : undefined, key: key.value,
   }));
   const forget = action("Desvincular", () => void update({ action: "forget" }));
-  const el = section("ESP-Face", modes.el, wifi, bluetooth, status, note,
-    field("Clave local", key.id, key), connect, forget);
+  buttons.append(connect, forget);
+  const el = section("ESP-Face y sensor táctil", "Un ESP32 con sensor para mostrar Lemo y dictar, con o sin su cara en pantalla. Se aplica al momento.",
+    modes.el, wifi, bluetooth, usb, secret, note, status, buttons, wireless);
   renderMode(current);
   for (const [mode, input] of modes.inputs) {
     input.onchange = () => {
@@ -376,9 +540,10 @@ function faceSection(): HTMLElement {
   }
   for (const event of ["input","change"]) el.addEventListener(event, e => e.stopPropagation());
   el.addEventListener("keydown", e => {
-    if (e.key === "Enter" && (e.target === ip || e.target === key)) {
+    const press = e.target === ip || e.target === key ? connect : e.target === ssid || e.target === pass ? prepare : undefined;
+    if (e.key === "Enter" && press) {
       e.preventDefault();
-      connect.click();
+      press.click();
     }
   });
   new IntersectionObserver(([entry]) => {
@@ -389,9 +554,14 @@ function faceSection(): HTMLElement {
   return el;
 }
 
-function section(title: string, ...children: Node[]): HTMLElement {
+/** Tarjeta de Ajustes: título, para qué sirve (opcional) y, debajo, sus controles. */
+function section(title: string, about: string, ...children: Node[]): HTMLElement {
   const sec = make("section", "settings-section");
-  sec.append(make("h3", "section-title", title), ...children);
+  sec.setAttribute("aria-label", title);
+  const head = make("div", "section-head");
+  head.append(make("h3", "section-title", title));
+  if (about) head.append(make("p", "hint", about));
+  sec.append(head, ...children);
   return sec;
 }
 
@@ -528,6 +698,13 @@ export class SettingsPanel {
   private tab: SettingsTab = "ia";
   private readonly tabButtons = new Map<SettingsTab, HTMLButtonElement>();
   private readonly panels = new Map<SettingsTab, HTMLElement>();
+  private readonly body = make("div", "settings-body interactive");
+  /** Pestaña IA: selector «Este PC / Portátil» (solo con un portátil emparejado) y lo que muestra cada uno. */
+  private readonly aiMachine = choiceGroup<AiMachine>("lemo-ai-machine", [["pc", "Este PC"], ["host", "Portátil"]]);
+  private readonly aiPc = make("div", "settings-group");
+  private readonly aiHost = make("div", "settings-group");
+  /** Tarjetas de Dispositivos que solo tienen sentido con un portátil emparejado. */
+  private hostOnly: HTMLElement[] = [];
 
   // Proveedor y su tarjeta
   private readonly providerSelect: HTMLSelectElement;
@@ -556,10 +733,15 @@ export class SettingsPanel {
   private readonly quotaBackups = document.createElement("div");
   private readonly hostQuotaBackups = document.createElement("div");
   private readonly stepAccess = document.createElement("select");
+  private readonly paceEl = make("p", "hint");
   private readonly hostStepAccess = document.createElement("select");
   private readonly providerRouting = document.createElement("select");
   private readonly hostProviderRouting = document.createElement("select");
   private readonly hostAutoModel = document.createElement("input");
+  private readonly subagents = document.createElement("input");
+  private readonly subagentsMax = document.createElement("select");
+  /** Modelo de los subagentes con el proveedor elegido en la tarjeta. */
+  private readonly subagentModel = document.createElement("select");
   private readonly effortSelect: HTMLSelectElement;
   private readonly effortField: HTMLDivElement;
   private readonly modelEffortSelect: HTMLSelectElement;
@@ -583,24 +765,20 @@ export class SettingsPanel {
   private readonly handsInput: HTMLInputElement;
   /** Dónde actúan las manos: depende de si hay un host emparejado. */
   private readonly handsHostEl: HTMLParagraphElement;
-  /** Subgrupo "Permisos": un grupo de radios para este PC y otro para el host. */
-  private readonly handsPermsEl: HTMLDivElement;
+  /** Permisos del portátil: solo se ven con uno emparejado. */
+  private readonly handsHostPerms: HTMLDivElement;
   private readonly handsPcInputs: Map<HandsApprovalPc, HTMLInputElement>;
   private readonly handsHostInputs: Map<HandsApprovalHost, HTMLInputElement>;
-  private readonly handsPcTitle: HTMLElement;
-  private readonly handsHostTitle: HTMLElement;
   private readonly handsPcWarn: HTMLElement;
   private readonly handsHostWarn: HTMLElement;
   /** Pantalla por defecto: la del host emparejado o la de este PC. */
   private readonly screenHostInput: HTMLInputElement;
   private readonly screenPcInput: HTMLInputElement;
-  private readonly screenHostRow: HTMLLabelElement;
+  private readonly screenGroup: HTMLDivElement;
   private readonly screenHostLabel: HTMLSpanElement;
-  private readonly screenUnpairedHint: HTMLElement;
-  // Escritorio remoto (dentro de Pantalla)
-  private readonly vncBlock: HTMLDivElement;
+  // Escritorio remoto (Dispositivos)
+  private readonly vncBlock: HTMLElement;
   private readonly vncPathEl: HTMLParagraphElement;
-  private readonly vncHintEl: HTMLParagraphElement;
   private readonly vncPickBtn: HTMLButtonElement;
   private readonly vncDownloadBtn: HTMLButtonElement;
   private readonly vncOpenBtn: HTMLButtonElement;
@@ -625,6 +803,8 @@ export class SettingsPanel {
   private readonly voiceInput: HTMLInputElement;
   private readonly voiceControls: HTMLDivElement;
   private readonly voiceNameSelect: HTMLSelectElement;
+  private readonly voicePreviewMsg = make("span", "save-status error");
+  private readonly localVoices: LocalVoicesPanel;
   private readonly voiceRateInput: HTMLInputElement;
   private readonly voiceRateValue: HTMLSpanElement;
   private readonly voicePitchInput: HTMLInputElement;
@@ -649,6 +829,10 @@ export class SettingsPanel {
   private readonly memoryCountEl: HTMLSpanElement;
   private readonly memoryClearBtn: HTMLButtonElement;
   private readonly memoryListEl: HTMLDivElement;
+  private readonly memorySearch: HTMLInputElement;
+  private readonly diary = new DiaryPanel();
+  private memoryItems: readonly MemoryItem[] = [];
+  private memorySearchTimer: number | null = null;
   private readonly memoryStatusEl: HTMLElement;
   /** True tras el primer clic en "Borrar todo", mientras dura la confirmación. */
   private clearArmed = false;
@@ -657,7 +841,7 @@ export class SettingsPanel {
   // Dónde se guardan (Lemo Host)
   private readonly storageLocalInput: HTMLInputElement;
   private readonly storageHostInput: HTMLInputElement;
-  private readonly storageUnpairedHint: HTMLElement;
+  private readonly storageUnpairedHint: HTMLDivElement;
   private readonly hostUnpairedBlock: HTMLDivElement;
   private readonly hostAddressInput: HTMLInputElement;
   private readonly hostCodeInput: HTMLInputElement;
@@ -681,10 +865,10 @@ export class SettingsPanel {
   private hostClock: number | null = null;
 
   // Cerebro del host y emparejar móvil (solo con host emparejado)
-  private readonly brainSection: HTMLElement;
   private readonly brainStatusEl: HTMLParagraphElement;
   private readonly brainActions: HTMLDivElement;
   private readonly brainMsgEl: HTMLElement;
+  private readonly brainPickMsgEl = make("p", "save-status");
   /** undefined = aún no se ha pedido; null = el host no responde. */
   private brainInfo: BrainStatus | null | undefined = undefined;
   /** Esperando al navegador (inicio de sesión con ChatGPT para el cerebro). */
@@ -711,7 +895,6 @@ export class SettingsPanel {
   private readonly brainCatalogFailed = new Set<string>();
   /** El usuario tocó la elección del portátil y aún no la aplicó: no pisarla al refrescar. */
   private brainPickDirty = false;
-  private readonly phoneSection: HTMLElement;
   private readonly phoneBtn: HTMLButtonElement;
   private readonly phoneBody: HTMLDivElement;
   private readonly phoneMsgEl: HTMLElement;
@@ -740,18 +923,17 @@ export class SettingsPanel {
     this.el.hidden = true;
 
     const header = make("div", "settings-header");
-    const back = make("button", "link-btn interactive", "← Volver");
-    back.type = "button";
-    back.setAttribute("aria-label", "Volver al chat");
-    back.addEventListener("click", () => this.hooks.onClose());
-    header.append(back, make("span", "settings-title", "Ajustes"));
+    header.append(backButton("Volver al chat", () => this.hooks.onClose()), make("span", "settings-title", "Ajustes"));
 
     // Pestañas: la barra queda fija arriba; solo se desplaza el panel activo.
     const tabBar = make("div", "settings-tabs interactive");
     tabBar.setAttribute("role", "tablist");
     tabBar.setAttribute("aria-label", "Secciones de ajustes");
     for (const t of SETTINGS_TABS) {
-      const btn = make("button", "settings-tab interactive", t.label);
+      const btn = make("button", "settings-tab interactive");
+      btn.append(iconEl(TAB_ICONS[t.id]), make("span", "settings-tab-label", t.label));
+      btn.title = t.label;
+      btn.setAttribute("aria-label", t.label);
       btn.type = "button";
       btn.id = `lemo-tab-${t.id}`;
       btn.setAttribute("role", "tab");
@@ -770,7 +952,6 @@ export class SettingsPanel {
     // Cualquier edición de un control del formulario deja cambios pendientes.
     form.addEventListener("input", (e) => this.onFormEdit(e));
     form.addEventListener("change", (e) => this.onFormEdit(e));
-    const body = make("div", "settings-body interactive");
 
     // Proveedor
     this.providerSelect = document.createElement("select");
@@ -830,19 +1011,15 @@ export class SettingsPanel {
     // Visión
     this.visionInput = document.createElement("input");
     this.visionInput.id = "lemo-vision";
-    const visionCheck = checkbox(this.visionInput, "Puede ver la pantalla");
-    const visionHelp = make(
-      "p",
-      "hint",
-      "Actívalo solo si el modelo acepta imágenes; si no, Lemo solo conversará.",
-    );
     this.visionField = make("div", "field");
-    this.visionField.append(visionCheck, visionHelp);
+    this.visionField.append(
+      toggleRow(this.visionInput, "Puede ver la pantalla", "Actívalo solo si el modelo acepta imágenes; si no, Lemo solo conversará."),
+    );
 
     // Esfuerzo
     for (const [panel,id] of [[this.quotaBackups,"pc-backups"],[this.hostQuotaBackups,"host-backups"]] as const) {
       panel.id = id;
-      panel.append(make("p","hint","Si se agota la cuota, continúa en el orden elegido. Cada respaldo puede recibir historial, memoria, adjuntos, capturas y resultados de herramientas y cobrar por uso. Este permiso es independiente de la delegación. Sin selección no hay cambio."));
+      panel.className = "quota-backups";
       this.renderBackups(panel,[]);
     }
     for (const [access,toggle,id] of [
@@ -855,6 +1032,9 @@ export class SettingsPanel {
       access.add(new Option("También los demás proveedores permitidos","all"));
       toggle.addEventListener("change", () => { access.disabled = !toggle.checked; });
     }
+    this.subagentsMax.id = "lemo-subagents-max";
+    for (let n = SUBAGENTS_LIMITS.min; n <= SUBAGENTS_LIMITS.max; n++) this.subagentsMax.add(new Option(String(n), String(n)));
+    this.subagentModel.id = "lemo-subagent-model";
     for (const [select,toggle,id] of [
       [this.providerRouting,this.autoModel,"pc-routing"],
       [this.hostProviderRouting,this.hostAutoModel,"host-routing"],
@@ -881,58 +1061,47 @@ export class SettingsPanel {
     // General
     this.startupInput = document.createElement("input");
     this.startupInput.id = "lemo-startup";
-    const startupRow = checkbox(this.startupInput, "Iniciar Lemo al iniciar Windows");
-    startupRow.classList.add("interactive");
     this.startupStatusEl = make("p", "save-status");
     this.startupStatusEl.setAttribute("aria-live", "polite");
     this.startupInput.addEventListener("change", () => void this.applyStartAtLogin(this.startupInput.checked));
+    this.idleInput = textInput("lemo-idle", "number");
+    this.idleInput.min = "0";
+    this.idleInput.max = "1440";
+    this.idleInput.step = "1";
+    const idleField = field("Esconderse solo tras (minutos, 0 = nunca)", this.idleInput.id, this.idleInput);
+    idleField.classList.add("setting-group");
     const startupSection = section(
-      "Inicio",
-      startupRow,
-      make("p", "hint", "Arranca escondido: llámalo con el atajo o desde el icono de la bandeja."),
+      "Arranque y reposo",
+      "",
+      toggleRow(this.startupInput, "Iniciar Lemo al iniciar Windows", "Arranca escondido: llámalo con el atajo o desde el icono de la bandeja. Se aplica al momento."),
       this.startupStatusEl,
+      idleField,
     );
 
     // Avisos del portátil como notificaciones de Windows (además de en el móvil).
     this.hostAlertsInput = document.createElement("input");
     this.hostAlertsInput.id = "lemo-host-alerts";
-    const hostAlertsRow = checkbox(this.hostAlertsInput, "Avisarme en Windows de lo que pasa en el portátil");
+    this.hostTasksInput = document.createElement("input");
+    this.hostTasksInput.id = "lemo-host-tasks";
     const alertsSection = section(
-      "Avisos",
-      hostAlertsRow,
-      make(
-        "p",
-        "hint",
-        "Recordatorios, resultados de tareas y cuando Lemo te pide permiso o ayuda en el portátil. " +
-          "Te llegan también al móvil; respondes en el que tengas a mano.",
+      "Avisos y encargos",
+      "Lo que el portátil puede traer a este PC.",
+      toggleRow(
+        this.hostAlertsInput,
+        "Avisarme en Windows de lo que pasa en el portátil",
+        "Recordatorios, resultados de tareas y cuando Lemo pide permiso o ayuda. Te llegan también al móvil; respondes en el que tengas a mano.",
       ),
-      (() => {
-        this.hostTasksInput = document.createElement("input");
-        this.hostTasksInput.id = "lemo-host-tasks";
-        return checkbox(this.hostTasksInput, "Aceptar encargos del portátil");
-      })(),
-      make(
-        "p",
-        "hint",
-        "Así puedes pedirle desde el móvil algo que hay que hacer en este PC: el Lemo del portátil se lo encarga a este, " +
-          "que lo hace aquí con sus herramientas y le devuelve la respuesta. Lemo abre una conversación nueva para cada encargo, " +
-          "y los permisos que pida te llegan al móvil y aquí. Solo funciona con Lemo abierto y este PC encendido.",
+      toggleRow(
+        this.hostTasksInput,
+        "Aceptar encargos del portátil",
+        "Pide desde el móvil algo que hay que hacer en este PC: se hace aquí, en una conversación nueva, y la respuesta vuelve al portátil. " +
+          "Los permisos te llegan al móvil y aquí. Solo con Lemo abierto y este PC encendido.",
       ),
     );
 
     // Visibilidad de Lemo en capturas y grabaciones de pantalla.
     this.showInCapturesInput = document.createElement("input");
     this.showInCapturesInput.id = "lemo-show-in-captures";
-    const showInCapturesRow = checkbox(this.showInCapturesInput, "Mostrar Lemo en capturas y grabaciones de pantalla");
-    const capturesSection = section(
-      "Capturas de pantalla",
-      showInCapturesRow,
-      make(
-        "p",
-        "hint",
-        "Desactivado, Lemo no sale en capturas ni grabaciones (ni las ve la IA). Actívalo si quieres capturarlo a él.",
-      ),
-    );
 
     // Tamaño del panel de chat (ancho y alto máximo). Se aplica al guardar.
     this.chatWidthInput = rangeInput("lemo-chat-width", CHAT_SIZE_LIMITS.width);
@@ -948,16 +1117,25 @@ export class SettingsPanel {
       this.chatWidthInput.value = String(DEFAULT_SETTINGS.chatWidth);
       this.chatHeightInput.value = String(DEFAULT_SETTINGS.chatHeight);
       this.renderChatSizeValues();
+      this.setDirty(true);
     });
-    const chatSizeSection = section(
-      "Tamaño del chat",
-      rangeField("Ancho", this.chatWidthInput, this.chatWidthValue),
-      rangeField("Alto", this.chatHeightInput, this.chatHeightValue),
-      chatSizeReset,
-      make(
-        "p",
-        "hint",
-        "Se aplica al guardar. Si no cabe en la pantalla, Lemo lo ajusta al espacio que hay. El alto es el máximo: con pocos mensajes el chat ocupa menos.",
+    const windowSection = section(
+      "Ventana de Lemo",
+      "",
+      group(
+        "Tamaño del chat",
+        make("p", "hint", "El alto es el máximo: con pocos mensajes ocupa menos. Si no cabe en la pantalla, Lemo lo ajusta."),
+        rangeField("Ancho", this.chatWidthInput, this.chatWidthValue),
+        rangeField("Alto", this.chatHeightInput, this.chatHeightValue),
+        chatSizeReset,
+      ),
+      group(
+        "Capturas de pantalla",
+        toggleRow(
+          this.showInCapturesInput,
+          "Mostrar Lemo en capturas y grabaciones",
+          "Apagado, Lemo no sale en ellas (tampoco en las que ve la IA). Enciéndelo si quieres capturarlo a él.",
+        ),
       ),
     );
 
@@ -969,18 +1147,19 @@ export class SettingsPanel {
     this.updateStatusEl.setAttribute("aria-live", "polite");
     const updateRow = make("div", "update-row");
     updateRow.append(this.updateTextEl, this.updateBtn);
-    const updateSection = section("Actualizaciones", updateRow, this.updateStatusEl);
+    const updateSection = section("Actualizaciones", "", updateRow, this.updateStatusEl);
     this.hotkeyInput = textInput("lemo-hotkey", "text");
     this.hotkeyInput.placeholder = "CommandOrControl+Shift+Space";
     this.stopHotkeyInput = textInput("lemo-stop-hotkey", "text");
     this.stopHotkeyInput.placeholder = "CommandOrControl+Shift+Backspace";
-    this.idleInput = textInput("lemo-idle", "number");
-    this.idleInput.min = "0";
-    this.idleInput.max = "1440";
-    this.idleInput.step = "1";
+    const hotkeySection = section(
+      "Atajos de teclado",
+      "Funcionan en cualquier programa, también con Lemo escondido.",
+      field("Mostrar o esconder a Lemo", this.hotkeyInput.id, this.hotkeyInput),
+      field("Detener lo que esté haciendo", this.stopHotkeyInput.id, this.stopHotkeyInput),
+    );
     this.approvalInput = document.createElement("input");
     this.approvalInput.id = "lemo-approval";
-    const approvalRow = checkbox(this.approvalInput, "Pedir permiso antes de usar mouse y teclado");
 
     // Pantalla: la que usa Lemo al empezar cada conversación (la del host o la de este PC).
     this.screenHostInput = document.createElement("input");
@@ -991,25 +1170,30 @@ export class SettingsPanel {
     this.screenPcInput.type = "radio";
     this.screenPcInput.name = "lemo-screen-default";
     this.screenPcInput.id = "lemo-screen-pc";
-    this.screenHostLabel = make("span", "", "La del host");
-    this.screenHostRow = make("label", "check");
-    this.screenHostRow.append(this.screenHostInput, this.screenHostLabel);
+    this.screenHostLabel = make("span", "", "La del portátil");
+    const screenHostRow = make("label", "check");
+    screenHostRow.append(this.screenHostInput, this.screenHostLabel);
     const screenHostHint = make(
       "p",
       "hint screen-hint",
-      "Lemo usa el ratón y el teclado del portátil; en tu PC solo si se lo pides.",
+      "Lemo usa el mouse y el teclado del portátil; los de este PC, solo si se lo pides.",
     );
-    this.screenUnpairedHint = make("p", "hint screen-hint", "Empareja un host para usar su pantalla.");
     const screenPcRow = make("label", "check");
     screenPcRow.append(this.screenPcInput, make("span", "", "La de este PC"));
     const screenChoices = make("div", "hands-choices");
     screenChoices.setAttribute("role", "radiogroup");
-    screenChoices.append(this.screenHostRow, screenHostHint, this.screenUnpairedHint, screenPcRow);
-    const screenNote = make("p", "hint", "Para activarla en el host: lemo-host screen on");
+    screenChoices.append(screenHostRow, screenHostHint, screenPcRow);
+    const screenNote = make("p", "hint", "Para activar la del portátil, ejecuta en él: lemo-host screen on");
+    this.screenGroup = group("Pantalla que usa al empezar", screenChoices, screenNote);
+    const screenSection = section(
+      "Pantalla, mouse y teclado",
+      "Cómo maneja Lemo los programas por ti.",
+      toggleRow(this.approvalInput, "Pedir permiso antes de usar mouse y teclado"),
+      this.screenGroup,
+    );
 
-    // Escritorio remoto: abre TigerVNC en este PC contra el escritorio del host (sub-bloque de Pantalla).
+    // Escritorio remoto: abre TigerVNC en este PC contra el escritorio del portátil.
     this.vncPathEl = make("p", "vnc-path");
-    this.vncHintEl = make("p", "hint", "Empareja un Lemo Host para usar su escritorio.");
     this.vncPickBtn = make("button", "btn interactive", "Buscar…");
     this.vncPickBtn.type = "button";
     this.vncPickBtn.addEventListener("click", () => void this.pickVncViewer());
@@ -1023,27 +1207,17 @@ export class SettingsPanel {
     this.vncStatusEl.setAttribute("aria-live", "polite");
     const vncActions = make("div", "auth-actions");
     vncActions.append(this.vncPickBtn, this.vncDownloadBtn, this.vncOpenBtn);
-    this.vncBlock = block([
-      make("p", "field-label", "Escritorio remoto"),
-      make("p", "hint", "Abre el escritorio del portátil en TigerVNC (la contraseña VNC la pides tú en TigerVNC)."),
+    this.vncBlock = section(
+      "Escritorio remoto",
+      "Abre el escritorio del portátil en TigerVNC para manejarlo tú. La contraseña VNC se escribe allí.",
       this.vncPathEl,
-      this.vncHintEl,
       vncActions,
       this.vncStatusEl,
-    ]);
-    this.vncBlock.classList.add("vnc-block");
-
-    const screenSection = section("Pantalla", screenChoices, screenNote, this.vncBlock);
+    );
 
     this.handsInput = document.createElement("input");
     this.handsInput.id = "lemo-hands";
-    const handsRow = checkbox(this.handsInput, "Archivos y comandos");
-    const handsNote = make(
-      "p",
-      "hint",
-      "Lemo puede leer y escribir archivos y ejecutar comandos. Con un host emparejado lo hace allí; en este PC solo si se lo pides, y siempre con tu permiso.",
-    );
-    this.handsHostEl = make("p", "hint hands-host");
+    this.handsHostEl = make("p", "hint", "Lemo lo hace en el portátil; en este PC, solo si se lo pides. Para activarlo allí, ejecuta en él: lemo-host tools on");
     this.handsInput.addEventListener("change", () => this.renderHandsPerms());
     const pcChoices = choiceGroup<HandsApprovalPc>("lemo-hands-pc", [
       ["all", "Pedir permiso para todo"],
@@ -1060,50 +1234,77 @@ export class SettingsPanel {
     for (const input of [...this.handsPcInputs.values(), ...this.handsHostInputs.values()]) {
       input.addEventListener("change", () => this.renderHandsPerms());
     }
-    this.handsPcTitle = make("p", "field-label", "En este PC");
-    this.handsHostTitle = make("p", "field-label", "En el host");
     this.handsPcWarn = make("p", "warn", "Lemo actuará sin preguntarte.");
     this.handsHostWarn = make("p", "warn", "Lemo actuará sin preguntarte.");
-    this.handsPermsEl = make("div", "hands-perms");
-    this.handsPermsEl.append(
-      make("p", "hands-perms-title", "Permisos"),
-      this.handsPcTitle,
-      pcChoices.el,
-      this.handsPcWarn,
-      this.handsHostTitle,
-      hostChoices.el,
-      this.handsHostWarn,
+    this.handsHostPerms = group("Permiso en el portátil", hostChoices.el, this.handsHostWarn);
+    const handsSection = section(
+      "Archivos y comandos",
+      "",
+      toggleRow(this.handsInput, "Leer y escribir archivos y ejecutar comandos"),
+      depends(
+        this.handsHostEl,
+        group("Permiso en este PC", pcChoices.el, this.handsPcWarn),
+        this.handsHostPerms,
+      ),
     );
     this.historyInput = document.createElement("input");
     this.historyInput.id = "lemo-history";
-    const historyRow = checkbox(this.historyInput, "Guardar el historial de conversaciones");
-    const historyNote = make(
-      "p",
-      "hint",
-      "Se guardan cifradas, solo el texto (nunca capturas de pantalla), donde elijas arriba en «Dónde se guardan». Las ves con el botón ☰ del chat. Si lo desactivas, no se guardan en ningún sitio: al empezar otra conversación, la anterior se pierde.",
+    const historySection = section(
+      "Conversaciones",
+      "Las ves con el botón ☰ del chat.",
+      toggleRow(
+        this.historyInput,
+        "Guardar el historial",
+        "Se guarda cifrado y solo el texto, nunca las capturas de pantalla. Apagado, al empezar otra conversación la anterior se pierde.",
+      ),
     );
 
-    const aiPanel = this.panel(
-      "ia",
-      field("Proveedor", this.providerSelect.id, this.providerSelect),
-      this.card,
-      checkbox(this.autoModel, "Elegir modelo y razonamiento según la tarea en este PC"),
-      field("Proveedores automáticos", this.providerRouting.id, this.providerRouting),
-      field("Respaldos por cuota del PC", this.quotaBackups.id, this.quotaBackups),
-      field("Archivos, capturas y controles del escritorio", this.stepAccess.id, this.stepAccess),
-      make("p", "hint", "Otros proveedores pueden recibir consultas breves y fragmentos. Si los autorizas también para archivos y escritorio, pueden recibir contenido privado visible en pantalla o en archivos. El principal controla los permisos y verifica cada acción."),
+    // IA: las mismas tarjetas para este PC y para el portátil, una cosa a la vez.
+    this.aiMachine.el.classList.add("segmented");
+    this.aiMachine.el.setAttribute("aria-label", "IA de qué equipo");
+    for (const [machine, input] of this.aiMachine.inputs) {
+      input.addEventListener("change", (e) => {
+        // Solo cambia lo que se ve: no es un ajuste pendiente de guardar.
+        e.stopPropagation();
+        this.showAi(machine);
+      });
+      input.addEventListener("input", (e) => e.stopPropagation());
+    }
+    this.aiPc.append(
+      section(
+        "Modelo principal",
+        "Con él responde Lemo en este PC.",
+        field("Proveedor", this.providerSelect.id, this.providerSelect),
+        this.card,
+      ),
+      section(
+        "Elección automática",
+        "",
+        toggleRow(this.autoModel, "Elegir modelo y razonamiento según la tarea", "El modelo principal controla los permisos y verifica cada acción. En los pasos de pantalla que van bien piensa menos, y a fondo si algo falla."),
+        this.paceEl,
+        depends(
+          field("Proveedores que puede usar", this.providerRouting.id, this.providerRouting),
+          field("Para archivos, capturas y controles del escritorio", this.stepAccess.id, this.stepAccess),
+          make("p", "hint", "Los demás proveedores pueden recibir consultas breves y fragmentos. Si también los autorizas para archivos y escritorio, pueden recibir contenido privado visible en pantalla o en archivos."),
+        ),
+      ),
+      section(
+        "Subagentes",
+        "",
+        toggleRow(this.subagents, "Usar subagentes", "Pídele a Lemo que despliegue subagentes y repartirá el trabajo entre varios a la vez. También los usa por su cuenta si hay partes largas e independientes. Tienen los mismos permisos que Lemo, pero no controlan la pantalla. Cada uno gasta tokens aparte. Vale también para el portátil."),
+        depends(
+          field("Cuántos a la vez", this.subagentsMax.id, this.subagentsMax),
+          field("Modelo predeterminado", this.subagentModel.id, this.subagentModel,
+            make("p", "hint", "Uno más barato gasta menos, pero puede equivocarse más. Se guarda por proveedor. En el chat puedes pedir otro para un encargo, y también su razonamiento: «despliega 2 subagentes con Haiku y razonamiento alto».")),
+        ),
+      ),
+      section("Respaldo si se agota la cuota", QUOTA_NOTE, this.quotaBackups),
     );
+    const aiPanel = this.panel("ia", this.aiMachine.el, this.aiPc, this.aiHost);
 
     // Memoria
     this.memoryInput = document.createElement("input");
     this.memoryInput.id = "lemo-memory";
-    const memoryRow = checkbox(this.memoryInput, "Recordar cosas sobre mí entre conversaciones");
-    const memoryNote = make(
-      "p",
-      "hint",
-      "Lemo guarda aquí lo que le cuentas de ti para tenerlo en cuenta en próximas conversaciones. " +
-        "Se guarda cifrado en este equipo. Los cambios se aplican a partir de la próxima conversación.",
-    );
     this.memoryCountEl = make("span", "memory-count", "Recuerdos (0)");
     this.memoryClearBtn = make("button", "link-btn danger memory-clear interactive", "Borrar todo");
     this.memoryClearBtn.type = "button";
@@ -1111,15 +1312,36 @@ export class SettingsPanel {
     this.memoryClearBtn.addEventListener("click", () => this.onClearClick());
     const memoryHeader = make("div", "memory-header");
     memoryHeader.append(this.memoryCountEl, this.memoryClearBtn);
+    this.memorySearch = document.createElement("input");
+    this.memorySearch.type = "text";
+    this.memorySearch.className = "memory-search interactive";
+    this.memorySearch.autocomplete = "off";
+    this.memorySearch.spellcheck = false;
+    this.memorySearch.placeholder = "Buscar, aunque sea con otras palabras";
+    this.memorySearch.setAttribute("aria-label", "Buscar en los recuerdos");
+    this.memorySearch.hidden = true;
+    // Buscar no es un ajuste: no debe dejar el formulario como pendiente de guardar.
+    for (const type of ["input", "change"]) this.memorySearch.addEventListener(type, (e) => e.stopPropagation());
+    this.memorySearch.addEventListener("input", () => this.onMemorySearch());
     this.memoryListEl = make("div", "memory-list");
     this.memoryStatusEl = make("p", "save-status");
     this.memoryStatusEl.setAttribute("aria-live", "polite");
+    const memorySection = section(
+      "Recuerdos",
+      "Lo que Lemo sabe de ti. Se guarda cifrado. En su conversación, la primera de la lista, también apunta solo lo que le cuentas antes de resumirla, y te avisa para que puedas deshacerlo.",
+      toggleRow(this.memoryInput, "Recordar cosas sobre mí", "Las tiene en cuenta a partir de la próxima conversación."),
+      group(memoryHeader, this.memorySearch, this.memoryListEl, this.memoryStatusEl),
+    );
+    const diarySection = section(
+      "Diario",
+      "Hasta tres líneas por día de la conversación de Lemo y de la de cada bot: qué se hizo, qué se decidió y qué quedó pendiente. Se escriben al día siguiente y se tienen presentes las de los últimos siete días con conversación. Necesita los recuerdos y el historial activados.",
+      this.diary.el,
+    );
 
     // Internet
     this.webSearchInput = document.createElement("input");
     this.webSearchInput.id = "lemo-web-search";
     this.webSearchInput.addEventListener("change", () => this.renderInternet());
-    const webSearchRow = checkbox(this.webSearchInput, "Permitir que Lemo busque en internet");
     this.webSearchHintEl = make("p", "hint");
     this.webSearchWarnEl = make("p", "warn");
     this.searchKeyInput = textInput("lemo-search-key", "password");
@@ -1132,15 +1354,16 @@ export class SettingsPanel {
     ]);
     this.searchStatusEl = make("p", "save-status");
     this.searchStatusEl.setAttribute("aria-live", "polite");
-    const internetPanel = this.panel(
-      "internet",
-      webSearchRow,
+    const internetSection = section(
+      "Internet",
+      "",
+      toggleRow(this.webSearchInput, "Buscar en internet", "Se aplica desde la próxima conversación."),
       this.webSearchHintEl,
       this.webSearchWarnEl,
       this.searchKeyBlock,
       this.searchStatusEl,
-      make("p", "hint", "Se aplica desde la próxima conversación."),
     );
+    const permissionsPanel = this.panel("permissions", screenSection, handsSection, internetSection);
 
     // Dónde se guardan: radio (el "host" exige un host emparejado) y bloque de emparejamiento o de estado.
     this.storageLocalInput = document.createElement("input");
@@ -1154,11 +1377,14 @@ export class SettingsPanel {
       storageCard(this.storageLocalInput, "En este PC", "Conversaciones y recuerdos se guardan solo aquí."),
       storageCard(
         this.storageHostInput,
-        "En el host",
-        "Se guardan en tu Lemo Host y aquí queda una copia; si el host no responde, sigo trabajando con la copia y sincronizo al volver.",
+        "En el portátil",
+        "Aquí queda una copia: si el portátil no responde, Lemo sigue con ella y sincroniza al volver.",
       ),
     );
-    this.storageUnpairedHint = make("p", "hint", "Primero empareja un host.");
+    this.storageUnpairedHint = block([
+      make("p", "hint", "Para guardarlas en el portátil, empareja primero Lemo Host."),
+      this.actionButton("Emparejar el portátil", "btn", false, () => this.selectTab("devices", false)),
+    ]);
 
     this.hostAddressInput = textInput("lemo-host-address", "text");
     this.hostAddressInput.placeholder = "192.168.1.176";
@@ -1179,15 +1405,15 @@ export class SettingsPanel {
     const pairHelp = make(
       "p",
       "hint",
-      "En el equipo host ejecuta «lemo-host pair» y copia aquí el código y una de las direcciones que muestra.",
+      "En el portátil ejecuta «lemo-host pair» y copia aquí el código y una de las direcciones que muestra.",
     );
     this.hostPairError = make("p", "save-status");
     this.hostPairError.setAttribute("aria-live", "polite");
     this.hostUnpairedBlock = block([
-      field("Dirección del host", this.hostAddressInput.id, this.hostAddressInput, addressHint),
+      pairHelp,
+      field("Dirección del portátil", this.hostAddressInput.id, this.hostAddressInput, addressHint),
       field("Código", this.hostCodeInput.id, this.hostCodeInput),
       pairRow,
-      pairHelp,
       this.hostPairError,
     ]);
 
@@ -1201,7 +1427,7 @@ export class SettingsPanel {
     this.hostSyncBtn = make("button", "btn interactive", "Sincronizar ahora");
     this.hostSyncBtn.type = "button";
     this.hostSyncBtn.addEventListener("click", () => void this.syncNow());
-    this.hostForgetBtn = make("button", "link-btn danger interactive", "Olvidar host");
+    this.hostForgetBtn = make("button", "link-btn danger interactive", "Olvidar portátil");
     this.hostForgetBtn.type = "button";
     this.hostForgetBtn.addEventListener("click", () => this.onForgetClick());
     const hostActions = make("div", "auth-actions");
@@ -1212,18 +1438,24 @@ export class SettingsPanel {
 
     const storageSection = section(
       "Dónde se guardan",
+      "Tus recuerdos y conversaciones.",
       storageOptions,
       this.storageUnpairedHint,
+    );
+    const hostSection = section(
+      "Portátil",
+      "Con Lemo Host, el portátil trabaja aunque este PC esté apagado: guarda tus conversaciones, hace las tareas programadas y atiende al móvil.",
       this.hostUnpairedBlock,
       this.hostPairedBlock,
     );
 
-    // Cerebro del host y móvil: solo con host emparejado (renderHost oculta estas secciones).
+    // IA del portátil y móvil: solo con portátil emparejado (renderHost oculta estas secciones).
     this.brainStatusEl = make("p", "auth-line brain-status");
     this.brainStatusEl.setAttribute("role", "status");
     this.brainActions = make("div", "auth-actions brain-connections");
     this.brainMsgEl = make("p", "save-status");
     this.brainMsgEl.setAttribute("aria-live", "polite");
+    this.brainPickMsgEl.setAttribute("aria-live", "polite");
     this.brainPickProvider = document.createElement("select");
     this.brainPickProvider.id = "lemo-brain-provider";
     this.brainPickProvider.className = "interactive";
@@ -1249,61 +1481,58 @@ export class SettingsPanel {
     pickActions.append(this.brainPickApply, this.brainPickReset);
     this.brainPickNote = make("p", "hint");
     this.brainPickBlock = block([
-      field("Proveedor del portátil", this.brainPickProvider.id, this.brainPickProvider),
-      field("Modelo del portátil", this.brainPickModel.id, this.brainPickModel),
-      field("Razonamiento del portátil", this.brainPickEffort.id, this.brainPickEffort),
-      pickActions,
+      field("Proveedor", this.brainPickProvider.id, this.brainPickProvider),
+      field("Modelo", this.brainPickModel.id, this.brainPickModel),
+      field("Razonamiento", this.brainPickEffort.id, this.brainPickEffort),
       this.brainPickNote,
+      pickActions,
     ]);
-    this.brainSection = section(
-      "Cerebro en el portátil",
-      make(
-        "p",
-        "hint",
-        "Permite usar Lemo desde el móvil y que el portátil trabaje aunque tu PC esté apagado. Lo que elijas aquí es lo mismo que «IA del portátil» en el móvil.",
+    this.aiHost.append(
+      section(
+        "Modelo principal",
+        "Con él responde Lemo en el portátil y en el móvil. Es lo mismo que «IA del portátil» en la app del móvil.",
+        this.brainStatusEl,
+        this.brainPickBlock,
+        this.brainPickMsgEl,
       ),
-      this.brainStatusEl,
-      this.brainPickBlock,
-      checkbox(this.hostAutoModel, "Elegir modelo y razonamiento según la tarea en el portátil"),
-      field("Proveedores del portátil", this.hostProviderRouting.id, this.hostProviderRouting),
-      field("Respaldos por cuota del portátil", this.hostQuotaBackups.id, this.hostQuotaBackups),
-      field("Archivos, capturas y controles del portátil", this.hostStepAccess.id, this.hostStepAccess),
-      make("p", "hint", "Otras conexiones pueden procesar consultas breves y fragmentos. Si las autorizas para archivos y escritorio, también pueden recibir contenido privado. El modelo elegido arriba (o desde el móvil) coordina y verifica."),
-      make("strong", "brain-subtitle", "Conexiones del portátil"),
-      this.brainActions,
-      make("p", "hint", "El portátil y el móvil solo ven los proveedores cuya clave está guardada en el portátil. Solo se copian las claves que elijas."),
-      this.brainMsgEl,
+      section(
+        "Claves guardadas en el portátil",
+        "El portátil y el móvil solo ven estos proveedores. Solo se copian las claves que elijas.",
+        this.brainActions,
+        this.brainMsgEl,
+      ),
+      section(
+        "Elección automática",
+        "",
+        toggleRow(this.hostAutoModel, "Elegir modelo y razonamiento según la tarea", "El modelo principal del portátil coordina y verifica."),
+        depends(
+          field("Proveedores que puede usar", this.hostProviderRouting.id, this.hostProviderRouting),
+          field("Para archivos, capturas y controles del portátil", this.hostStepAccess.id, this.hostStepAccess),
+          make("p", "hint", "Los demás proveedores pueden recibir consultas breves y fragmentos. Si también los autorizas para archivos y escritorio, pueden recibir contenido privado."),
+        ),
+      ),
+      section("Respaldo si se agota la cuota", QUOTA_NOTE, this.hostQuotaBackups),
     );
-    // En la pestaña IA, junto a la elección del PC.
-    aiPanel.append(this.brainSection);
     this.phoneBtn = make("button", "btn interactive", "Emparejar un móvil");
     this.phoneBtn.type = "button";
     this.phoneBtn.addEventListener("click", () => void this.pairPhone());
     this.phoneBody = make("div", "pair-panel");
     this.phoneMsgEl = make("p", "save-status");
     this.phoneMsgEl.setAttribute("aria-live", "polite");
-    this.phoneSection = section("Móvil", this.phoneBtn, this.phoneBody, this.phoneMsgEl);
+    const phoneSection = section("Móvil", "Usa Lemo desde la app de Android, a través del portátil.", this.phoneBtn, this.phoneBody, this.phoneMsgEl);
 
-    const memoryPanel = this.panel(
-      "memory",
-      storageSection,
-      this.phoneSection,
-      memoryRow,
-      memoryNote,
-      memoryHeader,
-      this.memoryListEl,
-      this.memoryStatusEl,
-      section("Conversaciones", historyRow, historyNote),
-    );
+    const memoryPanel = this.panel("memory", memorySection, diarySection, historySection, storageSection);
+    this.hostOnly = [phoneSection, alertsSection, this.vncBlock];
+    const devicesPanel = this.panel("devices", hostSection, ...this.hostOnly, faceSection(), boardSection());
 
     // Voz: se puede probar aunque la lectura esté desactivada; con la casilla apagada se ve atenuada.
     this.voiceInput = document.createElement("input");
     this.voiceInput.id = "lemo-voice";
-    const voiceToggle = checkbox(this.voiceInput, "Leer respuestas en voz alta");
     this.voiceInput.addEventListener("change", () => this.renderVoiceDim());
 
     this.voiceNameSelect = document.createElement("select");
     this.voiceNameSelect.id = "lemo-voice-name";
+    this.voiceNameSelect.addEventListener("change", () => warmUpSpeech(this.voiceNameSelect.value));
     this.voiceRateInput = rangeInput("lemo-voice-rate", VOICE_LIMITS.rate);
     this.voiceRateValue = make("span", "range-value");
     this.voiceRateInput.addEventListener("input", () => this.renderVoiceValues());
@@ -1315,7 +1544,8 @@ export class SettingsPanel {
     this.voicePreviewBtn.type = "button";
     this.voicePreviewBtn.addEventListener("click", () => this.togglePreview());
     const previewRow = make("div", "voice-preview-row");
-    previewRow.append(this.voicePreviewBtn);
+    this.voicePreviewMsg.setAttribute("aria-live", "polite");
+    previewRow.append(this.voicePreviewBtn, this.voicePreviewMsg);
 
     this.voiceControls = make("div", "voice-controls");
     this.voiceControls.append(
@@ -1325,15 +1555,17 @@ export class SettingsPanel {
       previewRow,
     );
 
-    const voiceHint = make(
-      "p",
-      "hint",
-      "Lemo usa las voces instaladas en Windows. Puedes añadir más (de otros acentos o idiomas) en la " +
-        "configuración de voz de Windows; aparecerán aquí al volver a abrir Ajustes.",
+    const readSection = section(
+      "Lectura en voz alta",
+      "",
+      toggleRow(this.voiceInput, "Leer las respuestas", "Es el mismo ajuste que el botón del altavoz del chat."),
+      this.voiceControls,
     );
-    const openVoices = make("button", "link-btn interactive", "Añadir voces en Windows");
-    openVoices.type = "button";
-    openVoices.addEventListener("click", () => window.lemo.openVoiceSettings());
+    const windowsVoices = section(
+      "Voces de Windows",
+      "Las instaladas en Windows también salen en la lista de voces. Si añades más, aparecen al volver a abrir Ajustes.",
+      this.actionButton("Añadir voces en Windows", "btn", false, () => window.lemo.openVoiceSettings()),
+    );
     // Las voces se cargan de forma asíncrona: la lista se rehace al estar lista, sin perder la elección.
     onVoicesChanged(() => this.renderVoiceOptions(this.voiceNameSelect.value));
 
@@ -1347,26 +1579,25 @@ export class SettingsPanel {
       this.stt.gpuNote.hidden = ok;
     });
 
-    const voicePanel = this.panel("voice", voiceToggle, this.voiceControls, voiceHint, openVoices, this.stt.el);
+    this.localVoices = new LocalVoicesPanel({
+      onVoices: () => this.renderVoiceOptions(this.voiceNameSelect.value),
+      onChoose: (voiceName, test) => {
+        this.stopPreview();
+        // Si ya estaba elegido otro hablante de la misma voz, se respeta.
+        const current = this.voiceNameSelect.value;
+        if (!current.startsWith(`${voiceName}#`)) {
+          this.renderVoiceOptions(voiceName);
+          if (voiceName !== current) this.voiceNameSelect.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        if (test) this.togglePreview();
+      },
+      onRemoved: (id) => {
+        if (parseLocalVoice(this.voiceNameSelect.value)?.id === id) this.renderVoiceOptions("");
+      },
+    });
 
-    const generalPanel = this.panel(
-      "general",
-      updateSection,
-      startupSection,
-      faceSection(),
-      alertsSection,
-      capturesSection,
-      chatSizeSection,
-      field("Atajo para mostrar/esconder", this.hotkeyInput.id, this.hotkeyInput),
-      field("Atajo para detener", this.stopHotkeyInput.id, this.stopHotkeyInput),
-      field("Esconderse tras (minutos, 0 = nunca)", this.idleInput.id, this.idleInput),
-      approvalRow,
-      screenSection,
-      handsRow,
-      handsNote,
-      this.handsHostEl,
-      this.handsPermsEl,
-    );
+    const voicePanel = this.panel("voice", readSection, this.localVoices.el, windowsVoices, this.stt.el);
+    const generalPanel = this.panel("general", startupSection, hotkeySection, windowSection, updateSection);
 
     // Pie fijo: estado a la izquierda, Guardar a la derecha.
     const footer = make("div", "settings-footer");
@@ -1381,14 +1612,14 @@ export class SettingsPanel {
     footer.append(statusGroup, this.saveBtn);
 
     this.tasks = new TasksPanel({
-      goToStorage: () => this.selectTab("memory", false),
+      goToPairing: () => this.selectTab("devices", false),
       openSession: (id) => this.hooks.onOpenSession(id),
     });
     const tasksPanel = this.panel("tasks", this.tasks.el);
     this.connectors = new ConnectorsPanel();
     const connectorsPanel = this.panel("connectors", this.connectors.el);
-    body.append(aiPanel, memoryPanel, this.skillsPanel(), tasksPanel, connectorsPanel, internetPanel, voicePanel, generalPanel);
-    form.append(body, footer);
+    this.body.append(aiPanel, voicePanel, memoryPanel, permissionsPanel, generalPanel, devicesPanel, tasksPanel, this.skillsPanel(), connectorsPanel);
+    form.append(this.body, footer);
     this.el.append(header, tabBar, form);
     // Suscripción única: el bloque de Lemo Host se mantiene al día mientras Ajustes está visible.
     window.lemo.onHostStatus((s) => this.onHostStatus(s));
@@ -1413,6 +1644,11 @@ export class SettingsPanel {
     this.closeMenu();
     this.stopPreview();
     this.stopMicTest();
+    if (id !== this.tab) {
+      this.body.scrollTop = 0;
+      // «Guardado ✓» es de la pestaña en la que se guardó.
+      if (this.dirtyEl.hidden) this.setStatus("", false);
+    }
     this.tab = id;
     this.tabButtons.forEach((btn, tabId) => {
       const on = tabId === id;
@@ -1429,6 +1665,17 @@ export class SettingsPanel {
     if (id === "connectors" && !this.el.hidden) void this.connectors.show();
     else this.connectors.hide();
     if (focus) this.tabButtons.get(id)?.focus();
+  }
+
+  /** Pestaña IA: muestra la de este PC o la del portátil. Sin portátil emparejado solo hay la del PC, sin selector. */
+  private showAi(machine: AiMachine): void {
+    const paired = this.hostStatus.state !== "unpaired";
+    const host = paired && machine === "host";
+    this.closeMenu();
+    this.aiMachine.inputs.get(host ? "host" : "pc")!.checked = true;
+    this.aiMachine.el.hidden = !paired;
+    this.aiPc.hidden = host;
+    this.aiHost.hidden = !host;
   }
 
   /** Flechas izquierda/derecha (también Inicio/Fin) cambian de pestaña. */
@@ -1482,7 +1729,8 @@ export class SettingsPanel {
     } catch (err) {
       this.setStatus(`No se pudieron cargar los ajustes: ${errorText(err)}`, true);
     }
-    void this.loadMemories();
+    void loadBots().catch(() => undefined).then(() => this.loadMemories());
+    void this.diary.load();
     void this.refreshHost().then(() => this.refreshBrain());
     void this.refreshVncViewer();
     void this.refreshStartAtLogin();
@@ -1512,6 +1760,7 @@ export class SettingsPanel {
   /** Abre una pestaña concreta (p. ej. IA, desde el aviso de falta de clave de OpenAI). */
   openTab(id: SettingsTab): void {
     this.selectTab(id, false);
+    if (id === "ia") this.showAi("pc");
   }
 
   static isTab(id: string): id is SettingsTab {
@@ -1641,7 +1890,6 @@ export class SettingsPanel {
       ? "TigerVNC: buscando…"
       : found ? `TigerVNC: ${this.vncPath}` : "TigerVNC: no encontrado";
     this.vncDownloadBtn.hidden = this.vncPath !== null;
-    this.vncHintEl.hidden = paired;
     this.vncOpenBtn.disabled = !paired || this.vncBusy;
   }
 
@@ -1687,7 +1935,7 @@ export class SettingsPanel {
   // ---------- Voz ----------
 
   /**
-   * Rellena el desplegable de voces con las instaladas. `selectedName` es la voz a seleccionar;
+   * Rellena el desplegable con las voces de Lemo y las de Windows. `selectedName` es la voz a seleccionar;
    * si no está instalada se mantiene como "<nombre> (no instalada)" para no perder la elección.
    */
   private renderVoiceOptions(selectedName: string): void {
@@ -1697,6 +1945,15 @@ export class SettingsPanel {
     const others = installed.filter((v) => !isSpanishVoice(v));
 
     select.replaceChildren(new Option("Automática (español)", ""));
+    const own = this.localVoices.voices.flatMap((v) =>
+      v.speakers.map((speaker, i) => new Option(v.speakers.length > 1 ? `${v.name} · ${speaker}` : `${v.name} — ${languageName(v.lang)}`, localVoiceName(v.id, i))),
+    );
+    if (own.length > 0) {
+      const group = document.createElement("optgroup");
+      group.label = "Voces de Lemo";
+      group.append(...own);
+      select.append(group);
+    }
     const groups: ReadonlyArray<[string, SpeechSynthesisVoice[]]> = [
       ["Español", spanish],
       ["Otros idiomas", others],
@@ -1710,8 +1967,8 @@ export class SettingsPanel {
       }
       select.append(group);
     }
-    if (selectedName && !installed.some((v) => v.name === selectedName)) {
-      select.add(new Option(`${selectedName} (no instalada)`, selectedName));
+    if (selectedName && ![...select.options].some((o) => o.value === selectedName)) {
+      select.add(new Option(`${parseLocalVoice(selectedName)?.id ?? selectedName} (no instalada)`, selectedName));
     }
     select.value = selectedName;
   }
@@ -1737,6 +1994,7 @@ export class SettingsPanel {
       this.stopPreview();
       return;
     }
+    this.voicePreviewMsg.textContent = "";
     speak(VOICE_PREVIEW_TEXT, {
       voiceName: this.voiceNameSelect.value,
       rate: roundTenth(Number(this.voiceRateInput.value)),
@@ -1744,6 +2002,9 @@ export class SettingsPanel {
     }, {
       // Al terminar (o cancelarse, p. ej. por otra lectura) el botón vuelve a "Probar voz".
       onEnd: () => this.setPreviewing(false),
+      onError: (message) => {
+        this.voicePreviewMsg.textContent = message;
+      },
     });
     // isSpeaking() ya es true aquí, sin esperar al evento de inicio.
     this.setPreviewing(isSpeaking());
@@ -1902,6 +2163,16 @@ export class SettingsPanel {
 
   // ---------- Carga y render ----------
 
+  /** Tiempo por paso en pantalla de los últimos días (solo números, medidos en este PC). */
+  private async showPace(): Promise<void> {
+    const p = await window.lemo.paceSummary().catch(() => null);
+    this.paceEl.hidden = !p;
+    if (!p) return;
+    const n = (v: number) => v.toLocaleString("es", { maximumFractionDigits: 1 });
+    this.paceEl.textContent = `En pantalla, los últimos 7 días: ${n((p.think + p.act) / 1000)} s por paso ` +
+      `(${n(p.think / 1000)} s pensando y ${n(p.act / 1000)} s actuando) y ${n(p.actions)} ${p.actions === 1 ? "acción" : "acciones"} por consulta.`;
+  }
+
   private fill(s: PublicSettings): void {
     this.state = s;
     this.drafts = copyConfigs(s.providers);
@@ -1909,9 +2180,12 @@ export class SettingsPanel {
     this.providerSelect.value = s.provider;
     this.autoModel.checked = s.autoModel;
     this.hostAutoModel.checked = s.hostAutoModel;
+    this.subagents.checked = s.subagents;
+    this.subagentsMax.value = String(s.subagentsMax);
     this.renderBackups(this.quotaBackups,s.quotaBackups);
     this.renderBackups(this.hostQuotaBackups,s.hostQuotaBackups);
     this.stepAccess.value = s.stepAccess;
+    void this.showPace();
     this.hostStepAccess.value = s.hostStepAccess;
     this.stepAccess.disabled = !s.autoModel;
     this.hostStepAccess.disabled = !s.hostAutoModel;
@@ -1969,6 +2243,7 @@ export class SettingsPanel {
       this.selected === "ollama" ? "http://localhost:11434/v1" : "https://…/v1";
     this.modelInput.value = cfg.model;
     this.visionInput.checked = cfg.vision;
+    this.renderSubagentModels(cfg.subagentModel ?? "");
     this.loadModelsBtn.disabled = this.modelsLoading.has(this.selected);
     this.setModelStatus("", false);
   }
@@ -1978,11 +2253,25 @@ export class SettingsPanel {
     const info = getProvider(this.selected);
     const config = this.currentModelConfig();
     config.vision = info.id === "anthropic" || this.visionInput.checked;
+    // "" (el mismo) también se guarda: así se puede quitar uno elegido antes.
+    config.subagentModel = this.subagentModel.value;
     const effort = this.modelEffortSelect.value;
     if (!this.modelEffortField.hidden) {
       config.reasoningEffort = MODEL_EFFORTS.find((level) => level === effort) ?? "auto";
     }
     this.drafts[this.selected] = config;
+  }
+
+  /** Modelos que se pueden dar a los subagentes: los conocidos del proveedor y el que ya estuviera elegido. */
+  private renderSubagentModels(chosen = this.subagentModel.value): void {
+    const models = this.cachedModels(this.selected) ?? [];
+    const known = chosen === "" || models.some((m) => m.id === chosen);
+    this.subagentModel.replaceChildren(
+      new Option("El mismo que el principal", ""),
+      ...(known ? [] : [new Option(chosen, chosen)]),
+      ...models.map((m) => new Option(m.label || m.id, m.id)),
+    );
+    this.subagentModel.value = chosen;
   }
 
   /** Reconstruye el contenido de la tarjeta del proveedor seleccionado. */
@@ -2356,6 +2645,7 @@ export class SettingsPanel {
       this.modelCache.set(provider, { baseUrl, models });
       if (provider === this.selected) {
         this.renderEffort();
+        this.renderSubagentModels();
         this.setModelStatus(
           models.length > 0
             ? `${models.length} modelos disponibles con tu cuenta.`
@@ -2491,17 +2781,18 @@ export class SettingsPanel {
   }
 
   private skillsPanel(): HTMLElement {
-    const learning = checkbox(this.learningInput, "Aprender skills, correcciones y errores recurrentes");
     this.learningInput.id = "skill-learning";
+    const learningStatus = make("p", "save-status");
+    learningStatus.setAttribute("aria-live", "polite");
     this.learningInput.disabled = true;
     this.learningInput.onchange = async () => {
       this.learningInput.disabled = true;
       try {
         await window.lemo.setSkillLearning(this.learningInput.checked);
-        this.skillStatus.textContent = this.learningInput.checked ? "Aprendizaje activado." : "Aprendizaje desactivado. Conservas las skills existentes.";
+        learningStatus.textContent = this.learningInput.checked ? "Aprendizaje activado." : "Aprendizaje desactivado. Conservas las skills existentes.";
       } catch (e) {
         this.learningInput.checked = !this.learningInput.checked;
-        this.skillStatus.textContent = errorText(e);
+        learningStatus.textContent = errorText(e);
       } finally {
         this.learningInput.disabled = false;
       }
@@ -2555,14 +2846,18 @@ export class SettingsPanel {
     const buttons = make("div", "skill-actions");
     buttons.append(cancel, save);
     editor.append(field("Nombre", name.id, name), field("Descripción", description.id, description),
-      checkbox(manualOnly, "Solo activar cuando escriba su nombre con $ o /"),
+      toggleRow(manualOnly, "Usarla solo cuando escriba su nombre con $ o /"),
       field("Instrucciones", body.id, body), buttons);
     actions.append(create, folder, reload);
     return this.panel("skills",
-      make("p", "hint", "Lemo elige las skills en este equipo según la tarea, el nombre y la descripción. Solo envía las instrucciones elegidas. Escribe $nombre para elegir tú o «sin skills» para omitirlas."),
-      learning, make("p", "hint", "Guarda procedimientos, preferencias reconocidas y recuentos de errores en este equipo. Escribe «no aprendas» para excluir una tarea."),
-      actions, editor, this.skillStatus, this.skillList,
-      make("p", "hint", "Para importar o editar, abre la carpeta y usa nombre/SKILL.md. Añade solo guías de confianza y sin secretos. El portátil usa su propia carpeta."));
+      section("Tus skills",
+        "Lemo elige las que sirven para cada tarea y solo envía esas instrucciones. Escribe $nombre para elegir tú o «sin skills» para no usarlas.",
+        actions, editor, this.skillStatus, this.skillList,
+        make("p", "hint", "Para importar o editar, abre la carpeta y usa nombre/SKILL.md. Añade solo guías de confianza y sin secretos. El portátil usa su propia carpeta.")),
+      section("Aprendizaje", "",
+        toggleRow(this.learningInput, "Aprender de las tareas",
+          "Guarda en este equipo procedimientos, preferencias reconocidas y recuentos de errores. Escribe «no aprendas» para excluir una tarea."),
+        learningStatus));
   }
 
   private async refreshSkills(): Promise<void> {
@@ -2614,21 +2909,67 @@ export class SettingsPanel {
 
   /** Muestra los recuerdos del más reciente al más antiguo (la lista llega del más antiguo). */
   private renderMemories(items: readonly MemoryItem[]): void {
-    const newestFirst = [...items].reverse();
+    this.memoryItems = items;
+    this.memorySearch.hidden = items.length < MEMORY_SEARCH_FROM;
+    if (this.memorySearch.hidden) this.memorySearch.value = "";
     this.memoryCountEl.textContent = `Recuerdos (${items.length})`;
     this.memoryClearBtn.hidden = items.length === 0;
     if (items.length === 0) this.disarmClear();
 
-    const rows: Node[] =
-      newestFirst.length === 0
-        ? [make("p", "hint memory-empty", "Aún no recuerdo nada sobre ti.")]
-        : newestFirst.map((item) => this.memoryRow(item));
-    this.memoryListEl.replaceChildren(...rows);
+    if (this.memorySearch.value.trim() !== "") {
+      void this.searchMemories();
+      return;
+    }
+    if (items.length === 0) {
+      this.memoryListEl.replaceChildren(make("p", "hint memory-empty", "Aún no recuerdo nada sobre ti."));
+      return;
+    }
+    // Lo general primero y luego cada proyecto; dentro, lo más reciente arriba.
+    const groups = new Map<string, { name: string | null; rows: HTMLElement[] }>([["", { name: null, rows: [] }]]);
+    for (const item of [...items].reverse()) {
+      const { project, text } = splitProject(item.text);
+      const key = project ? projectKey(project) : "";
+      const entry = groups.get(key) ?? { name: project, rows: [] };
+      entry.name = project;
+      entry.rows.push(this.memoryRow(item, text));
+      groups.set(key, entry);
+    }
+    this.memoryListEl.replaceChildren(
+      ...[...groups.values()].flatMap(({ name, rows }) => (name ? [make("p", "memory-project", placeName(name)), ...rows] : rows)),
+    );
   }
 
-  private memoryRow(item: MemoryItem): HTMLDivElement {
+  private onMemorySearch(): void {
+    if (this.memorySearchTimer !== null) window.clearTimeout(this.memorySearchTimer);
+    this.memorySearchTimer = window.setTimeout(() => {
+      this.memorySearchTimer = null;
+      this.renderMemories(this.memoryItems);
+    }, 180);
+  }
+
+  /** Del más parecido al menos, con el proyecto delante de cada uno. */
+  private async searchMemories(): Promise<void> {
+    const query = this.memorySearch.value.trim();
+    try {
+      const found = await window.lemo.searchMemories(query);
+      if (query !== this.memorySearch.value.trim()) return;
+      this.memoryListEl.replaceChildren(
+        ...(found.length === 0
+          ? [make("p", "hint memory-empty", "No recuerdo nada parecido.")]
+          : found.map((item) => {
+              const { project, text } = splitProject(item.text);
+              return this.memoryRow(item, text, project);
+            })),
+      );
+    } catch (err) {
+      this.setMemoryStatus(`No se pudo buscar: ${errorText(err)}`, true);
+    }
+  }
+
+  private memoryRow(item: MemoryItem, words: string, project: string | null = null): HTMLDivElement {
     const row = make("div", "memory-row");
-    const text = make("p", "memory-text", item.text);
+    const text = make("p", "memory-text", words);
+    if (project) text.prepend(make("span", "memory-tag", placeName(project)), " ");
     const forget = make("button", "memory-forget interactive", "×");
     forget.type = "button";
     forget.title = "Olvidar este recuerdo";
@@ -2799,28 +3140,24 @@ export class SettingsPanel {
     if (this.state) this.state = { ...this.state, storageTarget: target };
   }
 
-  /** Línea bajo "Archivos y comandos" y nombre del host en "Permisos", según haya host emparejado. */
+  /** Lo que "Archivos y comandos" dice del portátil, según haya uno emparejado. */
   private renderHandsHost(): void {
     const s = this.hostStatus;
     const paired = s.state !== "unpaired";
-    const name = s.hostName || s.address || "tu host";
-    this.handsHostEl.textContent = paired
-      ? `Actúa en ${name} por defecto. Para activar sus manos, en el host: lemo-host tools on`
-      : "Sin host: solo en este PC, con permiso cada vez.";
-    this.handsHostTitle.textContent = paired ? `En ${name}` : "En el host";
+    this.handsHostEl.hidden = !paired;
+    this.handsHostPerms.hidden = !paired;
     this.renderHandsPerms();
   }
 
   /**
-   * Subgrupo "Permisos": se atenúa sin "Archivos y comandos"; los permisos del host no aplican sin
-   * host. Avisa cuando se elige "No pedir permiso" (solo si esa parte está activa).
+   * Permisos de "Archivos y comandos": los del portátil no aplican sin uno emparejado. Avisa cuando se
+   * elige "No pedir permiso" (solo si esa parte está activa).
    */
   private renderHandsPerms(): void {
     const on = this.handsInput.checked;
     const paired = this.hostStatus.state !== "unpaired";
     for (const input of this.handsPcInputs.values()) input.disabled = !on;
     for (const input of this.handsHostInputs.values()) input.disabled = !on || !paired;
-    this.handsPermsEl.classList.toggle("is-off", !on);
     this.handsPcWarn.hidden = !(on && this.handsPcInputs.get("none")?.checked === true);
     this.handsHostWarn.hidden = !(on && paired && this.handsHostInputs.get("none")?.checked === true);
   }
@@ -2836,8 +3173,8 @@ export class SettingsPanel {
     this.storageUnpairedHint.hidden = !unpaired;
     this.hostUnpairedBlock.hidden = !unpaired;
     this.hostPairedBlock.hidden = unpaired;
-    this.brainSection.hidden = unpaired;
-    this.phoneSection.hidden = unpaired;
+    for (const el of this.hostOnly) el.hidden = unpaired;
+    this.showAi(checkedChoice<AiMachine>(this.aiMachine.inputs, "pc"));
 
     this.hostPairBtn.disabled =
       this.pairBusy || !this.hostAddressInput.value.trim() || !normalizePairCode(this.hostCodeInput.value);
@@ -2851,23 +3188,21 @@ export class SettingsPanel {
   }
 
   /**
-   * Opción "La del host" de la sección Pantalla: nombre del host y aviso si no hay host emparejado.
-   * Sin host la opción queda deshabilitada y se muestra "La de este PC".
+   * Pantalla al empezar: solo se elige con un portátil emparejado (se muestra su nombre).
+   * Sin él, Lemo usa la de este PC.
    */
   private renderScreen(): void {
     this.renderDesktop();
     const s = this.hostStatus;
     const paired = s.state !== "unpaired";
-    const name = s.hostName || s.address || "tu host";
-    this.screenHostLabel.textContent = paired ? `La del host (${name})` : "La del host";
+    this.screenHostLabel.textContent = s.hostName ? `La del portátil (${s.hostName})` : "La del portátil";
     this.screenHostInput.disabled = !paired;
-    this.screenHostRow.classList.toggle("is-off", !paired);
-    this.screenUnpairedHint.hidden = paired;
+    this.screenGroup.hidden = !paired;
     if (!paired && this.screenHostInput.checked) this.screenPcInput.checked = true;
   }
 
   private renderPaired(s: HostStatus): void {
-    const name = s.hostName || s.address || "tu host";
+    const name = s.hostName || s.address || "tu portátil";
     let text: string;
     switch (s.state) {
       case "online":
@@ -2877,13 +3212,13 @@ export class SettingsPanel {
         text = "Conectando…";
         break;
       case "paused":
-        text = `Emparejado con ${name} (no se usa: guardando solo en este PC)`;
+        text = `Emparejado con ${name}, sin usar: en Memoria elegiste guardar en este PC`;
         break;
       case "offline":
         text = `Sin conexión con ${name}: guardando en este PC`;
         break;
       default:
-        text = s.message || "Error con el host.";
+        text = s.message || "Error con el portátil.";
         break;
     }
     this.hostDot.className = `host-dot ${s.state}`;
@@ -3001,7 +3336,7 @@ export class SettingsPanel {
     if (this.forgetTimer !== null) window.clearTimeout(this.forgetTimer);
     this.forgetTimer = null;
     this.forgetArmed = false;
-    this.hostForgetBtn.textContent = "Olvidar host";
+    this.hostForgetBtn.textContent = "Olvidar portátil";
     this.hostForgetBtn.classList.remove("armed");
   }
 
@@ -3041,8 +3376,9 @@ export class SettingsPanel {
       this.brainCatalogFailed.clear();
       this.brainPickDirty = false;
       this.setBrainMsg("", false);
+      this.setBrainPickMsg("", false);
     } catch (err) {
-      this.setBrainMsg(hostErrorText(err), true);
+      this.setBrainPickMsg(hostErrorText(err), true);
     }
     this.renderBrain();
   }
@@ -3058,8 +3394,6 @@ export class SettingsPanel {
     rows.forEach((id,i) => {
       const select = document.createElement("select");
       select.setAttribute("aria-label","Respaldo " + (i+1));
-      select.style.width = "100%";
-      select.style.marginBottom = "4px";
       select.add(new Option(id ? "Quitar respaldo" : ids.length ? "Añadir respaldo…" : "Sin respaldo · elegir proveedor…",""));
       for (const p of PROVIDERS) if (p.id === id || !ids.includes(p.id))
         select.add(new Option((i+1) + ". " + p.label,p.id));
@@ -3113,7 +3447,7 @@ export class SettingsPanel {
           if (!connected.includes(id)) nodes.push(this.actionButton("Guardar clave de " + label, "btn", this.brainBusy,
             () => void this.useBrainKey(id)));
         }
-        nodes.push(make("p", "hint", "Si falta un proveedor, guarda su clave en Ajustes → IA."));
+        nodes.push(make("p", "hint", "Si falta un proveedor, guarda antes su clave en «Este PC»."));
       } else {
         const current = available.find(p => p.id === this.state?.provider);
         if (current) nodes.push(this.actionButton("Usar clave de " + current.label + " (reemplaza la conexión)", "btn",
@@ -3148,7 +3482,7 @@ export class SettingsPanel {
     if (!provider) {
       this.brainPickModel.replaceChildren();
       this.brainPickEffort.replaceChildren();
-      this.brainPickNote.textContent = "Guarda en el portátil la clave de algún proveedor (abajo) para elegirlo.";
+      this.brainPickNote.textContent = "Guarda en el portátil la clave de algún proveedor (en la tarjeta de abajo) para elegirlo.";
       this.setBrainPickDisabled(true);
       return;
     }
@@ -3215,14 +3549,14 @@ export class SettingsPanel {
     const model = this.brainPickModel.value;
     if (this.brainBusy || !provider || !model) return;
     this.brainBusy = true;
-    this.setBrainMsg("", false);
+    this.setBrainPickMsg("", false);
     this.renderBrain();
     try {
       this.brainInfo = await window.lemo.hostBrainSelect({ provider, model, effort: this.brainPickEffort.value || "auto" });
       this.brainPickDirty = false;
-      this.setBrainMsg("El portátil usará " + providerLabel(provider) + " · " + model + ".", false);
+      this.setBrainPickMsg("El portátil usará " + providerLabel(provider) + " · " + model + ".", false);
     } catch (err) {
-      this.setBrainMsg(hostErrorText(err), true);
+      this.setBrainPickMsg(hostErrorText(err), true);
     } finally {
       this.brainBusy = false;
       this.renderBrain();
@@ -3232,14 +3566,14 @@ export class SettingsPanel {
   private async resetBrainPick(): Promise<void> {
     if (this.brainBusy) return;
     this.brainBusy = true;
-    this.setBrainMsg("", false);
+    this.setBrainPickMsg("", false);
     this.renderBrain();
     try {
       this.brainInfo = await window.lemo.hostBrainSelect(null);
       this.brainPickDirty = false;
-      this.setBrainMsg("El portátil vuelve a seguir al proveedor de este PC.", false);
+      this.setBrainPickMsg("El portátil vuelve a seguir al proveedor de este PC.", false);
     } catch (err) {
-      this.setBrainMsg(hostErrorText(err), true);
+      this.setBrainPickMsg(hostErrorText(err), true);
     } finally {
       this.brainBusy = false;
       this.renderBrain();
@@ -3465,6 +3799,11 @@ export class SettingsPanel {
     this.phoneClock = null;
   }
 
+  private setBrainPickMsg(text: string, isError: boolean): void {
+    this.brainPickMsgEl.textContent = text;
+    this.brainPickMsgEl.classList.toggle("error", isError);
+  }
+
   private setBrainMsg(text: string, isError: boolean): void {
     this.brainMsgEl.textContent = text;
     this.brainMsgEl.classList.toggle("error", isError);
@@ -3510,7 +3849,7 @@ export class SettingsPanel {
       const d = this.drafts[p.id];
       const o = s.providers[p.id];
       const changed = d.model !== o.model || d.baseUrl !== o.baseUrl || d.vision !== o.vision ||
-        d.reasoningEffort !== o.reasoningEffort || d.reasoningEfforts?.join() !== o.reasoningEfforts?.join();
+        d.reasoningEffort !== o.reasoningEffort || (d.subagentModel ?? "") !== (o.subagentModel ?? "") || d.reasoningEfforts?.join() !== o.reasoningEfforts?.join();
       if (p.id === this.selected || changed) providers[p.id] = { ...d };
     }
 
@@ -3519,6 +3858,8 @@ export class SettingsPanel {
       providers,
       autoModel: this.autoModel.checked,
       hostAutoModel: this.hostAutoModel.checked,
+      subagents: this.subagents.checked,
+      subagentsMax: Number(this.subagentsMax.value),
       quotaBackups: this.backupIds(this.quotaBackups),
       hostQuotaBackups: this.backupIds(this.hostQuotaBackups),
       stepAccess: this.stepAccess.value as PublicSettings["stepAccess"],
@@ -3557,7 +3898,7 @@ export class SettingsPanel {
 
   /** Error de validación: lleva a la pestaña del control afectado y lo enfoca. */
   private failSave(text: string, tab: SettingsTab, control: HTMLElement): void {
-    this.selectTab(tab, false);
+    this.openTab(tab);
     this.setStatus(text, true);
     control.focus();
   }

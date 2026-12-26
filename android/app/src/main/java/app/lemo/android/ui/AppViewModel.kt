@@ -1,44 +1,80 @@
 package app.lemo.android.ui
 
+import app.lemo.android.data.SessionPager
 import android.app.Application
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.provider.OpenableColumns
-import android.speech.SpeechRecognizer
-import android.webkit.MimeTypeMap
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.lemo.android.data.CachedConversation
 import app.lemo.android.data.HostConfig
 import app.lemo.android.data.LemoRepository
 import app.lemo.android.data.LinkState
 import app.lemo.android.data.LiveEvent
+import app.lemo.android.data.Offline
 import app.lemo.android.data.appRepository
+import app.lemo.android.data.nextOffline
+import app.lemo.android.files.AttachmentFiles
 import app.lemo.android.files.FileDownloader
 import app.lemo.android.files.SavedFile
 import app.lemo.android.net.LemoException
+import app.lemo.android.notify.LemoNotifier
 import app.lemo.android.protocol.AgentEvent
+import app.lemo.android.protocol.ErrandView
+import app.lemo.android.LemoApp
 import app.lemo.android.service.BackgroundAlerts
+import app.lemo.android.protocol.AgentBotsResponse
+import app.lemo.android.protocol.Bot
+import app.lemo.android.protocol.BotEntry
+import app.lemo.android.protocol.MAIN_ID
+import app.lemo.android.protocol.freeBotColor
+import app.lemo.android.protocol.freeBotFace
+import app.lemo.android.protocol.Group
+import app.lemo.android.protocol.GroupEntry
+import app.lemo.android.protocol.Who
+import app.lemo.android.protocol.isBotId
+import app.lemo.android.protocol.isGroupId
+import app.lemo.android.protocol.readSpeaker
+import app.lemo.android.protocol.isThread
+import app.lemo.android.protocol.withSession
+import app.lemo.android.protocol.MAIN_TITLE
 import app.lemo.android.protocol.PAIR_CODE_LENGTH
 import app.lemo.android.protocol.PairLink
 import app.lemo.android.protocol.PendingApproval
 import app.lemo.android.protocol.PendingSecureForm
 import app.lemo.android.protocol.ScheduledTask
-import app.lemo.android.protocol.SessionDetail
 import app.lemo.android.protocol.SessionSummary
 import app.lemo.android.protocol.SharedFile
 import app.lemo.android.protocol.TasksResponse
+import app.lemo.android.protocol.SessionFileEntry
+import app.lemo.android.protocol.SessionTurn
+import app.lemo.android.protocol.dayOf
+import app.lemo.android.protocol.mainDays
+import app.lemo.android.protocol.mergeHistory
+import app.lemo.android.protocol.pendingFor
+import app.lemo.android.protocol.noticeToast
+import app.lemo.android.protocol.readNotice
+import app.lemo.android.protocol.shownRequest
+import app.lemo.android.protocol.trailTo
+import app.lemo.android.protocol.splitAttachments
 import app.lemo.android.protocol.normalizePairCode
 import app.lemo.android.protocol.parseHostAddress
 import app.lemo.android.protocol.parsePairLink
+import app.lemo.android.share.SharedContent
+import app.lemo.android.share.appendShared
 import app.lemo.android.voice.SpeakState
 import app.lemo.android.voice.Speaker
 import app.lemo.android.voice.SpeechInput
+import app.lemo.android.voice.bargeInDefault
+import app.lemo.android.voice.VoiceGate
+import app.lemo.android.voice.CallAudio
 import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -47,9 +83,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.runningFold
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -63,6 +102,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val speech = SpeechInput(application)
     private val speaker by lazy { Speaker(application) }
     private val fileHelper = FileDownloader(application)
+
+    /** Vistas previas y visor de imágenes y vídeos compartidos (la app y Lemo flotante). */
+    val media = MediaHost(application, repo, viewModelScope)
     private val prefs: SharedPreferences =
         application.getSharedPreferences("lemo_prefs", Context.MODE_PRIVATE)
 
@@ -82,10 +124,43 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Portátil de la configuración actual; si cambia, se descarta lo mostrado del anterior. */
     private var pairedHostId: String? = repo.config.value?.hostId
 
+    /** El portátil tiene la conversación principal. Se da por hecho hasta que responde que no (versión anterior). */
+    private val _hasMain = MutableStateFlow(knowsMain(pairedHostId))
+    val hasMain: StateFlow<Boolean> = _hasMain.asStateFlow()
+
+    private val _bots = MutableStateFlow<List<BotEntry>?>(null)
+
+    /** Los bots, del último con el que se habló al que más tiempo lleva. null: el portátil no los tiene (versión anterior). */
+    val bots: StateFlow<List<BotEntry>?> = _bots.asStateFlow()
+
+    private val _botForm = MutableStateFlow<Bot?>(null)
+
+    /** Ficha abierta: la de un bot, o la de uno nuevo (id vacío). */
+    val botForm: StateFlow<Bot?> = _botForm.asStateFlow()
+
+    private val _groups = MutableStateFlow<List<GroupEntry>?>(null)
+
+    /** Los grupos, en el mismo orden. null: el portátil no los tiene (versión anterior). */
+    val groups: StateFlow<List<GroupEntry>?> = _groups.asStateFlow()
+
+    private val _groupForm = MutableStateFlow<Group?>(null)
+
+    /** Ficha abierta: la de un grupo, o la de uno nuevo (id vacío). */
+    val groupForm: StateFlow<Group?> = _groupForm.asStateFlow()
+
+    /** A quién le toca en cada grupo que está contestando. */
+    private val speakers = HashMap<String, Who>()
+
+    /** Lo siguiente que se lea en voz alta es lo primero que dice alguien de un grupo: se dice antes su nombre. */
+    private var sayName = false
+
+    /** La lista de conversaciones, por páginas. */
+    private val pager = SessionPager(repo::listSessions)
+    private var refreshJob: Job? = null
     private val _sessions = MutableStateFlow(SessionsUi())
     val sessions: StateFlow<SessionsUi> = _sessions.asStateFlow()
 
-    private val _chat = MutableStateFlow(ChatUi())
+    private val _chat = MutableStateFlow(ChatUi(input = repo.drafts.get(null)))
     val chat: StateFlow<ChatUi> = _chat.asStateFlow()
 
     private val _tasks = MutableStateFlow(TasksUi())
@@ -112,12 +187,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _secureForms = MutableStateFlow<Map<String, PendingSecureForm>>(emptyMap())
     val secureForms: StateFlow<Map<String, PendingSecureForm>> = _secureForms.asStateFlow()
 
+    /** Encargos en marcha en el portátil (la franja de la principal y de los bots). */
+    private val _errands = MutableStateFlow<List<ErrandView>>(emptyList())
+    val errands: StateFlow<List<ErrandView>> = _errands.asStateFlow()
+
     private val _speakReplies = MutableStateFlow(prefs.getBoolean(KEY_SPEAK, false))
     val speakReplies: StateFlow<Boolean> = _speakReplies.asStateFlow()
 
     /** «Avisos con la app cerrada»: true/false, o null si el usuario aún no ha decidido. */
     private val _backgroundAlerts = MutableStateFlow(BackgroundAlerts.preference(application))
     val backgroundAlerts: StateFlow<Boolean?> = _backgroundAlerts.asStateFlow()
+
+    /** Lo que falta en los ajustes del móvil para que lleguen los avisos que se acaban de activar. */
+    private val _alertsHelp = MutableStateFlow<AlertsHelp?>(null)
+    val alertsHelp: StateFlow<AlertsHelp?> = _alertsHelp.asStateFlow()
+
+    fun closeAlertsHelp() {
+        _alertsHelp.value = null
+    }
 
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 8)
 
@@ -127,17 +214,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Clave de la burbuja de Lemo que se está escribiendo (null si no hay). */
     private var streamKey: Long? = null
 
+    /** Tarjeta de plan de la petición en curso: sus avisos la actualizan en vez de acumularse. */
+    private var planKey: Long? = null
+
     /** Se envió un mensaje en una conversación nueva: el primer evento con id la adopta. */
     private var sendingNew = false
     private var keySeq = 1L
+
+    /** Descargas de archivos por id: se conservan al recargar o volver a abrir la conversación. */
+    private val downloads = HashMap<String, DownloadState>()
+
+    /** Tandas de archivos compartidos que aún se están copiando. */
+    private var preparingShared = 0
+
+    /** Sin internet o sin respuesta del portátil (para el aviso dentro del chat). */
+    val offline: StateFlow<Offline> = repo.link.runningFold(Offline.NONE, ::nextOffline)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, Offline.NONE)
+
+    /** Buscador de la lista de conversaciones. */
+    val search = SessionSearch(viewModelScope, repo) { pager.state.value.items }
     private var loadJob: Job? = null
 
-    init {
-        viewModelScope.launch { repo.config.collect { onConfigChanged(it) } }
-        viewModelScope.launch { repo.events.collect { onLiveEvent(it) } }
-        if (repo.config.value != null) refreshAll()
-        viewModelScope.launch { watchStuckChat() }
-    }
+    /** Cambia cada vez que la pantalla pasa a otra conversación (para envíos que terminan tarde). */
+    private var chatEpoch = 0
+
+    /** Conversación visible cuya última recarga falló: se reintenta cuando vuelva la conexión. */
+    private var staleSessionId: String? = null
+
+    /** Adjuntos elegidos y sin enviar de las conversaciones que no están en pantalla (solo en memoria). */
+    private val heldAttachments = mutableMapOf<String, List<Attachment>>()
+
+    /** Texto que se está enviando en cada conversación ("" = nueva): no se repone como borrador. */
+    private val sendingText = mutableMapOf<String, String>()
 
     /**
      * Red de seguridad: mientras el chat abierto está en «Pensando…», cada BUSY_CHECK_MS se pregunta
@@ -146,6 +254,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun watchStuckChat() {
         while (true) {
             delay(BUSY_CHECK_MS)
+            // La recarga pudo fallar con el flujo en vivo (no habrá reconexión que la repita).
+            reloadIfStale()
             val chat = _chat.value
             if (chat.sessionId != null && chat.busy && !chat.sending && repo.isForeground && repo.config.value != null) {
                 refreshBrain()
@@ -218,7 +328,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        if (repo.config.value != null) _pendingLink.value = link else startPairLink(link)
+        if (repo.config.value == null) startPairLink(link)
+        // Tras actualizar la app, Android vuelve a entregar el enlace con el que se emparejó: ya está gastado.
+        else if (link.code != prefs.getString(KEY_USED_LINK, null)) _pendingLink.value = link
     }
 
     /** El usuario confirma emparejar de nuevo con el portátil del enlace pendiente. */
@@ -237,6 +349,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 repo.pairWithLink(link)
+                // El código es de un solo uso: ya no sirve para nada, se guarda solo para reconocerlo.
+                prefs.edit().putString(KEY_USED_LINK, link.code).apply()
                 _pairing.value = PairingUi()
             } catch (e: LemoException) {
                 if (repo.config.value == null) {
@@ -251,34 +365,43 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun onConfigChanged(config: HostConfig?) {
-        // Sin portátil no hay nada que vigilar: el servicio de avisos se para. Con uno, se arranca si está activado.
+        // Sin portátil no hay nada que vigilar: el servicio de avisos se para. Con uno, se arranca si está
+        // activado y los avisos no llegan por FCM.
         if (config == null) {
             BackgroundAlerts.stop(getApplication<Application>())
         } else if (_backgroundAlerts.value == true) {
             BackgroundAlerts.start(getApplication<Application>())
         }
-        if (config == null || config.hostId != pairedHostId) hangUpCall(null)
+        if (config == null || config.hostId != pairedHostId) {
+            hangUpCall(null)
+            media.close()
+        }
         if (config == null) {
             pairedHostId = null
+            forgetChatState()
             loadJob?.cancel()
             streamKey = null
             sendingNew = false
             speaker.stop()
             _screen.value = Screen.Pairing
-            _sessions.value = SessionsUi()
+            resetSessions()
             _chat.value = ChatUi()
+            _errands.value = emptyList()
             _approvals.value = emptyMap()
             _secureForms.value = emptyMap()
             resetTasks()
         } else if (config.hostId != pairedHostId) {
             // Emparejado con otro portátil (o el primero): se descarta todo lo del anterior.
             pairedHostId = config.hostId
+            _hasMain.value = knowsMain(config.hostId)
+            forgetChatState()
             loadJob?.cancel()
             streamKey = null
             sendingNew = false
             speaker.stop()
-            _sessions.value = SessionsUi()
+            resetSessions()
             _chat.value = ChatUi()
+            _errands.value = emptyList()
             _approvals.value = emptyMap()
             _secureForms.value = emptyMap()
             resetTasks()
@@ -290,7 +413,48 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Los borradores ya los borró el repositorio; aquí va lo que vivía en memoria. */
+    private fun forgetChatState() {
+        chatEpoch++
+        staleSessionId = null
+        search.close()
+        downloads.clear()
+        (heldAttachments.values.flatten() + _chat.value.attachments).forEach(::deleteCopy)
+        heldAttachments.clear()
+        sendingText.clear()
+    }
+
     // ---------- Lista de conversaciones ----------
+
+    /** La lista guardada sale al momento, haya o no conexión; lo del portátil la sustituye. */
+    private fun showSavedSessions() {
+        viewModelScope.launch {
+            val bots = repo.history.bots()
+            if (_bots.value == null) showBots(bots)
+            val saved = repo.history.sessions()
+            val now = _sessions.value
+            if (saved.isEmpty() || (now.loaded && now.error == null)) return@launch
+            pager.showSaved(saved)
+            _sessions.update { it.copy(pages = pager.state.value, refreshing = false, stale = true) }
+        }
+    }
+
+    private fun resetSessions() {
+        refreshJob?.cancel()
+        pager.reset()
+        _sessions.value = SessionsUi()
+        _bots.value = null
+        _botForm.value = null
+        _groups.value = null
+        _groupForm.value = null
+        speakers.clear()
+    }
+
+    /** «Tirar para refrescar». */
+    fun pullToRefresh() {
+        refreshSessions(pulled = true)
+        refreshBrain()
+    }
 
     fun refreshAll() {
         refreshSessions()
@@ -298,27 +462,47 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         refreshTasksIfShown()
     }
 
-    fun refreshSessions() {
-        _sessions.update { it.copy(refreshing = true) }
-        viewModelScope.launch {
+    /** Pide otra vez las conversaciones que se ven. `quiet`: es cosa de la app, si falla no se avisa. */
+    private fun refreshSessions(pulled: Boolean = false, quiet: Boolean = false) {
+        refreshJob?.cancel()
+        _sessions.update { it.copy(refreshing = pulled || it.refreshing || (it.pages.items.isEmpty() && (!it.loaded || it.error != null))) }
+        refreshJob = viewModelScope.launch {
             try {
-                val items = repo.listSessions().sortedByDescending { it.updatedAt }
-                _sessions.update { it.copy(items = items, refreshing = false, loaded = true, error = null) }
+                pager.refresh()
+                showBots(repo.listBots())
+                _sessions.update { it.copy(pages = pager.state.value, refreshing = false, loaded = true, error = null, stale = false) }
+                repo.prefetchHistory()
+                // ¿Se ha actualizado el portátil?
+                if (!_hasMain.value && repo.threadPage(MAIN_ID) != null) setHasMain(true)
             } catch (e: LemoException) {
                 // Si ya hay lista, el fallo se avisa sin borrarla; si no, la pantalla muestra el error.
-                if (_sessions.value.items.isNotEmpty()) toast(e.message)
-                _sessions.update { it.copy(refreshing = false, loaded = true, error = e.message) }
+                // Sin conexión ya lo dicen la cabecera y el aviso de la lista.
+                if (!quiet && _sessions.value.pages.items.isNotEmpty() && offline.value == Offline.NONE) toast(e.message)
+                _sessions.update { it.copy(refreshing = false, loaded = true, error = e.message, stale = true) }
             }
         }
     }
 
-    /** Estado del cerebro: aviso de configuración, permisos pendientes y conversaciones ocupadas. */
+    /** «Ver más»: enseña otras veinte, traídas del portátil. */
+    fun showMoreSessions() {
+        viewModelScope.launch {
+            try {
+                pager.more()
+            } catch (e: LemoException) {
+                toast("No pude traer más conversaciones. ${e.message.orEmpty()}")
+            }
+        }
+    }
+
+    /** Lo que quedó escrito y sin enviar en una conversación. */
+    fun draftOf(sessionId: String): String = repo.drafts.get(sessionId).trim()
+
     suspend fun brainModels(provider: String) = repo.brainModels(provider)
 
     suspend fun selectBrain(provider: String?, model: String, effort: String) {
         val status = repo.selectBrain(provider, model, effort)
         _sessions.update { it.copy(brain = status) }
-        _chat.update { it.copy(subtitle = subtitleFor(status.provider, status.model)) }
+        _chat.update { it.copy(subtitle = status.model) }
         toast("IA del portátil actualizada · " + status.model)
     }
 
@@ -327,13 +511,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _sessions.update { it.copy(brain = status) }
     }
 
+    /** Estado del cerebro: aviso de configuración, permisos pendientes y conversaciones ocupadas. */
     fun refreshBrain() {
         viewModelScope.launch {
             try {
                 val status = repo.brainStatus()
                 _approvals.value = status.approvals.associateBy { it.id }
                 status.secureForms?.let { forms -> _secureForms.value = forms.associateBy { it.id } }
-                _sessions.update { it.copy(brain = status) }
+                _errands.value = status.errands.orEmpty() + status.botWork.orEmpty()
+                _sessions.update { it.copy(brain = status, working = status.busy.toSet()) }
                 val chat = _chat.value
                 val open = chat.sessionId
                 if (open != null && open in status.busy) {
@@ -356,28 +542,139 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 repo.deleteSession(id)
-                _sessions.update { st -> st.copy(items = st.items.filterNot { it.id == id }) }
+                heldAttachments.remove(id)?.forEach(::deleteCopy)
+                pager.remove(id)
+                leaveDeleted(id)
             } catch (e: LemoException) {
                 toast(e.message)
             }
         }
     }
 
+    /** Desde el propio chat: ya no hay nada que enseñar en él. */
+    private fun leaveDeleted(id: String) {
+        if (_screen.value == Screen.Chat && _chat.value.sessionId == id) {
+            _chat.value.attachments.forEach(::deleteCopy)
+            _chat.update { it.copy(attachments = emptyList()) }
+            backToSessions()
+        } else {
+            refreshSessions(quiet = true)
+        }
+    }
+
+    // ---------- Bots y grupos ----------
+
+    fun botOf(sessionId: String?): Bot? = _bots.value?.find { it.bot.id == sessionId }?.bot
+
+    fun newBot() {
+        val bots = _bots.value.orEmpty().map { it.bot }
+        _botForm.value = Bot(color = freeBotColor(bots), face = freeBotFace(bots))
+    }
+
+    fun editBot(bot: Bot) {
+        _botForm.value = bot
+    }
+
+    fun closeBotForm() {
+        _botForm.value = null
+    }
+
+    fun groupOf(sessionId: String?): Group? = _groups.value?.find { it.group.id == sessionId }?.group
+
+    /** A dónde lleva «Atrás». null: a la lista. */
+    fun backLabel(sessionId: String?): String = when (sessionId) {
+        null -> "Volver a las conversaciones"
+        else -> "Volver a ${nameOf(sessionId) ?: "la conversación"}"
+    }
+
+    private fun nameOf(sessionId: String?): String? = if (sessionId == MAIN_ID) MAIN_TITLE else botOf(sessionId)?.name ?: groupOf(sessionId)?.name
+
+    fun newGroup() {
+        _groupForm.value = Group()
+    }
+
+    fun editGroup(group: Group) {
+        _groupForm.value = group
+    }
+
+    fun closeGroupForm() {
+        _groupForm.value = null
+    }
+
+    private fun showBots(response: AgentBotsResponse?) {
+        _bots.value = response?.items
+        _groups.value = response?.groups
+        val open = nameOf(_chat.value.sessionId) ?: return
+        _chat.update { it.copy(title = open) }
+    }
+
+    /** Guarda la ficha. Uno nuevo se abre para empezar a hablar con él. */
+    suspend fun saveBot(bot: Bot) {
+        val saved = repo.saveBot(bot)
+        val session = _bots.value?.find { it.bot.id == saved.id }?.session ?: SessionSummary(saved.id, saved.name, saved.createdAt, saved.createdAt)
+        val rest = _bots.value.orEmpty().filterNot { it.bot.id == saved.id }
+        showBots(AgentBotsResponse((rest + BotEntry(saved, session.copy(title = saved.name))).sortedByDescending { it.session.updatedAt }, _groups.value))
+        if (bot.id.isEmpty()) openChat(saved.id) else refreshSessions(quiet = true)
+    }
+
+    suspend fun deleteBot(id: String) {
+        repo.deleteBot(id)
+        heldAttachments.remove(id)?.forEach(::deleteCopy)
+        _bots.update { list -> list?.filterNot { it.bot.id == id } }
+        leaveDeleted(id)
+    }
+
+    /** Guarda la ficha. Uno nuevo se abre para empezar a hablar en él. */
+    suspend fun saveGroup(group: Group) {
+        val saved = repo.saveGroup(group)
+        val session = _groups.value?.find { it.group.id == saved.id }?.session ?: SessionSummary(saved.id, saved.name, saved.createdAt, saved.createdAt)
+        val rest = _groups.value.orEmpty().filterNot { it.group.id == saved.id }
+        showBots(AgentBotsResponse(_bots.value.orEmpty(), (rest + GroupEntry(saved, session.copy(title = saved.name))).sortedByDescending { it.session.updatedAt }))
+        if (group.id.isEmpty()) openChat(saved.id) else refreshSessions(quiet = true)
+    }
+
+    suspend fun deleteGroup(id: String) {
+        repo.deleteGroup(id)
+        heldAttachments.remove(id)?.forEach(::deleteCopy)
+        _groups.update { list -> list?.filterNot { it.group.id == id } }
+        leaveDeleted(id)
+    }
+
     // ---------- Conversación ----------
 
-    /** Abre una conversación guardada (sessionId) o una nueva (null). */
-    fun openChat(sessionId: String?) {
+    /** Abre una conversación nueva con `text` en la caja, sin enviarlo ni pisar lo que hubiera escrito. */
+    fun startWith(text: String) {
+        openChat(null)
+        onInputChange(appendShared(_chat.value.input, text))
+    }
+
+    /** La conversación de siempre. Con un portátil anterior, una nueva. */
+    fun openMain() = openChat(if (_hasMain.value) MAIN_ID else null)
+
+    /** Abre una conversación guardada (sessionId) o una nueva (null). `title`: el que ya se sepa. */
+    fun openChat(sessionId: String?, title: String? = null) {
+        if (sessionId != null) LemoNotifier.cancelReply(getApplication<Application>(), sessionId)
+        // Ya está en memoria (p. ej. al tocar su aviso): no se vacía, solo se pone al día.
+        if (sessionId != null && sessionId == _chat.value.sessionId && _chat.value.items.isNotEmpty()) {
+            _screen.value = Screen.Chat
+            if (!_chat.value.sending) reloadOpenChat()
+            refreshBrain()
+            return
+        }
         if (sessionId == null || sessionId != _chat.value.sessionId) hangUpCall()
+        leaveChat()
         loadJob?.cancel()
         streamKey = null
         sendingNew = false
         speaker.stop()
-        val summary: SessionSummary? = sessionId?.let { id -> _sessions.value.items.find { it.id == id } }
+        val summary: SessionSummary? = sessionId?.let { id -> pager.state.value.items.find { it.id == id } }
         val brain = _sessions.value.brain
-        _chat.value = ChatUi(
-            sessionId = sessionId,
-            title = summary?.title?.takeIf { it.isNotBlank() } ?: if (sessionId == null) NEW_TITLE else "Conversación",
-            subtitle = subtitleFor(summary?.provider ?: brain?.provider, summary?.model ?: brain?.model),
+        _chat.value = newChatUi(sessionId).copy(
+            title = (nameOf(sessionId) ?: summary?.title ?: title)?.takeIf { it.isNotBlank() } ?: when (sessionId) {
+                null -> NEW_TITLE
+                else -> "Conversación"
+            },
+            subtitle = summary?.model?.takeIf { it.isNotBlank() } ?: brain?.model.orEmpty(),
             loading = sessionId != null,
         )
         _screen.value = Screen.Chat
@@ -385,101 +682,373 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         refreshBrain()
     }
 
-    /** Lemo flotante abre el chat: si la app no tiene ninguna conversación abierta, empieza una nueva. */
+    /** La pantalla que se abre de una conversación, con lo que quedó sin enviar en ella. */
+    private fun newChatUi(sessionId: String?): ChatUi {
+        val key = sessionId.orEmpty()
+        val draft = repo.drafts.get(sessionId)
+        return ChatUi(
+            sessionId = sessionId,
+            speaker = speakers[sessionId],
+            input = if (draft.trim() == sendingText[key]) "" else draft,
+            attachments = heldAttachments[key].orEmpty(),
+            preparing = sessionId == null && preparingShared > 0,
+        )
+    }
+
+    /** Antes de cambiar de conversación: se guarda lo pendiente de la que se deja. */
+    private fun leaveChat() {
+        media.close()
+        chatEpoch++
+        staleSessionId = null
+        olderJob?.cancel()
+        mainFrom = null
+        mainChanged = false
+        val chat = _chat.value
+        // El dictado escribiría en la conversación siguiente.
+        if (chat.listening) speech.release()
+        val key = chat.sessionId.orEmpty()
+        if (chat.attachments.isEmpty()) heldAttachments.remove(key) else heldAttachments[key] = chat.attachments
+        repo.drafts.flush()
+    }
+
+    /** La conversación está a la vista (la app vuelve a primer plano o se abre Lemo flotante). */
+    fun onChatShown(floating: Boolean = false) {
+        val id = _chat.value.sessionId ?: return
+        if (floating || _screen.value == Screen.Chat) LemoNotifier.cancelReply(getApplication<Application>(), id)
+    }
+
+    /** Lemo flotante abre el chat: si la app no tiene ninguna conversación abierta, la principal. */
     fun ensureFloatingChat() {
-        if (_screen.value != Screen.Chat && config.value != null) openChat(null)
+        if (_screen.value != Screen.Chat && config.value != null) openMain()
+    }
+
+    /** «Atrás» en una conversación: a la principal o al bot desde donde se abrió; si no, a la lista. */
+    fun leaveOpenChat() {
+        val trail = _chat.value.trail
+        val back = trail.lastOrNull() ?: return backToSessions()
+        if (back == MAIN_ID) openMain() else openChat(back)
+        _chat.update { it.copy(trail = trail.dropLast(1)) }
+    }
+
+    /** Abre la conversación de un encargo, de una tarea o de un bot desde la principal o desde la de otro bot. */
+    fun openLinked(sessionId: String) {
+        val trail = trailTo(sessionId, _chat.value.sessionId, _chat.value.trail)
+        val title = _errands.value.find { it.chat == sessionId }?.title
+        openChat(sessionId, title)
+        _chat.update { it.copy(trail = trail) }
+    }
+
+    /** Detiene un encargo, o lo que un bot hace para otro, sin salir de quien lo pidió: lo que llevaba hecho llega como aviso. */
+    fun stopErrand(errand: ErrandView) {
+        viewModelScope.launch {
+            try {
+                repo.stop(errand.id)
+            } catch (e: LemoException) {
+                toast(e.message)
+            }
+        }
     }
 
     /** Vuelve a la lista. La conversación deja de recibir eventos en pantalla hasta volver a abrirla. */
     fun backToSessions() {
         hangUpCall()
+        leaveChat()
         loadJob?.cancel()
         streamKey = null
         sendingNew = false
         speaker.stop()
-        _chat.value = ChatUi()
         _screen.value = Screen.Sessions
+        // Queda como «conversación nueva» (Lemo flotante la muestra): con su borrador.
+        _chat.value = newChatUi(null)
         refreshSessions()
     }
 
     private suspend fun loadSession(id: String) {
-        try {
-            val detail = repo.getSession(id)
+        // Primero la copia del móvil: se ve al momento, con o sin conexión.
+        var shown: Pair<CachedConversation, List<ChatItem>>? = null
+        if (_chat.value.sessionId == id && _chat.value.items.isEmpty()) {
+            val saved = repo.history.read(id)
             if (_chat.value.sessionId != id) return
-            _chat.update { it.copy(loading = false, title = detail.title.ifBlank { it.title }, items = detail.toItems()) }
-        } catch (e: LemoException) {
-            if (_chat.value.sessionId != id) return
-            _chat.update { it.copy(loading = false, items = listOf(ChatItem.Error(nextKey(), e.message ?: ""))) }
+            if (saved != null && _chat.value.items.isEmpty()) {
+                showConversation(saved)
+                shown = saved to _chat.value.items
+            }
         }
-    }
-
-    private fun SessionDetail.toItems(): List<ChatItem> = buildList {
-        add(ChatItem.Note(nextKey(), "Conversación del ${formatDate(createdAt)}"))
-        for (turn in messages) {
-            if (turn.role == "user") {
-                add(ChatItem.User(nextKey(), turn.text))
+        try {
+            val conversation = repo.loadConversation(id, until = mainFrom)
+            if (_chat.value.sessionId != id) return
+            staleSessionId = null
+            // La burbuja que se estuviera escribiendo se sustituye con todo lo demás.
+            streamKey = null
+            // Sin cambios no se repinta (se perdería el sitio por el que se iba leyendo).
+            if (conversation == shown?.first && _chat.value.items === shown.second) {
+                _chat.update { it.copy(loading = false, stale = false) }
             } else {
-                add(ChatItem.Lemo(nextKey(), turn.text, streaming = false, files = emptyList()))
+                showConversation(conversation)
+            }
+        } catch (e: LemoException) {
+            if (id == MAIN_ID && e.status == 404) setHasMain(false)
+            if (_chat.value.sessionId != id) return
+            if (id == MAIN_ID && e.status == 404) return leaveMissingMain()
+            val firstFailure = staleSessionId != id
+            // 404: la borraron en otro sitio; reintentar no serviría.
+            staleSessionId = id.takeIf { e.status != 404 }
+            if (_chat.value.items.any { it is ChatItem.User || it is ChatItem.Lemo }) {
+                // Lo que ya se veía se queda; basta un aviso (sin conexión ya está el de la cabecera).
+                if (firstFailure && offline.value == Offline.NONE) toast("No pude actualizar la conversación. ${e.message.orEmpty()}")
+                _chat.update { it.copy(loading = false, stale = true) }
+            } else {
+                _chat.update { it.copy(loading = false, items = listOf(ChatItem.Error(nextKey(), e.message ?: ""))) }
             }
         }
     }
 
+    private fun showConversation(conversation: CachedConversation) {
+        val detail = conversation.detail
+        val loaded = conversation.toItems()
+        _chat.update { c ->
+            // La última respuesta conserva su clave: al recargar no se anuncia otra vez como nueva.
+            val shown = c.items.lastOrNull { it is ChatItem.Lemo } as? ChatItem.Lemo
+            val at = loaded.indexOfLast { it is ChatItem.Lemo }
+            val latest = loaded.getOrNull(at) as? ChatItem.Lemo
+            val same = shown != null && latest != null && shown.text == latest.text
+            val history = if (same) loaded.toMutableList().also { it[at] = latest!!.copy(key = shown!!.key) } else loaded
+            // Lo que se esté enviando todavía no viene en el historial.
+            val pending = if (c.sending) c.items.takeLastWhile { it is ChatItem.User } else emptyList()
+            val last = history.lastOrNull { it is ChatItem.User } as? ChatItem.User
+            c.copy(
+                loading = false,
+                stale = false,
+                // La copia guardada puede traer un nombre de antes.
+                title = nameOf(c.sessionId) ?: detail.title.ifBlank { c.title },
+                items = pending.filterNot { (it as ChatItem.User).sameAs(last) }.let { rest ->
+                    keepMemories(c.items, if (rest.isEmpty()) history else c.withToday(history) + rest)
+                },
+                older = conversation.older,
+                loadingOlder = false,
+                openedWith = if (c.items.none { it is ChatItem.Lemo }) latest?.key else c.openedWith,
+            )
+        }
+    }
+
+    /** El mismo mensaje, ya en el historial: mismo texto y mismos adjuntos (dos envíos sin texto no son el mismo). */
+    private fun ChatItem.User.sameAs(saved: ChatItem.User?): Boolean =
+        saved != null && text == saved.text && attachments.map { it.name } == saved.attachments.map { it.name }
+
+    /** Vuelve a pedir la conversación cuya recarga falló, con la conexión ya en vivo. */
+    private fun reloadIfStale() {
+        val id = staleSessionId ?: return
+        val chat = _chat.value
+        if (chat.sessionId != id || chat.sending || loadJob?.isActive == true || repo.link.value != LinkState.Live) return
+        reloadOpenChat()
+    }
+
+    // ---------- Conversaciones sin fin: la principal, los bots y los grupos ----------
+
+    private var olderJob: Job? = null
+
+    /** Primer día cargado al subir: al ponerla al día se vuelve a pedir desde ahí. */
+    private var mainFrom: String? = null
+
+    /** Cambió en otro equipo mientras Lemo trabajaba aquí: se recarga al terminar. */
+    private var mainChanged = false
+
+    private fun knowsMain(hostId: String?): Boolean = hostId == null || prefs.getString(KEY_NO_MAIN, null) != hostId
+
+    private fun setHasMain(value: Boolean) {
+        _hasMain.value = value
+        prefs.edit().putString(KEY_NO_MAIN, if (value) null else pairedHostId).apply()
+    }
+
+    /** El portátil es anterior: lo escrito pasa a una conversación nueva, detrás de la lista. */
+    private fun leaveMissingMain() {
+        val input = _chat.value.input
+        if (input.isNotBlank()) {
+            repo.drafts.set(null, appendShared(repo.drafts.get(null), input))
+            repo.drafts.set(MAIN_ID, "")
+        }
+        backToSessions()
+    }
+
+    /** Los días anteriores a lo que se ve. */
+    fun loadOlderDays() {
+        val before = _chat.value.older ?: return
+        val thread = _chat.value.sessionId ?: return
+        if (_chat.value.loadingOlder) return
+        _chat.update { it.copy(loadingOlder = true) }
+        olderJob = viewModelScope.launch {
+            try {
+                val page = repo.threadPage(thread, before)
+                val now = _chat.value
+                // Mientras tanto se cambió de conversación o se recargó.
+                if (now.sessionId != thread || now.older != before) return@launch
+                val items = page?.let { threadItems(it.messages, it.files) }.orEmpty()
+                (items.firstOrNull() as? ChatItem.Day)?.let { mainFrom = it.day }
+                // Un mensaje en cola que pasó de las 4:00 abre el mismo día al final de esta página.
+                val last = (items.lastOrNull { it is ChatItem.Day } as? ChatItem.Day)?.day
+                _chat.update { c ->
+                    val rest = if ((c.items.firstOrNull() as? ChatItem.Day)?.day == last) c.items.drop(1) else c.items
+                    c.copy(items = items + rest, older = page?.older)
+                }
+            } catch (e: LemoException) {
+                if (_chat.value.sessionId == thread) toast("No pude traer los días anteriores. ${e.message.orEmpty()}")
+            } finally {
+                if (_chat.value.sessionId == thread) _chat.update { it.copy(loadingOlder = false) }
+            }
+        }
+    }
+
+    /** Borra los mensajes de un día en todos los equipos. */
+    fun deleteDay(day: String) {
+        val thread = _chat.value.sessionId ?: return
+        viewModelScope.launch {
+            try {
+                repo.deleteThreadDay(thread, day)
+                if (_chat.value.sessionId == thread) reloadOpenChat()
+            } catch (e: LemoException) {
+                toast(e.message)
+            }
+        }
+    }
+
+    private fun onThreadChanged(thread: String) {
+        refreshSavedCopy()
+        val chat = _chat.value
+        if (chat.sessionId != thread) return
+        // Al ponerse al día el PC manda varios cambios seguidos: se pide una vez.
+        if (chat.busy || chat.sending) mainChanged = true else reloadOpenChat(MAIN_CHANGED_DELAY_MS)
+    }
+
+    /** Antes de un mensaje nuevo en una conversación sin fin: si ha cambiado el día, su línea. */
+    private fun ChatUi.withToday(items: List<ChatItem>): List<ChatItem> {
+        val today = dayOf(System.currentTimeMillis())
+        val last = items.lastOrNull { it is ChatItem.Day } as? ChatItem.Day
+        return if (!isThread(sessionId) || last?.day == today) items else items + ChatItem.Day(nextKey(), today)
+    }
+
+    private fun threadItems(messages: List<SessionTurn>, files: List<SessionFileEntry>): List<ChatItem> =
+        mainDays(messages, files).flatMap { day ->
+            listOf(ChatItem.Day(nextKey(), day.day)) + historyItems(day.messages, day.files, thread = true)
+        }
+
+    private fun CachedConversation.toItems(): List<ChatItem> =
+        if (isThread(detail.id)) threadItems(detail.messages, files)
+        else listOf(ChatItem.Note(nextKey(), "Conversación del ${formatDate(detail.createdAt)}")) + historyItems(detail.messages, files)
+
+    private fun historyItems(messages: List<SessionTurn>, shared: List<SessionFileEntry>, thread: Boolean = false): List<ChatItem> = buildList {
+        for (entry in mergeHistory(messages, shared)) {
+            val notice = if (thread) readNotice(SessionTurn(entry.role, entry.text, 0L)) else null
+            if (entry.role == "user" && notice == null) {
+                val (text, sent) = splitAttachments(shownRequest(entry.text))
+                val files = sent.map { file ->
+                    // El tipo no se guarda: sale de la extensión, para poner su icono.
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.name.substringAfterLast('.', "").lowercase())
+                    Attachment(nextKey(), uri = "", name = file.name, mime = mime.orEmpty(), size = file.size)
+                }
+                add(ChatItem.User(nextKey(), text, files))
+            } else {
+                val (who, text) = if (thread) readSpeaker(entry.text) else null to entry.text
+                add(ChatItem.Lemo(nextKey(), text, streaming = false, files = entry.files.map(::fileItem), notice = notice, who = who))
+            }
+        }
+    }
+
+    private fun fileItem(file: SharedFile) = FileItem(file.id, file, downloads[file.id] ?: DownloadState.Idle)
+
     fun onInputChange(value: String) {
         _chat.update { it.copy(input = value) }
+        saveDraft()
+    }
+
+    private fun saveDraft() {
+        val chat = _chat.value
+        repo.drafts.set(chat.sessionId, chat.input)
+    }
+
+    /** Una conversación nueva recibe su id: lo escrito mientras tanto pasa a ser su borrador. */
+    private fun adoptDraft(sessionId: String) {
+        val input = _chat.value.input
+        if (input.isBlank()) return
+        repo.drafts.set(sessionId, input)
+        repo.drafts.removeIfSent(null, input)
     }
 
     /** Añade archivos elegidos (galería, archivos, cámara) al próximo mensaje. */
     fun addAttachments(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            val app = getApplication<Application>()
-            val found = withContext(Dispatchers.IO) { uris.mapNotNull { describeAttachment(app, it) } }
-            val tooBig = found.filter { it.size > MAX_ATTACHMENT_BYTES }
-            if (tooBig.isNotEmpty()) toast("${tooBig.first().name} pesa más de 200 MB.")
-            val ok = found.filter { it.size <= MAX_ATTACHMENT_BYTES }
-            if (found.size < uris.size) toast("No pude abrir algún archivo.")
-            _chat.update { c ->
-                val all = c.attachments + ok
-                if (all.size > MAX_ATTACHMENTS) toast("Puedes adjuntar como mucho $MAX_ATTACHMENTS archivos por mensaje.")
-                c.copy(attachments = all.take(MAX_ATTACHMENTS))
-            }
+            val found = describeAttachments(uris, copy = false)
+            _chat.update { c -> c.copy(attachments = withAttachments(c.attachments, found)) }
         }
     }
 
     fun removeAttachment(key: Long) {
+        _chat.value.attachments.find { it.key == key }?.let(::deleteCopy)
         _chat.update { c -> c.copy(attachments = c.attachments.filterNot { it.key == key }) }
     }
 
-    /** Nombre, tipo y tamaño de un archivo elegido. Si el sistema no da el tamaño, lo copia a la caché. */
-    private fun describeAttachment(app: Application, uri: Uri): Attachment? = try {
-        val resolver = app.contentResolver
-        var name = ""
-        var size = -1L
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cur ->
-            if (cur.moveToFirst()) {
-                val n = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val s = cur.getColumnIndex(OpenableColumns.SIZE)
-                if (n >= 0 && !cur.isNull(n)) name = cur.getString(n).orEmpty()
-                if (s >= 0 && !cur.isNull(s)) size = cur.getLong(s)
+    /** Lee los datos de cada archivo y avisa de los que no se pueden enviar. */
+    private suspend fun describeAttachments(uris: List<Uri>, copy: Boolean): List<Attachment> {
+        val app = getApplication<Application>()
+        val found = withContext(Dispatchers.IO) {
+            uris.mapNotNull { AttachmentFiles.describe(app, it, MAX_ATTACHMENT_BYTES, copy) }
+        }
+        val tooBig = found.filter { it.size > MAX_ATTACHMENT_BYTES }
+        if (tooBig.isNotEmpty()) toast("${tooBig.first().name} pesa más de 200 MB.")
+        if (found.size < uris.size) toast("No pude abrir algún archivo.")
+        return found.filter { it.size <= MAX_ATTACHMENT_BYTES }.map { it.copy(key = nextKey()) }
+    }
+
+    private fun withAttachments(current: List<Attachment>, added: List<Attachment>): List<Attachment> {
+        val all = current + added
+        if (all.size > MAX_ATTACHMENTS) {
+            toast("Puedes adjuntar como mucho $MAX_ATTACHMENTS archivos por mensaje.")
+            all.drop(MAX_ATTACHMENTS).forEach(::deleteCopy)
+        }
+        return all.take(MAX_ATTACHMENTS)
+    }
+
+    private fun deleteCopy(attachment: Attachment) = AttachmentFiles.delete(getApplication<Application>(), attachment)
+
+    // ---------- Compartir con Lemo ----------
+
+    /**
+     * Lo que llega por «Compartir»: abre una conversación nueva con el texto en la caja (detrás del
+     * borrador que hubiera) y los archivos adjuntos. No se envía nada: eso lo decide el usuario.
+     */
+    fun receiveShared(content: SharedContent) {
+        if (repo.config.value == null) {
+            toast("Primero empareja Lemo con tu portátil.")
+            return
+        }
+        if (content.rejected > 0) toast("No acepté algún archivo compartido por esa app.")
+        if (content.isEmpty) return
+        if (_screen.value == Screen.Remote) remote.setVisible(false)
+        openChat(null)
+        if (content.text.isNotEmpty()) onInputChange(appendShared(_chat.value.input, content.text))
+        if (content.uris.isNotEmpty()) addShared(content.uris)
+    }
+
+    private fun addShared(uris: List<String>) {
+        preparingShared++
+        _chat.update { it.copy(preparing = true) }
+        viewModelScope.launch {
+            var found: List<Attachment> = emptyList()
+            try {
+                if (uris.size > MAX_ATTACHMENTS) toast("Puedes adjuntar como mucho $MAX_ATTACHMENTS archivos por mensaje.")
+                found = describeAttachments(uris.take(MAX_ATTACHMENTS).map(Uri::parse), copy = true)
+            } finally {
+                preparingShared--
+            }
+            // Van a la conversación nueva, aunque entretanto se haya abierto otra.
+            if (repo.config.value == null) {
+                found.forEach(::deleteCopy)
+            } else if (_chat.value.sessionId == null) {
+                _chat.update { c -> c.copy(attachments = withAttachments(c.attachments, found), preparing = preparingShared > 0) }
+            } else if (found.isNotEmpty()) {
+                heldAttachments[""] = withAttachments(heldAttachments[""].orEmpty(), found)
             }
         }
-        val mime = resolver.getType(uri).orEmpty()
-        if (name.isBlank()) {
-            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
-            name = "archivo-${System.currentTimeMillis()}" + (ext?.let { ".$it" } ?: "")
-        }
-        var finalUri = uri
-        if (size < 0) {
-            val dir = java.io.File(app.cacheDir, "adjuntos").apply { mkdirs() }
-            val copy = java.io.File(dir, "${System.nanoTime()}-${name.replace('/', '_')}")
-            val copied = resolver.openInputStream(uri)?.use { input -> copy.outputStream().use { input.copyTo(it) } }
-            if (copied == null) throw java.io.IOException("No pude abrir el archivo.")
-            size = copy.length()
-            finalUri = Uri.fromFile(copy)
-        }
-        Attachment(nextKey(), finalUri.toString(), name, mime, size)
-    } catch (e: Exception) {
-        null
     }
 
     fun sendMessage() {
@@ -494,6 +1063,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun submit(text: String, files: List<Attachment>, voiceCall: Boolean) {
         val current = _chat.value
         if ((text.isEmpty() && files.isEmpty()) || current.sending) return
+        // Faltan archivos por adjuntar (lo dicho en una llamada no lleva adjuntos).
+        if (current.preparing && !voiceCall) return
         val sid = current.sessionId
         // Con Lemo trabajando se puede escribir igual: el mensaje va en cola y lo lee en su siguiente
         // paso. En una conversación nueva aún sin id no hay dónde encolarlo.
@@ -502,9 +1073,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!queue) {
             speaker.stop()
             streamKey = null
+            planKey = null
         }
         if (sid == null) sendingNew = true
         val userKey = nextKey()
+        val draftKey = sid.orEmpty()
+        val epoch = chatEpoch
+        // El borrador no se borra hasta que el portátil confirme: si la app muere antes, se conserva.
+        if (!voiceCall) {
+            sendingText[draftKey] = text
+            heldAttachments.remove(draftKey)
+        }
+        // ¿Sigue en pantalla la conversación desde la que se envió?
+        fun stillThere() = epoch == chatEpoch || (sid != null && _chat.value.sessionId == sid)
         _chat.update {
             it.copy(
                 input = if (voiceCall) it.input else "",
@@ -512,7 +1093,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 status = if (queue) it.status else null,
                 sending = true,
                 attachments = if (voiceCall) it.attachments else emptyList(),
-                items = it.items + ChatItem.User(userKey, text, files, queued = queue),
+                items = it.withToday(it.items) + ChatItem.User(userKey, text, files, queued = queue),
             )
         }
         viewModelScope.launch {
@@ -534,6 +1115,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (files.isNotEmpty()) _chat.update { it.copy(status = null) }
                 val returned = repo.sendMessage(sid, text, uploaded, voiceCall, clientId = userKey.toString())
+                files.forEach(::deleteCopy)
+                if (!voiceCall) {
+                    sendingText.remove(draftKey)
+                    repo.drafts.removeIfSent(sid, text)
+                }
+                // Si ya se cambió de conversación, la pantalla actual no se toca.
+                if (!stillThere()) return@launch
                 sendingNew = false
                 _chat.update { c ->
                     c.copy(
@@ -546,9 +1134,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         },
                     )
                 }
+                if (sid == null) adoptDraft(returned.sessionId)
             } catch (e: LemoException) {
+                if (!voiceCall) sendingText.remove(draftKey)
+                if (!stillThere()) {
+                    // El texto sigue en su borrador; los adjuntos, en memoria.
+                    if (!voiceCall) {
+                        if (files.isNotEmpty()) heldAttachments.getOrPut(draftKey) { files }
+                        // Otra «conversación nueva» abierta mientras tanto: vuelve a su caja.
+                        if (_chat.value.sessionId == sid) {
+                            _chat.update { c -> c.copy(input = restoreInput(c.input, text), attachments = c.attachments.ifEmpty { files }) }
+                            saveDraft()
+                        }
+                    }
+                    toast(e.message)
+                    return@launch
+                }
                 sendingNew = false
-                if (voiceCall) {
+                if (voiceCall && queue && e.status == 409 && e.code == "busy") {
+                    // Un portátil anterior no admite mensajes mientras trabaja: se envía cuando termine.
+                    calls.rejected(text)
+                    _chat.update { c -> c.copy(sending = false, busy = true, items = c.items.filterNot { it.key == userKey }) }
+                    calls.tick()
+                } else if (voiceCall) {
                     // En la llamada, lo dicho no vuelve a la caja: queda el aviso y se sigue escuchando.
                     _chat.update { c ->
                         c.copy(
@@ -559,11 +1167,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             items = c.items.filterNot { it.key == userKey } + ChatItem.Error(nextKey(), e.message ?: ""),
                         )
                     }
-                    callTick()
+                    calls.tick()
                 } else if (e.status == 409 && e.code == "busy") {
                     // Ya está respondiendo: no se pierde el texto.
                     toast(e.message)
                     _chat.update { c -> c.copy(sending = false, busy = true, input = restoreInput(c.input, text), attachments = c.attachments.ifEmpty { files }, items = c.items.filterNot { it.key == userKey }) }
+                    saveDraft()
                 } else {
                     _chat.update { c ->
                         c.copy(
@@ -575,6 +1184,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             items = c.items.filterNot { it.key == userKey } + ChatItem.Error(nextKey(), e.message ?: ""),
                         )
                     }
+                    saveDraft()
                 }
             }
         }
@@ -595,6 +1205,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 toast(e.message)
             }
             streamKey = null
+            planKey = null
             sendingNew = false
             _chat.update { it.copy(busy = false, status = null) }
         }
@@ -603,7 +1214,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun respondApproval(id: String, allow: Boolean, choice: Int? = null) {
         val previous = _approvals.value[id]
         _approvals.update { it - id }
-        callTick()
+        calls.tick()
         viewModelScope.launch {
             try {
                 repo.respondApproval(id, allow, choice)
@@ -643,15 +1254,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadFile(itemKey: Long, fileId: String) {
         val file = findFile(itemKey, fileId)?.file ?: return
-        setDownload(itemKey, fileId, DownloadState.Running(0f))
+        setDownload(fileId, DownloadState.Running(0f))
         viewModelScope.launch {
             try {
                 val saved = repo.download(file) { progress ->
-                    setDownload(itemKey, fileId, DownloadState.Running(progress))
+                    setDownload(fileId, DownloadState.Running(progress))
                 }
-                setDownload(itemKey, fileId, DownloadState.Saved(saved))
+                setDownload(fileId, DownloadState.Saved(saved))
             } catch (e: LemoException) {
-                setDownload(itemKey, fileId, DownloadState.Failed(e.message ?: "No se pudo descargar."))
+                val gone = e.status == 404 && e.code == "not_found"
+                val message = if (gone) "Ese archivo ya no está en el portátil." else e.message ?: "No se pudo descargar."
+                setDownload(fileId, DownloadState.Failed(message))
             }
         }
     }
@@ -667,10 +1280,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun findFile(itemKey: Long, fileId: String): FileItem? =
         (_chat.value.items.find { it.key == itemKey } as? ChatItem.Lemo)?.files?.find { it.id == fileId }
 
-    private fun setDownload(itemKey: Long, fileId: String, state: DownloadState) {
+    private fun setDownload(fileId: String, state: DownloadState) {
+        downloads[fileId] = state
         _chat.update { c ->
             c.copy(items = c.items.map { item ->
-                if (item is ChatItem.Lemo && item.key == itemKey) {
+                if (item is ChatItem.Lemo && item.files.any { it.id == fileId }) {
                     item.copy(files = item.files.map { f -> if (f.id == fileId) f.copy(download = state) else f })
                 } else {
                     item
@@ -683,7 +1297,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Empieza el dictado; el texto reconocido rellena el campo de entrada. */
     fun startDictation() {
-        if (_call.value.active) return
+        if (calls.active) return
         if (!speech.isAvailable()) {
             toast("Este móvil no tiene reconocimiento de voz disponible.")
             return
@@ -692,8 +1306,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _chat.update { it.copy(listening = true) }
         speech.start(
             SpeechInput.Callbacks(
-                onPartial = { text -> _chat.update { it.copy(input = base + text) } },
-                onResult = { text -> _chat.update { it.copy(input = base + text) } },
+                onPartial = { text -> onInputChange(base + text) },
+                onResult = { text -> onInputChange(base + text) },
                 onEnd = { _chat.update { it.copy(listening = false) } },
                 onError = { message, _ -> toast(message) },
             ),
@@ -705,171 +1319,100 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---------- Llamada de voz ----------
-    // Como src/renderer/call.ts del escritorio, sin interrumpir hablando: el reconocedor de Android
-    // oiría la voz de Lemo por el altavoz. Para cortarle está «Interrumpir».
+    // La lógica está en CallController.kt; aquí se conecta con el reconocedor, la voz y el chat.
 
-    private val _call = MutableStateFlow(CallUi())
-    val call: StateFlow<CallUi> = _call.asStateFlow()
-    private var callListening = false
-    /** Escucha en curso; cambia al cancelarla o colgar, para ignorar sus avisos tardíos. */
-    private var callListenId = 0
-    private var callEmpty = 0
-    private var callRetries = 0
-    /** Lemo usó end_call: se cuelga en cuanto termine de leer la despedida. */
-    private var callEndRequested = false
-    /** «Interrumpir» mientras Lemo seguía trabajando: lo que falte de esa respuesta no se lee. */
-    private var callSilenced = false
+    private val callAudio by lazy {
+        CallAudio(getApplication<Application>()) { hangUpCall("Llamada terminada: el móvil necesitaba el audio.") }
+    }
+
+    private val calls by lazy {
+        CallController(
+            host = object : CallHost {
+                override val chat: ChatUi get() = _chat.value
+                override fun waitingUser(): Boolean {
+                    val sid = _chat.value.sessionId ?: return false
+                    // También se contesta a los encargos y a los bots que trabajan para esta conversación.
+                    return pendingFor(_approvals.value.values, sid, _errands.value) { it.sessionId }.isNotEmpty() ||
+                        pendingFor(_secureForms.value.values, sid, _errands.value) { it.sessionId }.isNotEmpty()
+                }
+                override fun send(text: String) = submit(text, emptyList(), voiceCall = true)
+                override fun note(text: String) = addItem(ChatItem.Note(nextKey(), text))
+            },
+            ears = object : CallEars {
+                override fun listen(onPartial: (String) -> Unit, onResult: (String) -> Unit, onSilence: () -> Unit, onError: (String, Int) -> Unit) {
+                    speech.start(
+                        SpeechInput.Callbacks(
+                            onPartial = onPartial,
+                            onResult = onResult,
+                            // Terminó sin resultado ni error: como si no se hubiera oído nada.
+                            onEnd = onSilence,
+                            onError = { message, code ->
+                                android.util.Log.w("LemoCall", "Error del reconocedor de voz: $code")
+                                onError(message, code)
+                            },
+                        ),
+                    )
+                }
+                override fun release() = speech.release()
+            },
+            mouth = object : CallMouth {
+                override val speaking: Boolean get() = speaker.state.value.let { it.speaking || it.queued > 0 }
+                override fun speak(text: String) = speaker.speak(text)
+                override fun stop(): List<String> = speaker.stop()
+            },
+            gate = VoiceGate(application),
+            later = { ms, block ->
+                val job = viewModelScope.launch {
+                    delay(ms)
+                    block()
+                }
+                val cancel: () -> Unit = { job.cancel() }
+                cancel
+            },
+            bargeInWanted = {
+                val saved = if (prefs.contains(KEY_VOICE_INTERRUPT)) prefs.getBoolean(KEY_VOICE_INTERRUPT, false) else null
+                // Se consulta a menudo: los auriculares solo se miran si de ellos depende.
+                bargeInDefault(saved, callAudio.echoCanceler, saved == null && !callAudio.echoCanceler && callAudio.headset())
+            },
+            onEnd = {
+                callWatch?.cancel()
+                callWatch = null
+                callAudio.release()
+            },
+        )
+    }
+    val call: StateFlow<CallUi> get() = calls.ui
     private var callWatch: Job? = null
 
     /** Empieza la llamada (el permiso del micrófono lo pide la pantalla antes). */
     fun startCall() {
-        if (_call.value.active) return
+        if (calls.active) return
         if (!speech.isAvailable()) {
             toast("Este móvil no tiene reconocimiento de voz disponible.")
             return
         }
         if (_chat.value.listening) speech.release()
-        speaker.stop()
-        callEmpty = 0
-        callRetries = 0
-        callEndRequested = false
-        callSilenced = false
-        callListening = false
         _chat.update { it.copy(listening = false) }
-        _call.value = CallUi(active = true, status = "…")
+        callAudio.take()
         // Cada cambio de la lectura (empieza, termina, se interrumpe) decide si toca escuchar.
-        callWatch = viewModelScope.launch { speaker.state.collect { callTick() } }
+        callWatch = viewModelScope.launch {
+            speaker.state.collect { calls.tick() }
+        }
+        calls.start()
     }
 
     /** Cuelga. message: la nota que queda en el chat (null = ninguna). */
-    fun hangUpCall(message: String? = CALL_ENDED) {
-        if (!_call.value.active) return
-        callWatch?.cancel()
-        callWatch = null
-        cancelCallListen()
-        callEndRequested = false
-        callSilenced = false
-        _call.value = CallUi()
-        speaker.stop()
-        if (message != null) addItem(ChatItem.Note(nextKey(), message))
+    fun hangUpCall(message: String? = CallController.CALL_ENDED) {
+        if (calls.active) calls.hangUp(message)
     }
 
     /** «Interrumpir»: calla a Lemo y vuelve a escuchar. */
-    fun interruptCall() {
-        if (!_call.value.active) return
-        if (_chat.value.busy) callSilenced = true
-        speaker.stop()
-    }
+    fun interruptCall() = calls.interrupt()
 
-    /** Decide qué toca en la llamada: hablar, esperar a Lemo o a un permiso, o escuchar. */
-    private fun callTick() {
-        if (!_call.value.active) return
-        val chat = _chat.value
-        val reading = speaker.state.value
-        val speaking = reading.speaking || reading.queued > 0
-        val sid = chat.sessionId
-        val waitingUser = sid != null && (
-            _approvals.value.values.any { it.sessionId == sid } || _secureForms.value.values.any { it.sessionId == sid }
-        )
-        val thinking = chat.busy || chat.sending
-        // Lemo empieza a hablar o pide permiso: se deja de escuchar (no debe oírse a sí mismo).
-        if (callListening && (speaking || waitingUser || thinking)) cancelCallListen()
-        if (!speaking && !thinking && callEndRequested) {
-            hangUpCall(CALL_ENDED_BY_LEMO)
-            return
-        }
-        if (!speaking && !thinking && !waitingUser && !callListening) listenForCall()
-        val status = when {
-            speaking -> "Hablando…"
-            waitingUser -> "Esperando tu respuesta…"
-            thinking -> "Pensando…"
-            callListening -> "Te escucho…"
-            else -> "…"
-        }
-        _call.update { it.copy(status = status, speaking = speaking, heard = if (callListening) it.heard else "") }
-    }
-
-    private fun listenForCall() {
-        val id = ++callListenId
-        callListening = true
-        _call.update { it.copy(heard = "") }
-        speech.start(
-            SpeechInput.Callbacks(
-                onPartial = { text -> if (id == callListenId) _call.update { it.copy(heard = text) } },
-                onResult = { text ->
-                    if (id == callListenId && callListening) {
-                        callListening = false
-                        onCallHeard(text)
-                    }
-                },
-                // Terminó sin resultado ni error: como si no se hubiera oído nada.
-                onEnd = {
-                    if (id == callListenId && callListening) {
-                        callListening = false
-                        onCallSilence()
-                    }
-                },
-                onError = { message, code ->
-                    if (id == callListenId && callListening) {
-                        callListening = false
-                        onCallListenError(message, code)
-                    }
-                },
-            ),
-        )
-    }
-
-    private fun cancelCallListen() {
-        callListenId++
-        if (callListening) {
-            callListening = false
-            speech.release()
-        }
-    }
-
-    private fun onCallHeard(text: String) {
-        if (!_call.value.active) return
-        callRetries = 0
-        if (text.isBlank()) {
-            onCallSilence()
-            return
-        }
-        callEmpty = 0
-        callSilenced = false
-        _call.update { it.copy(heard = "") }
-        submit(text.trim(), emptyList(), voiceCall = true)
-        callTick()
-    }
-
-    private fun onCallSilence() {
-        if (!_call.value.active) return
-        callRetries = 0
-        if (++callEmpty >= CALL_MAX_EMPTY) {
-            hangUpCall(CALL_INACTIVE)
-            return
-        }
-        callTick()
-    }
-
-    private fun onCallListenError(message: String, code: Int) {
-        if (!_call.value.active) return
-        android.util.Log.w("LemoCall", "Error del reconocedor de voz: $code")
-        when (code) {
-            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> onCallSilence()
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> hangUpCall(message)
-            // Reconocedor ocupado o cerrándose, servicio desconectado, red…: se reintenta en un momento.
-            else -> {
-                if (++callRetries > CALL_MAX_RETRIES) {
-                    hangUpCall(message)
-                    return
-                }
-                val id = callListenId
-                viewModelScope.launch {
-                    delay(CALL_RETRY_MS * callRetries)
-                    if (id == callListenId) callTick()
-                }
-            }
-        }
+    /** Recordar si se le puede cortar hablando. */
+    fun setVoiceInterrupt(on: Boolean) {
+        prefs.edit().putBoolean(KEY_VOICE_INTERRUPT, on).apply()
+        calls.voiceInterruptChanged()
     }
 
     fun setSpeakReplies(on: Boolean) {
@@ -878,15 +1421,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!on) speaker.stop()
     }
 
-    /** Activa o desactiva los avisos con la app cerrada (arranca o para el servicio). */
+    /** Activa o desactiva los avisos con la app cerrada (por FCM o, si no se puede, con el servicio). */
     fun setBackgroundAlerts(on: Boolean) {
-        val app = getApplication<Application>()
+        val app = getApplication<LemoApp>()
         BackgroundAlerts.save(app, on)
         _backgroundAlerts.value = on
-        if (on) {
-            if (repo.config.value != null) BackgroundAlerts.start(app)
-        } else {
-            BackgroundAlerts.stop(app)
+        viewModelScope.launch {
+            app.alertsRoute.sync()
+            val config = repo.config.value
+            if (!on || config == null || _backgroundAlerts.value != true) return@launch
+            _alertsHelp.value = when {
+                config.pushReady -> AlertsHelp.Autostart.takeIf { BackgroundAlerts.needsAutostart() }
+                else -> AlertsHelp.Battery.takeIf { !BackgroundAlerts.batteryUnrestricted(app) }
+            }
         }
     }
 
@@ -1240,9 +1787,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 it + (event.form.id to event.form.copy(sessionId = live.sessionId, at = System.currentTimeMillis()))
             }
             is AgentEvent.SecureFormResolved -> _secureForms.update { it - event.id }
-            // Los avisos no van al chat (los muestra el sistema).
-            is AgentEvent.Notification -> Unit
+            // Con la app cerrada los muestra el sistema. Abierta, los de un hilo ya se ven en él.
+            is AgentEvent.Notification -> {
+                val seen = _screen.value == Screen.Chat && _chat.value.sessionId == live.sessionId
+                if (isThread(live.sessionId) && repo.isForeground && !seen) toast(noticeToast(event.title))
+            }
+            is AgentEvent.Errands -> _errands.value = event.list
             AgentEvent.TasksChanged -> onTasksChanged()
+            AgentEvent.MainChanged -> onThreadChanged(live.sessionId.ifEmpty { MAIN_ID })
+            AgentEvent.BotsChanged -> refreshSavedCopy(BOTS_CHANGED_DELAY_MS)
+            is AgentEvent.SpeakerTurn -> {
+                speakers[live.sessionId] = event.who
+                applyToChat(live.sessionId, event)
+            }
+            is AgentEvent.State -> {
+                if (event.state !in BUSY_STATES) speakers.remove(live.sessionId)
+                _sessions.update { it.copy(working = if (event.state in BUSY_STATES) it.working + live.sessionId else it.working - live.sessionId) }
+                applyToChat(live.sessionId, event)
+            }
             else -> applyToChat(live.sessionId, event)
         }
         // Un permiso pendiente pausa la escucha de la llamada; al resolverse, sigue.
@@ -1250,24 +1812,43 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (e is AgentEvent.ApprovalRequest || e is AgentEvent.ApprovalResolved ||
             e is AgentEvent.SecureFormRequest || e is AgentEvent.SecureFormResolved
         ) {
-            callTick()
+            calls.tick()
         }
     }
 
     private fun onSessionUpdated(session: SessionSummary) {
-        _sessions.update { st ->
-            st.copy(items = (listOf(session) + st.items.filterNot { it.id == session.id }).sortedByDescending { it.updatedAt })
+        when {
+            isBotId(session.id) -> _bots.update { it?.withSession(session) }
+            isGroupId(session.id) -> _groups.update { it?.withSession(session) }
+            else -> pager.put(session)
         }
+        // La copia guardada aún no sabe de este cambio: se pide otra vez.
+        refreshSavedCopy()
         if (_chat.value.sessionId == session.id && session.title.isNotBlank()) {
             _chat.update { it.copy(title = session.title) }
         }
     }
 
-    private fun reloadOpenChat() {
+    private var savedCopyJob: Job? = null
+
+    /** Tras cambios en las conversaciones (agrupados): guarda la lista y descarga lo que falte. */
+    private fun refreshSavedCopy(wait: Long = SAVED_COPY_DELAY_MS) {
+        if (!repo.isForeground) return
+        savedCopyJob?.cancel()
+        savedCopyJob = viewModelScope.launch {
+            delay(wait)
+            refreshSessions(quiet = true)
+        }
+    }
+
+    private fun reloadOpenChat(wait: Long = 0L) {
         val id = _chat.value.sessionId ?: return
-        streamKey = null
+        // streamKey se suelta solo si la recarga sale bien: si falla, la burbuja en curso sigue.
         loadJob?.cancel()
-        loadJob = viewModelScope.launch { loadSession(id) }
+        loadJob = viewModelScope.launch {
+            delay(wait)
+            loadSession(id)
+        }
     }
 
     /** Aplica un evento de conversación a la pantalla, si es la que está abierta. */
@@ -1277,6 +1858,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             // Conversación nueva: el primer evento con id la adopta.
             if (!sendingNew || sid.isEmpty()) return
             _chat.update { it.copy(sessionId = sid) }
+            adoptDraft(sid)
         } else if (sid != open) {
             return
         }
@@ -1284,30 +1866,53 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         when (event) {
             is AgentEvent.State -> {
                 val busy = event.state in BUSY_STATES
-                _chat.update { it.copy(busy = busy, status = if (busy) it.status else null) }
+                _chat.update { it.copy(busy = busy, status = if (busy) it.status else null, speaker = if (busy) it.speaker else null) }
+            }
+            is AgentEvent.SpeakerTurn -> {
+                sayName = true
+                _chat.update { it.copy(speaker = event.who, status = null) }
             }
             is AgentEvent.TextDelta -> appendDelta(event.text)
             is AgentEvent.Progress -> _chat.update { it.copy(status = event.text) }
             is AgentEvent.Action -> _chat.update { it.copy(status = "⚙ ${event.label}") }
-            is AgentEvent.MessageDone -> finishMessage(event.rest ?: event.text)
+            is AgentEvent.MessageDone -> {
+                // Se abrió a mitad de un turno y no se sabe de quién es: lo dice el historial.
+                val unknown = event.more && _chat.value.speaker == null
+                finishMessage(event.rest ?: event.text, done = !event.more)
+                if (unknown) reloadOpenChat()
+            }
             is AgentEvent.MessagePart -> finishMessage(event.text, done = false)
             is AgentEvent.RemoteScreen -> showRemoteScreen(sid, event)
             is AgentEvent.ScreenTarget -> changeScreenTarget(event.target, event.label)
             is AgentEvent.FileShared -> addFile(event.file)
             is AgentEvent.ConversationReset -> resetChat(event.reason)
-            is AgentEvent.Notice -> addItem(ChatItem.Note(nextKey(), event.text))
+            is AgentEvent.Notice -> showNotice(event.text)
+            is AgentEvent.BotMessage -> showBotMessage(SessionTurn(event.role, event.text, 0L))
+            is AgentEvent.MemoriesSaved -> if (event.items.isNotEmpty()) addItem(ChatItem.Memories(nextKey(), event.items))
             is AgentEvent.InterjectionRead -> markQueued(event.ids, dropped = false)
             is AgentEvent.InterjectionDropped -> markQueued(event.ids, dropped = true)
             is AgentEvent.Error -> {
+                planKey = null
                 streamKey = null
                 sendingNew = false
                 _chat.update { it.copy(busy = false, status = null, items = it.items + ChatItem.Error(nextKey(), event.message)) }
-                if (_call.value.active) speaker.speak(CALL_APOLOGY)
+                calls.say(CALL_APOLOGY)
             }
-            AgentEvent.EndCall -> if (_call.value.active) callEndRequested = true
+            AgentEvent.EndCall -> calls.requestEnd()
             else -> Unit
         }
-        callTick()
+        if (mainChanged && !_chat.value.busy && !_chat.value.sending) {
+            mainChanged = false
+            reloadOpenChat()
+        }
+        calls.tick()
+    }
+
+    private fun showBotMessage(turn: SessionTurn) {
+        val notice = readNotice(turn) ?: return
+        val item = ChatItem.Lemo(nextKey(), turn.text, streaming = false, files = emptyList(), notice = notice)
+        // Lo que recibe empieza un turno, como un mensaje del usuario.
+        _chat.update { c -> c.copy(items = (if (turn.role == "user") c.withToday(c.items) else c.items) + item) }
     }
 
     private fun appendDelta(text: String) {
@@ -1320,7 +1925,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun startStream(): Long {
         val key = nextKey()
         streamKey = key
-        addItem(ChatItem.Lemo(key, "", streaming = true, files = emptyList()))
+        addItem(ChatItem.Lemo(key, "", streaming = true, files = emptyList(), who = _chat.value.speaker))
         return key
     }
 
@@ -1335,18 +1940,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 c.copy(items = c.items.filterNot { it is ChatItem.Lemo && it.key == key && it.text.isBlank() && it.files.isEmpty() })
             }
         } else if (text.isNotBlank()) {
-            addItem(ChatItem.Lemo(nextKey(), text, streaming = false, files = emptyList()))
+            addItem(ChatItem.Lemo(nextKey(), text, streaming = false, files = emptyList(), who = _chat.value.speaker))
+        }
+        val spoken = spokenReply(text).let { said ->
+            val name = _chat.value.speaker?.name.takeIf { sayName && said.isNotBlank() }
+            if (name != null) sayName = false
+            if (name == null) said else "$name: $said"
         }
         if (done) {
-            _chat.update { it.copy(busy = false, status = null) }
+            planKey = null
+            _chat.update { it.copy(busy = false, status = null, speaker = null) }
             sendingNew = false
         }
         // En una llamada se lee siempre (aunque la lectura esté apagada), salvo tras «Interrumpir».
-        if (_call.value.active) {
-            if (!callSilenced) speaker.speak(spokenReply(text))
-            if (done) callSilenced = false
+        if (calls.active) {
+            calls.reply(spoken, done)
         } else if (_speakReplies.value) {
-            speaker.speak(spokenReply(text))
+            speaker.speak(spoken)
         }
     }
 
@@ -1360,8 +1970,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun muteSpeech() = setSpeakReplies(false)
 
     private fun addFile(file: SharedFile) {
+        // Ya vino con el historial (recarga a mitad de la respuesta).
+        if (_chat.value.items.any { item -> item is ChatItem.Lemo && item.files.any { it.id == file.id } }) return
         val key = streamKey ?: startStream()
-        mutateLemo(key) { it.copy(files = it.files + FileItem(id = file.id, file = file)) }
+        mutateLemo(key) { it.copy(files = it.files + fileItem(file)) }
     }
 
     private fun changeScreenTarget(target: String, label: String) {
@@ -1373,11 +1985,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun resetChat(reason: String) {
+        // Las que no se acaban siguen: solo empieza de cero lo que recuerda el modelo.
+        if (isThread(_chat.value.sessionId)) {
+            streamKey = null
+            _chat.update { it.copy(items = it.items + ChatItem.Note(nextKey(), reason), busy = false, status = null) }
+            return
+        }
         // La llamada sigue (como en el escritorio): lo siguiente que se diga abre otra conversación.
         loadJob?.cancel()
         streamKey = null
         sendingNew = false
         speaker.stop()
+        staleSessionId = null
+        val previous = _chat.value.sessionId
+        val input = _chat.value.input
+        // Lo escrito se queda en la caja, que ahora es de una conversación nueva.
+        if (previous != null && input.isNotBlank()) {
+            repo.drafts.set(null, input)
+            repo.drafts.removeIfSent(previous, input)
+        }
         _chat.update {
             it.copy(
                 sessionId = null,
@@ -1399,6 +2025,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             c.copy(items = c.items.map { item ->
                 if (item is ChatItem.User && item.queued && item.key.toString() in ids) item.copy(queued = false, dropped = dropped) else item
             })
+        }
+    }
+
+    private fun showNotice(text: String) {
+        val plan = parsePlan(text) ?: return addItem(ChatItem.Note(nextKey(), text))
+        val (items, key) = putPlan(_chat.value.items, planKey, plan, nextKey())
+        planKey = key
+        _chat.update { it.copy(items = items) }
+    }
+
+    fun undoMemories(key: Long) {
+        val card = _chat.value.items.find { it.key == key } as? ChatItem.Memories ?: return
+        if (card.undo != UndoState.READY) return
+        fun show(state: UndoState) = _chat.update { c ->
+            c.copy(items = c.items.map { if (it is ChatItem.Memories && it.key == key) it.copy(undo = state) else it })
+        }
+        show(UndoState.WORKING)
+        viewModelScope.launch {
+            try {
+                repo.forgetMemories(card.items)
+                show(UndoState.DONE)
+            } catch (e: LemoException) {
+                show(UndoState.READY)
+                toast(e.message)
+            }
         }
     }
 
@@ -1428,9 +2079,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return SimpleDateFormat("d 'de' MMMM yyyy, HH:mm", Locale.forLanguageTag("es-CO")).format(millis)
     }
 
-    private fun subtitleFor(provider: String?, model: String?): String =
-        listOfNotNull(provider?.takeIf { it.isNotBlank() }, model?.takeIf { it.isNotBlank() }).joinToString(" · ")
-
     private fun decodeDataUrl(dataUrl: String): androidx.compose.ui.graphics.ImageBitmap? {
         val comma = dataUrl.indexOf(',')
         if (comma < 0) return null
@@ -1449,21 +2097,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 
+    // Al final de la clase: collect empieza en el acto y ya puede usar cualquiera de los campos de arriba.
+    init {
+        viewModelScope.launch { repo.config.collect { onConfigChanged(it) } }
+        viewModelScope.launch { repo.events.collect { onLiveEvent(it) } }
+        viewModelScope.launch { pager.state.collect { pages -> _sessions.update { it.copy(pages = pages) } } }
+        viewModelScope.launch { repo.link.collect { if (it == LinkState.Live) reloadIfStale() } }
+        if (repo.config.value != null) {
+            showSavedSessions()
+            refreshAll()
+            // La primera vez se queda en la lista, que es donde se pide el permiso de los avisos.
+            if (_hasMain.value && _backgroundAlerts.value != null) openMain()
+        }
+        viewModelScope.launch { watchStuckChat() }
+    }
+
     private companion object {
         const val KEY_SPEAK = "speak_replies"
 
-        /** Escuchas seguidas sin voz (unos 5–8 s cada una) antes de colgar por inactividad. */
-        const val CALL_MAX_EMPTY = 8
-
-        /** Reintentos seguidos si el reconocedor está ocupado o falla al arrancar. */
-        const val CALL_MAX_RETRIES = 4
-        const val CALL_RETRY_MS = 500L
+        const val KEY_VOICE_INTERRUPT = "call_voice_interrupt"
+        const val KEY_USED_LINK = "used_pair_code"
+        /** hostId del portátil que aún no tiene conversación principal. */
+        const val KEY_NO_MAIN = "no_main_host"
         const val CALL_APOLOGY = "Perdona, hubo un problema."
         const val NEW_TITLE = "Nueva conversación"
-        const val CALL_ENDED = "Llamada terminada."
-        const val CALL_ENDED_BY_LEMO = "Lemo colgó la llamada."
-        const val CALL_INACTIVE = "Llamada terminada por inactividad."
-
         /** Refresco del detalle mientras una ejecución está en curso. */
         const val DETAIL_POLL_MS = 5_000L
 
@@ -1472,6 +2129,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         /** Estados en los que Lemo está ocupado (mismo criterio que el escritorio). */
         val BUSY_STATES = setOf("thinking", "talking", "working")
+
+        /** Espera antes de poner al día la copia guardada tras un cambio. */
+        const val SAVED_COPY_DELAY_MS = 4_000L
+
+        const val MAIN_CHANGED_DELAY_MS = 300L
+        const val BOTS_CHANGED_DELAY_MS = 300L
 
         /** Cada cuánto se comprueba un chat que lleva rato en «Pensando…». */
         const val BUSY_CHECK_MS = 20_000L

@@ -11,10 +11,13 @@ export class AgentEvents implements AgentEventHub {
   /** Id aleatorio del arranque: si cambia, el cliente recarga el estado. */
   readonly epoch: string = randomBytes(9).toString("base64url");
   private seq = 0;
-  /** Último seq que salió del búfer por su tamaño (no cuentan los remote_screen sustituidos). */
+  /** Último seq que salió del búfer por su tamaño (no cuentan los sustituidos por otro más nuevo). */
   private evictedSeq = 0;
   private buffer: AgentEnvelope[] = [];
   private readonly listeners = new Set<(e: AgentEnvelope) => void>();
+  /** Entregas pendientes: quien recibe un evento puede publicar otro, y todos deben verlos en su orden. */
+  private readonly outbox: Array<{ envelope: AgentEnvelope; to: Array<(e: AgentEnvelope) => void> }> = [];
+  private delivering = false;
 
   /** Publica un evento de una conversación ("" para los globales). Nunca lanza. */
   publish(sessionId: string, event: AgentEventPayload): void {
@@ -26,22 +29,29 @@ export class AgentEvents implements AgentEventHub {
       at: Date.now(),
       event: event as AgentEnvelope["event"],
     };
-    // Solo la última captura de pantalla del host de cada conversación: las anteriores sobran.
-    if (event.type === "remote_screen" && sessionId !== "") {
-      this.buffer = this.buffer.filter((e) => !(e.sessionId === sessionId && e.event.type === "remote_screen"));
+    // De cada conversación, solo la última captura de la pantalla del host y la última lista de encargos.
+    if ((event.type === "remote_screen" || event.type === "errands") && sessionId !== "") {
+      this.buffer = this.buffer.filter((e) => !(e.sessionId === sessionId && e.event.type === event.type));
     }
     this.buffer.push(envelope);
     while (this.buffer.length > AGENT_EVENT_BUFFER) {
       const old = this.buffer.shift();
       if (old) this.evictedSeq = Math.max(this.evictedSeq, old.seq);
     }
-    for (const listener of [...this.listeners]) {
-      try {
-        listener(envelope);
-      } catch {
-        // Un cliente que falla no debe romper el flujo de los demás.
+    this.outbox.push({ envelope, to: [...this.listeners] });
+    if (this.delivering) return;
+    this.delivering = true;
+    for (let next = this.outbox.shift(); next; next = this.outbox.shift()) {
+      for (const listener of next.to) {
+        if (!this.listeners.has(listener)) continue;
+        try {
+          listener(next.envelope);
+        } catch {
+          // Un cliente que falla no debe romper el flujo de los demás.
+        }
       }
     }
+    this.delivering = false;
   }
 
   subscribe(

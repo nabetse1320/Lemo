@@ -2,6 +2,7 @@
 // Mismas acciones y argumentos que computer.ts (Windows). Nunca se usa un shell: todo son
 // execFile con arrays de argumentos. Las acciones se serializan (una a la vez).
 import { atspi } from "./atspi";
+import { X11Watch, type ScreenWatch } from "./x11-watch";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -10,6 +11,8 @@ import { join } from "node:path";
 import {
   SCREEN_MAX_SHOT_SIDE,
   type ScreenActionResponse,
+  type ScreenBatchRequest,
+  type ScreenBatchResponse,
   type ScreenErrorCode,
   type ScreenInfo,
 } from "../shared/host-protocol";
@@ -74,6 +77,15 @@ const KEY_REPEAT_GAP_MS = 30;
 const DRAG_STEPS = 12;
 const DRAG_STEP_MS = 15;
 const SETTLE_MS = 120;
+/** Espera a que la pantalla se asiente tras actuar: como en el PC (computer.ts). SETTLE_BLIND_MS si no se puede medir. */
+const SETTLE_MIN_MS = 250;
+const SETTLE_QUIET_MS = 150;
+const SETTLE_MAX_MS = 2500;
+const SETTLE_REACT_MS = 600;
+const SETTLE_BLIND_MS = 500;
+/** Zona alrededor del destino que se compara, en píxeles de la captura (como native/input-host/src/batch.rs). */
+const PROBE_HALF_W = 60;
+const PROBE_HALF_H = 14;
 /** Pausa tras mover el puntero. No se usa mousemove --sync: se queda esperando un movimiento si ya está en ese punto. */
 const MOVE_SETTLE_MS = 20;
 const JPEG_QUALITY_SCROT = "70";
@@ -303,12 +315,34 @@ export function parseScreenAction(name: unknown, input: unknown): ScreenAction {
 }
 
 /** Cuerpo de POST /v1/screen/action: { name, input }. */
-export function parseActionBody(raw: unknown): { name: unknown; input: unknown } {
+export function parseActionBody(raw: unknown): { name: unknown; input: unknown; fast: boolean; mark: boolean } {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw badRequest("Falta el cuerpo de la acción (se esperan name e input).");
   }
   const obj = raw as Record<string, unknown>;
-  return { name: obj.name, input: obj.input ?? {} };
+  return { name: obj.name, input: obj.input ?? {}, fast: obj.fast === true, mark: obj.mark === true };
+}
+
+const MAX_BATCH_POINTS = 24;
+const isPoint = (v: unknown): v is [number, number] =>
+  Array.isArray(v) && v.length === 2 && v.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n < 100_000);
+
+export function parseBatchBody(raw: unknown): ScreenBatchRequest {
+  const obj = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  if (obj.step === "settle") return { step: "settle" };
+  if (obj.step === "begin") {
+    if (!Array.isArray(obj.points) || obj.points.length > MAX_BATCH_POINTS || !obj.points.every(isPoint)) throw badRequest("Puntos no válidos.");
+    return { step: "begin", points: obj.points };
+  }
+  if (obj.step === "probe") {
+    const ms = (v: unknown): number => {
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 3000) throw badRequest("Tiempos no válidos.");
+      return v;
+    };
+    if (obj.point !== undefined && !isPoint(obj.point)) throw badRequest("Punto no válido.");
+    return { step: "probe", point: obj.point, min: ms(obj.min), quiet: ms(obj.quiet), max: ms(obj.max) };
+  }
+  throw badRequest("Paso no válido (begin, probe o settle).");
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +402,8 @@ export interface ScreenControllerOptions {
   readSettings: () => ScreenSettings;
   /** Para pruebas: ejecutor de programas. */
   exec?: ExecFn;
+  /** Para pruebas: vigilancia de la pantalla. */
+  watch?: ScreenWatch;
   /** Para pruebas: pausa entre acciones (mismo valor que computer.ts por defecto). */
   settleMs?: number;
 }
@@ -381,11 +417,13 @@ export interface ScreenShot {
 export class ScreenController {
   private readonly exec: ExecFn;
   private readonly queue = new SerialQueue();
+  private readonly watch: ScreenWatch;
   /** Geometría de la última captura: las coordenadas del modelo se traducen con ella. */
   private geom: Geometry | null = null;
 
   constructor(private readonly opts: ScreenControllerOptions) {
     this.exec = opts.exec ?? execFileOnce;
+    this.watch = opts.watch ?? new X11Watch();
   }
 
   /** Lanza screen_disabled si la pantalla no está activada en config.json. */
@@ -415,6 +453,7 @@ export class ScreenController {
         shotWidth: g.shotW,
         shotHeight: g.shotH,
         display: settings.display,
+        batch: true,
       };
     }
     return {
@@ -429,6 +468,28 @@ export class ScreenController {
     };
   }
 
+  // ---------- Pantalla en directo (screen-stream.ts) ----------
+  // Fuera de la cola: el stream no retrasa los toques ni las capturas, ni ellos a él.
+
+  /** Mismas comprobaciones que una captura, despierta la pantalla y fija la geometría de los toques. */
+  async prepareStream(): Promise<{ display: string; env: NodeJS.ProcessEnv; geometry: Geometry }> {
+    const settings = this.assertEnabled();
+    const size = await this.physicalSize(settings);
+    await this.wake(settings);
+    const geometry = shotGeometry(size.w, size.h);
+    this.geom = geometry;
+    return { display: settings.display, env: x11Env(settings), geometry };
+  }
+
+  async keepStreamAwake(): Promise<void> {
+    await this.wake(this.assertEnabled());
+  }
+
+  async streamResized(geometry: Geometry): Promise<boolean> {
+    const size = await this.physicalSize(this.assertEnabled());
+    return size.w !== geometry.physW || size.h !== geometry.physH;
+  }
+
   accessible(key: string | undefined, signal: AbortSignal) {
     return this.queue.run(async () => {
       signal.throwIfAborted();
@@ -437,15 +498,55 @@ export class ScreenController {
   }
 
   /** Ejecuta una acción (una a la vez). Valida antes de encolar. */
-  async action(name: unknown, input: unknown): Promise<ScreenActionResponse> {
+  async action(name: unknown, input: unknown, { fast = false, mark = false } = {}): Promise<ScreenActionResponse> {
     this.assertEnabled();
     const action = parseScreenAction(name, input);
     return this.queue.run(async () => {
       const settings = this.assertEnabled();
+      const acts = !READ_ONLY_ACTIONS.has(action.name);
+      if (acts && fast && mark) await this.watch.ask(x11Env(settings), { cmd: "mark" }).catch(() => undefined);
       const out = await this.execute(settings, action);
-      if (!READ_ONLY_ACTIONS.has(action.name)) await sleep(this.opts.settleMs ?? SETTLE_MS);
+      if (acts && !fast) await sleep(this.opts.settleMs ?? SETTLE_MS);
       return out;
     });
+  }
+
+  /** Un paso de un lote de acciones (ver ScreenBatchRequest). Si no se puede vigilar, begin responde sin `front`. */
+  async batch(req: ScreenBatchRequest): Promise<ScreenBatchResponse> {
+    this.assertEnabled();
+    return this.queue.run(async () => {
+      const settings = this.assertEnabled();
+      const env = x11Env(settings);
+      if (req.step === "begin") {
+        const g = await this.geometry(settings);
+        const points = req.points.map(([x, y]) => shotToPhysical(g, x, y));
+        const r = await this.watch.ask(env, { cmd: "mark", points }).catch(() => null);
+        if (!r || typeof r.front !== "string" || !Array.isArray(r.under)) return {};
+        return { front: r.front, windows: r.under.map(String) };
+      }
+      if (req.step === "probe") {
+        const g = await this.geometry(settings);
+        const at = req.point ? shotToPhysical(g, req.point[0], req.point[1]) : undefined;
+        const r = await this.watch.ask(env, {
+          cmd: "probe", min: req.min, quiet: req.quiet, max: req.max,
+          ...(at ? { x: at[0], y: at[1], rx: Math.round((PROBE_HALF_W * g.physW) / g.shotW), ry: Math.round((PROBE_HALF_H * g.physH) / g.shotH) } : {}),
+        }).catch(() => null);
+        if (!r) return {};
+        return { front: String(r.front ?? ""), screen: Number(r.screen ?? 1), ...(at ? { under: String(r.under ?? ""), target: Number(r.target ?? 1) } : {}) };
+      }
+      const r = await this.watch.ask(env, { cmd: "settle", min: SETTLE_MIN_MS, quiet: SETTLE_QUIET_MS, max: SETTLE_MAX_MS, react: SETTLE_REACT_MS }).catch(() => null);
+      if (!r) await sleep(SETTLE_BLIND_MS);
+      const shot = await this.screenshot(settings);
+      return {
+        image: { data: shot.data, mediaType: "image/jpeg", width: shot.width, height: shot.height },
+        ...(r?.still === true ? { still: true } : {}), ...(r?.unchanged === true ? { unchanged: true } : {}),
+      };
+    });
+  }
+
+  /** Cierra el proceso que vigila la pantalla, si está abierto. */
+  dispose(): void {
+    this.watch.stop();
   }
 
   // -------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 // Lógica de sincronización de una colección con Lemo Host. Pura: sin Electron ni red; el que la usa
 // pone las funciones de acceso (local y remoto). Reglas en src/shared/host-protocol.ts (wins).
-import { entryTime, isTombstone, wins, type IndexEntry } from "../../shared/host-protocol";
+import { entryTime, isTombstone, wins, type IndexEntry, type PutResponse } from "../../shared/host-protocol";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -12,11 +12,14 @@ export interface LocalCollection<R> {
   applyRemoteDelete(id: string, deletedAt: number): MaybePromise<void>;
 }
 
-/** Lo que la sincronización necesita del host para una colección. put/del devuelven si el host lo aplicó. */
+/**
+ * Lo que la sincronización necesita del host para una colección. put devuelve lo que contestó el host
+ * (o nada si no lo admitió) y del, si lo aplicó.
+ */
 export interface RemoteCollection<R> {
   index(): MaybePromise<IndexEntry[]>;
   get(id: string): MaybePromise<R | undefined>;
-  put(rec: R): MaybePromise<boolean>;
+  put(rec: R): MaybePromise<PutResponse | undefined>;
   del(id: string, deletedAt: number): MaybePromise<boolean>;
 }
 
@@ -44,8 +47,10 @@ function sameEntry(a: IndexEntry, b: IndexEntry): boolean {
 /**
  * Sincroniza una colección: para cada id presente en cualquiera de los dos lados, gana la versión
  * más reciente (ver wins). Si gana la local se sube; si gana la del host se baja; si son iguales, no hace nada.
+ * Las conversaciones, además, las junta quien las recibe (shared/merge-sessions.ts): así no se pierde lo
+ * que se escribió en el otro equipo.
  */
-export async function syncCollection<R>(local: LocalCollection<R>, remote: RemoteCollection<R>): Promise<SyncResult> {
+export async function syncCollection<R extends { updatedAt: number }>(local: LocalCollection<R>, remote: RemoteCollection<R>): Promise<SyncResult> {
   const localIndex = byId(local.index());
   const remoteIndex = byId(await remote.index());
   const ids = new Set<string>([...localIndex.keys(), ...remoteIndex.keys()]);
@@ -71,9 +76,15 @@ export async function syncCollection<R>(local: LocalCollection<R>, remote: Remot
         }
       } else {
         const rec = await local.get(id);
-        if (rec !== undefined && (await remote.put(rec))) {
-          known.set(id, l);
+        const res = rec === undefined ? undefined : await remote.put(rec);
+        if (rec !== undefined && res?.applied === true) {
+          known.set(id, res.current);
           pushed++;
+          // El host tenía algo que faltaba aquí y guardó la unión: se trae ya.
+          if (entryTime(res.current) > rec.updatedAt) {
+            const merged = await remote.get(id);
+            if (merged !== undefined) await local.applyRemote(merged);
+          }
         }
       }
     } else if (remoteWins && r) {

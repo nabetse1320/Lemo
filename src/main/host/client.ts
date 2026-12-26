@@ -17,6 +17,7 @@ import {
   type SecureFormSubmit,
   type AgentEnvelope,
   type AgentSessionsResponse,
+  type AgentSessionFilesResponse,
   HOST_DEFAULT_PORT,
   type BrainCredentials,
   type BrainMcpPut,
@@ -49,6 +50,8 @@ import {
   type PcStatusRequest,
   type ScreenActionRequest,
   type ScreenActionResponse,
+  type ScreenBatchRequest,
+  type ScreenBatchResponse,
   type ScreenInfo,
   type ScheduledTask,
   TASKS_PATH,
@@ -75,12 +78,15 @@ const ERROR_BODY_MAX_BYTES = 64 * 1024;
 const TOOLS_INFO_PATH = "/v1/tools/info";
 const SCREEN_INFO_PATH = "/v1/screen/info";
 const SCREEN_ACTION_PATH = "/v1/screen/action";
+const SCREEN_BATCH_PATH = "/v1/screen/batch";
 const SCREEN_INFO_TIMEOUT_MS = 3_000;
 const SCREEN_ACTION_TIMEOUT_MS = 30_000;
 /** Margen sobre la duración de hold_key/wait para que el host responda antes de que cortemos nosotros. */
 const SCREEN_HOLD_EXTRA_MS = 15_000;
 const SCREEN_OLD_MESSAGE = "Tu Lemo Host no controla pantallas: actualízalo.";
 const BRAIN_TIMEOUT_MS = 10_000;
+/** Crear o reactivar una vigilancia mira ya la página o la carpeta. */
+const TASK_WRITE_TIMEOUT_MS = 30_000;
 const BRAIN_OLD_MESSAGE = "Tu Lemo Host no tiene cerebro: actualízalo.";
 const MCP_OLD_MESSAGE = "Tu Lemo Host no admite servicios conectados: actualízalo.";
 const TASKS_OLD_MESSAGE = "Tu Lemo Host no tiene tareas programadas: actualízalo.";
@@ -729,9 +735,8 @@ export class HostClient {
   }
 
   /** Sube un registro. applied = false si el host ya tenía una versión más reciente. */
-  async put<T extends { id: string }>(collection: HostCollection, record: T): Promise<boolean> {
-    const data = await this.call<PutResponse>("PUT", `/v1/c/${collection}/${encodeURIComponent(record.id)}`, record);
-    return data.applied === true;
+  async put<T extends { id: string }>(collection: HostCollection, record: T): Promise<PutResponse> {
+    return this.call<PutResponse>("PUT", `/v1/c/${collection}/${encodeURIComponent(record.id)}`, record);
   }
 
   /** Borra un registro en el host (deja lápida). applied = false si había algo más reciente. */
@@ -761,6 +766,15 @@ export class HostClient {
       return await this.call<ScreenInfo>("GET", SCREEN_INFO_PATH, undefined, SCREEN_INFO_TIMEOUT_MS);
     } catch (err) {
       throw screenFailure(err, this.address);
+    }
+  }
+
+  /** Un paso de un lote de acciones (solo si ScreenInfo.batch). */
+  async screenBatch(req: ScreenBatchRequest, signal?: AbortSignal): Promise<ScreenBatchResponse> {
+    try {
+      return await this.call<ScreenBatchResponse>("POST", SCREEN_BATCH_PATH, req, SCREEN_ACTION_TIMEOUT_MS, signal);
+    } catch (err) {
+      throw screenFailure(err, this.address, signal);
     }
   }
 
@@ -884,6 +898,16 @@ export class HostClient {
     }
   }
 
+  /** Archivos compartidos en una conversación del cerebro. Hosts antiguos: 404. */
+  async agentSessionFiles(sessionId: string): Promise<AgentSessionFilesResponse> {
+    try {
+      return await this.call<AgentSessionFilesResponse>(
+        "GET", `${AGENT_SESSIONS_PATH}/${encodeURIComponent(sessionId)}/files`, undefined, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw brainFailure(err, this.address);
+    }
+  }
+
   /** Dice al cerebro si este PC acepta encargos (herramienta ask_pc). Hosts antiguos: 404. */
   async pcStatus(req: PcStatusRequest): Promise<void> {
     try {
@@ -922,6 +946,14 @@ export class HostClient {
   async submitSecureForm(req: SecureFormSubmit): Promise<void> {
     try {
       await this.call<unknown>("POST", AGENT_SECURE_FORM_PATH, req, BRAIN_TIMEOUT_MS);
+    } catch (err) {
+      throw toHostError(err, this.address);
+    }
+  }
+
+  async stopAgent(sessionId: string): Promise<void> {
+    try {
+      await this.call<unknown>("POST", "/v1/agent/stop", { sessionId }, BRAIN_TIMEOUT_MS);
     } catch (err) {
       throw toHostError(err, this.address);
     }
@@ -1047,7 +1079,7 @@ export class HostClient {
   /** Crea una tarea programada en el host (el host valida el horario y los textos). */
   async createTask(req: TaskCreate): Promise<ScheduledTask> {
     try {
-      return await this.call<ScheduledTask>("POST", TASKS_PATH, req, BRAIN_TIMEOUT_MS);
+      return await this.call<ScheduledTask>("POST", TASKS_PATH, req, TASK_WRITE_TIMEOUT_MS);
     } catch (err) {
       throw tasksFailure(err, this.address);
     }
@@ -1056,7 +1088,7 @@ export class HostClient {
   /** Cambia una tarea programada (solo los campos del parche). */
   async updateTask(id: string, patch: TaskPatch): Promise<ScheduledTask> {
     try {
-      return await this.call<ScheduledTask>("PATCH", `${TASKS_PATH}/${encodeURIComponent(id)}`, patch, BRAIN_TIMEOUT_MS);
+      return await this.call<ScheduledTask>("PATCH", `${TASKS_PATH}/${encodeURIComponent(id)}`, patch, TASK_WRITE_TIMEOUT_MS);
     } catch (err) {
       throw tasksFailure(err, this.address);
     }

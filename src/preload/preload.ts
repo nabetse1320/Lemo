@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 import { IPC, type AssistantEvent, type CameraRequest, type HostStatus, type LemoAPI, type McpServerView, type WhisperNativeProgress, type WindowEvent } from "../shared/types";
+import type { LocalVoicesState } from "../shared/local-voice";
 
 const api: LemoAPI = {
   sendMessage: (text, options) => ipcRenderer.send(IPC.sendMessage, text, options),
@@ -19,6 +20,7 @@ const api: LemoAPI = {
   stop: () => ipcRenderer.send(IPC.stop),
   newConversation: () => ipcRenderer.send(IPC.newConversation),
   respondApproval: (id, approved, choice) => ipcRenderer.send(IPC.respondApproval, id, approved, choice),
+  stopErrand: (id, host) => ipcRenderer.send(IPC.stopErrand, id, host),
   submitSecureForm: (id, values) => ipcRenderer.invoke(IPC.submitSecureForm, id, values),
   getSettings: () => ipcRenderer.invoke(IPC.getSettings),
   saveSettings: (patch) => ipcRenderer.invoke(IPC.saveSettings, patch),
@@ -26,6 +28,7 @@ const api: LemoAPI = {
   startOAuth: (provider) => ipcRenderer.invoke(IPC.startOAuth, provider),
   cancelOAuth: () => ipcRenderer.send(IPC.cancelOAuth),
   logout: (provider) => ipcRenderer.invoke(IPC.logout, provider),
+  paceSummary: () => ipcRenderer.invoke(IPC.paceSummary),
   listModels: (provider, draft) => ipcRenderer.invoke(IPC.listModels, provider, draft),
   openExternal: (url) => ipcRenderer.send(IPC.openExternal, url),
   setSkillLearning: enabled => ipcRenderer.invoke(IPC.setSkillLearning, enabled),
@@ -34,11 +37,28 @@ const api: LemoAPI = {
   openSkills: () => ipcRenderer.invoke(IPC.openSkills),
   createSkill: source => ipcRenderer.invoke(IPC.createSkill, source),
   listMemories: () => ipcRenderer.invoke(IPC.listMemories),
+  searchMemories: (query) => ipcRenderer.invoke(IPC.searchMemories, query),
   getExpressions: () => ipcRenderer.invoke(IPC.getExpressions),
   deleteMemory: (id) => ipcRenderer.invoke(IPC.deleteMemory, id),
   clearMemories: () => ipcRenderer.invoke(IPC.clearMemories),
+  listDiary: (thread) => ipcRenderer.invoke(IPC.listDiary, thread),
+  saveDiary: (id, text) => ipcRenderer.invoke(IPC.saveDiary, id, text),
+  deleteDiary: (thread, id) => ipcRenderer.invoke(IPC.deleteDiary, thread, id),
   setSearchKey: (key) => ipcRenderer.invoke(IPC.setSearchKey, key),
   openVoiceSettings: () => ipcRenderer.send(IPC.openVoiceSettings),
+  localVoices: () => ipcRenderer.invoke(IPC.localVoices),
+  downloadLocalVoice: (id) => ipcRenderer.invoke(IPC.downloadLocalVoice, id),
+  cancelLocalVoiceDownload: (id) => ipcRenderer.send(IPC.cancelLocalVoiceDownload, id),
+  importLocalVoice: () => ipcRenderer.invoke(IPC.importLocalVoice),
+  removeLocalVoice: (id) => ipcRenderer.invoke(IPC.removeLocalVoice, id),
+  prepareLocalVoice: (voiceName) => ipcRenderer.send(IPC.prepareLocalVoice, voiceName),
+  speakLocalVoice: (voiceName, text, speed) => ipcRenderer.invoke(IPC.speakLocalVoice, voiceName, text, speed),
+  cancelLocalVoice: () => ipcRenderer.send(IPC.cancelLocalVoice),
+  onLocalVoices: (cb) => {
+    const h = (_e: IpcRendererEvent, state: LocalVoicesState) => cb(state);
+    ipcRenderer.on(IPC.localVoicesChanged, h);
+    return () => ipcRenderer.removeListener(IPC.localVoicesChanged, h);
+  },
   openWindowsSettings: (page) => ipcRenderer.send(IPC.openWindowsSettings, page),
   transcribeOpenAI: (wav) => ipcRenderer.invoke(IPC.transcribeOpenAI, wav),
   whisperNativeStatus: (model) => ipcRenderer.invoke(IPC.whisperNativeStatus, model),
@@ -54,6 +74,14 @@ const api: LemoAPI = {
   windowsStopListening: () => ipcRenderer.send(IPC.windowsStopListening),
   listSessions: () => ipcRenderer.invoke(IPC.listSessions),
   openSession: (id) => ipcRenderer.invoke(IPC.openSession, id),
+  startSession: () => ipcRenderer.invoke(IPC.startSession),
+  currentMain: () => ipcRenderer.invoke(IPC.currentMain),
+  mainPage: (before) => ipcRenderer.invoke(IPC.mainPage, before),
+  deleteMainDay: (day) => ipcRenderer.invoke(IPC.deleteMainDay, day),
+  saveBot: (draft, id) => ipcRenderer.invoke(IPC.saveBot, draft, id),
+  deleteBot: (id) => ipcRenderer.invoke(IPC.deleteBot, id),
+  saveGroup: (draft, id) => ipcRenderer.invoke(IPC.saveGroup, draft, id),
+  deleteGroup: (id) => ipcRenderer.invoke(IPC.deleteGroup, id),
   deleteSession: (id) => ipcRenderer.invoke(IPC.deleteSession, id),
   clearSessions: () => ipcRenderer.invoke(IPC.clearSessions),
   onAssistantEvent: (cb) => {
@@ -84,6 +112,8 @@ const api: LemoAPI = {
   taskRuns: (id) => ipcRenderer.invoke(IPC.tasksRuns, id),
   taskShot: (id, runId, n) => ipcRenderer.invoke(IPC.tasksShot, id, runId, n),
   downloadSharedFile: (id) => ipcRenderer.invoke(IPC.downloadSharedFile, id),
+  sharedPreview: (id) => ipcRenderer.invoke(IPC.sharedPreview, id),
+  sessionFiles: (sessionId) => ipcRenderer.invoke(IPC.sessionFiles, sessionId),
   openDownloadedFile: (path) => ipcRenderer.invoke(IPC.openDownloadedFile, path),
   showDownloadedFile: (path) => ipcRenderer.invoke(IPC.showDownloadedFile, path),
   openHostDesktop: () => ipcRenderer.invoke(IPC.openHostDesktop),
@@ -123,6 +153,7 @@ const api: LemoAPI = {
   hideDone: () => ipcRenderer.send(IPC.hideDone),
   faceState: (state, tone) => ipcRenderer.send(IPC.faceState, state, tone),
   faceDevice: (command) => ipcRenderer.invoke(IPC.faceDevice, command),
+  boardPanel: (command) => ipcRenderer.invoke(IPC.boardPanel, command),
   requestHide: () => ipcRenderer.send(IPC.requestHide),
   quit: () => ipcRenderer.send(IPC.quit),
 };

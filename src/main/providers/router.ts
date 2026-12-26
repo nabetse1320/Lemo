@@ -4,11 +4,13 @@ import { getProvider, type AssistantEvent, type ProviderId, type SessionTurn } f
 import { RecoveryRun, type RecoverySlot, type Recovery } from "../agent/recovery";
 import { compatibleBackups, exhaustedQuota, TurnProgress } from "./quota";
 import { excludesLearning } from "../skill-learning";
+import { Subagents } from "../agent/subagents";
 import { Assistant } from "../agent/assistant";
 import { ChatAssistant } from "./openai-chat";
 import { ResponsesAssistant } from "./openai-responses";
 import type { EngineDeps, IAssistant } from "./types";
 import type { EngineAttachment } from "./attachments";
+import { MAIN_CONTEXT_LIMIT } from "../../shared/main-thread";
 import { joinInterjections, type Interjection } from "./interject";
 
 interface ActiveEngine {
@@ -29,6 +31,15 @@ export interface RouterOptions {
   recovery?:()=>RecoverySlot|undefined;
   /** Mensajes de la conversación en curso, para sembrar un motor nuevo al cambiar de proveedor o modelo. */
   getTranscript?: () => SessionTurn[];
+  /** Mensajes con los que se compara un motor apartado, si no son todos los de getTranscript. */
+  turnCount?: () => number | undefined;
+  /** Un motor acaba de recibir getTranscript(). */
+  seeded?: () => void;
+  /** Conversación principal (ver EngineDeps.news y longThread). */
+  news?: () => SessionTurn[];
+  longThread?: () => boolean;
+  /** Quien escribe el diario de la principal: espera a que no haya nada en curso y lo deja si llega algo. */
+  diary?: Pick<import("../sessions/diary").DiaryKeeper, "start" | "cancel">;
   /** Id de la conversación abierta (null si aún no se ha guardado). */
   sessionId?: () => string | null;
 }
@@ -88,6 +99,7 @@ export class AssistantRouter implements IAssistant {
     }
     this.running = true;
     this.cancelled = false;
+    this.options.diary?.cancel();
     try {
       await this.sendOnce(text, attachments,restored);
       // Lo que se escribió mientras el modelo daba su última respuesta va como petición nueva.
@@ -99,6 +111,8 @@ export class AssistantRouter implements IAssistant {
     } finally {
       this.running = false;
       this.tagActive();
+      const engine = this.active?.engine;
+      if (engine && this.options.longThread?.()) this.options.diary?.start((...query) => engine.ask(...query));
     }
   }
 
@@ -108,7 +122,11 @@ export class AssistantRouter implements IAssistant {
     const id = this.options.sessionId?.();
     if (!active || !id || active.engine.busy) return;
     active.session = id;
-    active.turns = this.options.getTranscript?.().length;
+    active.turns = this.turnCount();
+  }
+
+  private turnCount(): number | undefined {
+    return this.options.turnCount?.() ?? this.options.getTranscript?.().length;
   }
 
   /** Aparta el motor de una conversación que se deja; si no se puede retomar, se reinicia. */
@@ -151,7 +169,7 @@ export class AssistantRouter implements IAssistant {
     const a = p.active;
     const fresh = Date.now() - p.at <= PARKED_TTL_MS;
     if (fresh && a.provider === provider && a.model === model && a.vision === vision
-      && a.turns === this.options.getTranscript?.().length) return a;
+      && a.turns === this.turnCount()) return a;
     a.engine.reset();
     return undefined;
   }
@@ -254,6 +272,12 @@ export class AssistantRouter implements IAssistant {
     }
   }
 
+  /** Consulta suelta al motor de la conversación. */
+  ask(...query: Parameters<IAssistant["ask"]>): Promise<string> {
+    if (!this.active) return Promise.reject(new Error("Aún no hay ningún modelo en uso."));
+    return this.active.engine.ask(...query);
+  }
+
   stop(preserve=false): void {
     this.progress?.recovery?.finish(preserve);
     this.cancelled = true;
@@ -284,6 +308,7 @@ export class AssistantRouter implements IAssistant {
     if (this.active) {
       this.pendingSeed = null;
       this.active.engine.loadHistory(turns);
+      this.options.seeded?.();
     } else {
       const snapshot = [...turns];
       this.pendingSeed = () => snapshot;
@@ -337,7 +362,10 @@ export class AssistantRouter implements IAssistant {
     const engine = this.createEngine(provider);
     this.active = { engine, provider, model, vision };
 
-    if (seed) engine.loadHistory(seed);
+    if (seed) {
+      engine.loadHistory(seed);
+      this.options.seeded?.();
+    }
     if (previous && !quiet) {
       const label = getProvider(provider).label;
       this.deps.emit({
@@ -357,7 +385,8 @@ export class AssistantRouter implements IAssistant {
       ...this.deps,
       progress: () => current() ? this.progress : undefined,
       getSettings: () => {
-        const s = this.deps.getSettings();
+        let s = this.deps.getSettings();
+        if (this.options.longThread?.()) s = {...s,contextLimit:s.contextLimit ? Math.min(s.contextLimit,MAIN_CONTEXT_LIMIT) : MAIN_CONTEXT_LIMIT};
         return this.backup === provider ? {...s,provider,autoModel:false} : s;
       },
       quotaFailure: error => {
@@ -369,6 +398,8 @@ export class AssistantRouter implements IAssistant {
       },
       history: readHistory ? () => (current() ? readHistory() : []) : undefined,
       getSummary: () => current() ? this.deps.getSummary?.() : undefined,
+      news: () => current() ? this.options.news?.() ?? [] : [],
+      longThread: () => this.options.longThread?.() ?? false,
       saveCheckpoint: (summary, previous) => {
         if (current()) this.deps.saveCheckpoint?.(summary, previous);
       },
@@ -392,21 +423,22 @@ export class AssistantRouter implements IAssistant {
       takeInterjections: () => current() ? this.take() : [],
     };
 
-    const engineKind = getProvider(provider).engine;
-    let engine: IAssistant;
-    switch (engineKind) {
-      case "anthropic":
-        engine = new Assistant(deps);
-        break;
-      case "responses":
-        if (!isResponsesProvider(provider)) throw new Error("Proveedor no compatible con la API de Responses.");
-        engine = new ResponsesAssistant(deps, provider);
-        break;
-      case "chat":
-        engine = new ChatAssistant(deps, provider);
-        break;
-    }
+    deps.subagents = new Subagents(deps, provider, buildEngine);
+    const engine = buildEngine(provider, deps);
     holder.engine = engine;
     return engine;
+  }
+}
+
+/** El motor de un proveedor. También hace los de los subagentes, que no pasan por el router. */
+export function buildEngine(provider: ProviderId, deps: EngineDeps): IAssistant {
+  switch (getProvider(provider).engine) {
+    case "anthropic":
+      return new Assistant(deps);
+    case "responses":
+      if (!isResponsesProvider(provider)) throw new Error("Proveedor no compatible con la API de Responses.");
+      return new ResponsesAssistant(deps, provider);
+    case "chat":
+      return new ChatAssistant(deps, provider);
   }
 }

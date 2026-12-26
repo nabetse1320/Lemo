@@ -10,6 +10,12 @@ export const HANDS_TOOL_NAMES: ReadonlySet<string> = new Set([FILES_TOOL_NAME, C
 /** Equipo donde actúa una llamada. */
 export type Machine = "host" | "pc";
 
+/**
+ * Reserva las rutas absolutas que se van a cambiar, para que dos subagentes no se pisen. Devuelve el
+ * motivo si ya son de otro, o cómo soltarlas si al final no se hizo nada.
+ */
+export type ClaimPaths = (machine: Machine, paths: readonly string[], flavor: "win32" | "posix") => string | (() => void);
+
 /** Resultado de una llamada, listo para el tool_result. Nunca lleva imágenes. */
 export interface HandsCallResult {
   version?:string;
@@ -23,6 +29,8 @@ export interface HandsDeps {
   getSettings: () => Settings;
   /** Pide permiso al usuario (tarjeta de aprobación del chat). Resuelve true/false. */
   requestApproval: RequestApproval;
+  /** Solo en subagentes: ver ClaimPaths. */
+  claim?: ClaimPaths;
   /** Acceso al host emparejado. */
   host: {
     /** Cliente fijado al host, o null si no hay host emparejado. */
@@ -61,9 +69,12 @@ export interface IHands {
   /**
    * Sección "## Archivos y comandos" del prompt de sistema: qué equipos hay, cuál es el de por
    * defecto, sus carpetas de trabajo y sistemas, y las reglas (en mi PC solo si lo pide). Consulta
-   * el host (GET /v1/tools/info, 3 s como máximo); si no responde, lo dice y no falla.
+   * el host (GET /v1/tools/info, 3 s como máximo); si no responde, lo dice y no falla. Con worker es
+   * la de un subagente: "read" solo mira y "change" también cambia y ejecuta.
    */
-  promptSection(): Promise<string>;
+  promptSection(worker?: "read" | "change"): Promise<string>;
+  /** Las mismas manos para un subagente: otra vía de permisos, reservas propias y su memoria de lecturas. */
+  forWorker(requestApproval: RequestApproval, claim: ClaimPaths): IHands;
   /** Etiqueta corta en español para la línea de estado, p. ej. "Ejecutando en antix: npm test". */
   describe(name: string, input: Record<string, unknown>): string;
   /**

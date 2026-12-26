@@ -3,11 +3,12 @@
 // sea el horario y la instrucción de la tarea: los textos de las conversaciones viven en el almacén de sesiones.
 import { randomBytes } from "node:crypto";
 import { readFileSync, existsSync, renameSync } from "node:fs";
-import { MAX_TASKS, type ScheduledTask, type TaskPatch } from "../../shared/host-protocol";
+import { MAX_TASKS, type ScheduledTask, type TaskPatch, type WatchSchedule } from "../../shared/host-protocol";
 import { BrainError } from "../brain/types";
 import { writeFileAtomic, SerialQueue } from "../util";
 import { computeNextRunAt } from "./schedule";
 import { parseTaskCreate, parseTaskPatch } from "./validate";
+import type { WatchState } from "./watch";
 
 const FILE_VERSION = 1;
 
@@ -19,7 +20,16 @@ function notFound(): BrainError {
   return new BrainError("not_found", 404, "No encontré esa tarea.");
 }
 
+/** Vigilancias (lo implementa TaskWatcher): la primera mirada se hace antes de guardar la tarea. */
+export interface TaskWatchHook {
+  prepare(schedule: WatchSchedule): Promise<{ schedule: WatchSchedule; state: WatchState }>;
+  begin(id: string, state: WatchState): void;
+  forget(id: string): void;
+}
+
 export interface TaskStoreOptions {
+  /** Sin él, no se pueden crear vigilancias. */
+  watcher?: TaskWatchHook;
   /** Reloj (epoch ms). Por defecto Date.now; las pruebas lo cambian. */
   now?: () => number;
   /** Generador de ids (pruebas). */
@@ -32,6 +42,7 @@ export class TaskStore {
   private readonly listeners = new Set<() => void>();
   private readonly now: () => number;
   private readonly newId: () => string;
+  private readonly watcher: TaskWatchHook | undefined;
 
   constructor(
     private readonly file: string,
@@ -40,6 +51,7 @@ export class TaskStore {
   ) {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? (() => randomBytes(8).toString("base64url"));
+    this.watcher = options.watcher;
   }
 
   /** Carga el archivo. Una ejecución que estaba en curso al apagarse ya no está: se marca como parada. */
@@ -100,8 +112,11 @@ export class TaskStore {
   async create(raw: unknown): Promise<ScheduledTask> {
     const now = this.now();
     const req = parseTaskCreate(raw, now);
-    if (this.tasks.length >= MAX_TASKS) {
-      throw new BrainError("bad_request", 400, `Ya tienes ${MAX_TASKS} tareas. Borra alguna antes de crear otra.`);
+    this.requireRoom();
+    const watch = await this.look(req.schedule, req.enabled);
+    if (watch) {
+      req.schedule = watch.schedule;
+      this.requireRoom();
     }
     const task: ScheduledTask = {
       id: this.newId(),
@@ -109,6 +124,7 @@ export class TaskStore {
       prompt: req.prompt,
       schedule: req.schedule,
       notify: req.notify,
+      ...(req.bot ? { bot: req.bot } : {}),
       enabled: req.enabled,
       createdAt: now,
       updatedAt: now,
@@ -119,21 +135,39 @@ export class TaskStore {
       running: false,
     };
     this.tasks.push(task);
+    if (watch) this.watcher?.begin(task.id, watch.state);
     await this.save();
     this.changed();
     return structuredClone(task);
   }
 
   async update(id: string, raw: unknown): Promise<ScheduledTask> {
-    const index = this.tasks.findIndex((t) => t.id === id);
-    if (index < 0) throw notFound();
+    const before = this.tasks.find((t) => t.id === id);
+    if (!before) throw notFound();
     const now = this.now();
     const patch: TaskPatch = parseTaskPatch(raw, now);
+    const wanted = patch.schedule ?? before.schedule;
+    if ((patch.prompt ?? before.prompt) === "" && wanted.kind !== "watch") {
+      throw new BrainError("bad_request", 400, "Esa tarea necesita una instrucción: solo las vigilancias pueden no tenerla.");
+    }
+    // Vigilancia nueva o reactivada: lo que haya ahora es el punto de partida.
+    const restart = patch.schedule !== undefined || (patch.enabled === true && !before.enabled);
+    const watch = restart ? await this.look(wanted, patch.enabled ?? before.enabled) : null;
+    if (watch) patch.schedule = watch.schedule;
+    const index = this.tasks.findIndex((t) => t.id === id);
+    if (index < 0) throw notFound();
     const current = this.tasks[index];
-    const next: ScheduledTask = { ...current, ...patch, updatedAt: now };
+    const { bot = current.bot ?? "", ...changes } = patch;
+    const next: ScheduledTask = { ...current, ...changes, updatedAt: now };
+    if (bot !== (current.bot ?? "")) {
+      // La hace otro: empieza una conversación suya.
+      if (bot) next.bot = bot;
+      else delete next.bot;
+      next.sessionId = null;
+    }
     // Horario nuevo o reactivada: se recalcula la próxima ejecución desde ahora.
     const reschedule = patch.schedule !== undefined || (patch.enabled === true && !current.enabled);
-    if (!next.enabled) {
+    if (!next.enabled || next.schedule.kind === "watch") {
       next.nextRunAt = null;
     } else if (reschedule) {
       next.nextRunAt = computeNextRunAt(next.schedule, now);
@@ -142,6 +176,8 @@ export class TaskStore {
       }
     }
     this.tasks[index] = next;
+    if (watch) this.watcher?.begin(id, watch.state);
+    else if (current.schedule.kind === "watch" && (!next.enabled || next.schedule.kind !== "watch")) this.watcher?.forget(id);
     await this.save();
     this.changed();
     return structuredClone(next);
@@ -151,6 +187,7 @@ export class TaskStore {
     const index = this.tasks.findIndex((t) => t.id === id);
     if (index < 0) throw notFound();
     this.tasks.splice(index, 1);
+    this.watcher?.forget(id);
     await this.save();
     this.changed();
   }
@@ -167,6 +204,18 @@ export class TaskStore {
     this.save().catch(() => this.log("No pude guardar las tareas programadas."));
     this.changed();
     return structuredClone(task);
+  }
+
+  private requireRoom(): void {
+    if (this.tasks.length < MAX_TASKS) return;
+    throw new BrainError("bad_request", 400, `Ya tienes ${MAX_TASKS} tareas. Borra alguna antes de crear otra.`);
+  }
+
+  /** Primera mirada de una vigilancia activa (null si no lo es). Lanza 400 si no se puede vigilar. */
+  private async look(schedule: ScheduledTask["schedule"], enabled: boolean) {
+    if (schedule.kind !== "watch" || !enabled) return null;
+    if (!this.watcher) throw new BrainError("bad_request", 400, "Aquí no se pueden crear vigilancias.");
+    return this.watcher.prepare(schedule);
   }
 
   private changed(): void {

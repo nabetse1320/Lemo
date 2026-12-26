@@ -1,16 +1,23 @@
 package app.lemo.android.ui
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import app.lemo.android.data.LemoRepository
 import app.lemo.android.net.LemoException
+import app.lemo.android.net.STREAM_FRAME
+import app.lemo.android.net.STREAM_PING
+import app.lemo.android.net.ScreenStreamEnd
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,8 +49,9 @@ data class RemoteUi(
 )
 
 /**
- * Control remoto ligero: pide capturas al portátil seguidas mientras la pantalla está a la vista y
- * envía clics, teclas y texto con las mismas acciones de pantalla que usa Lemo. El texto tecleado
+ * Control remoto ligero: mientras la pantalla está a la vista la ve en directo (o, con un portátil
+ * anterior o si eso falla, pide capturas seguidas) y envía clics, teclas y texto con las mismas
+ * acciones de pantalla que usa Lemo. El texto tecleado
  * (contraseñas incluidas) solo viaja al portátil; nunca se guarda ni se registra.
  */
 class RemoteControl(
@@ -59,8 +67,15 @@ class RemoteControl(
     private val refreshNow = Channel<Unit>(Channel.CONFLATED)
     /** Capturas y acciones de una en una: así cada clic va sobre la geometría de la última captura. */
     private val lock = Mutex()
+    private var policy = StreamPolicy()
+    /** Llegan imágenes en directo: las acciones no esperan ni piden captura. */
+    @Volatile
+    private var live = false
+    private val decoder = FrameDecoder()
 
     fun reset(sessionId: String?) {
+        // Puede que ahora haya otro portátil (o que se haya actualizado).
+        policy = StreamPolicy()
         _ui.value = RemoteUi(sessionId = sessionId)
     }
 
@@ -69,17 +84,87 @@ class RemoteControl(
         if (!visible) {
             loop?.cancel()
             loop = null
+            live = false
             return
         }
         if (loop?.isActive == true) return
+        val policy = policy
         loop = scope.launch {
             while (true) {
-                val ok = capture()
-                // Rápido mientras va bien; más despacio si falla (portátil apagado, pantalla desactivada…).
-                withTimeoutOrNull(if (ok) FRAME_PAUSE_MS else RETRY_PAUSE_MS) { refreshNow.receive() }
+                val pollFor = if (policy.unsupported) null else stream(policy)
+                poll(pollFor)
             }
         }
     }
+
+    /** Capturas sueltas durante `forMs` (null = sin fin). */
+    private suspend fun poll(forMs: Long?) {
+        live = false
+        if (forMs == 0L) {
+            // Reconectar enseguida, sin apretar.
+            delay(RECONNECT_PAUSE_MS)
+            return
+        }
+        val until = forMs?.let { SystemClock.elapsedRealtime() + it }
+        while (until == null || SystemClock.elapsedRealtime() < until) {
+            val ok = capture()
+            // Rápido mientras va bien; más despacio si falla (portátil apagado, pantalla desactivada…).
+            withTimeoutOrNull(if (ok) FRAME_PAUSE_MS else RETRY_PAUSE_MS) { refreshNow.receive() }
+        }
+    }
+
+    /** Ve en directo hasta que se corte; devuelve cuánto seguir con capturas (ver StreamPolicy). */
+    private suspend fun stream(policy: StreamPolicy): Long? = coroutineScope {
+        val latest = LatestFrame()
+        val arrived = Channel<Unit>(Channel.CONFLATED)
+        var width = 0
+        var height = 0
+        var openedAt = 0L
+        // Decodificar fuera del hilo principal y solo lo último: si el móvil va lento, se saltan imágenes.
+        val painter = launch(Dispatchers.Default) {
+            for (signal in arrived) {
+                val frame = latest.take() ?: continue
+                val bitmap = decoder.decode(frame.data, frame.length)
+                latest.recycle(frame)
+                if (bitmap == null) continue
+                ensureActive()
+                live = true
+                _ui.update {
+                    it.copy(frame = bitmap.asImageBitmap(), width = width, height = height, frameAt = System.currentTimeMillis(), error = null)
+                }
+            }
+        }
+        try {
+            repo.screenStream(
+                STREAM_FPS,
+                onOpen = { w, h ->
+                    width = w
+                    height = h
+                    openedAt = SystemClock.elapsedRealtime()
+                },
+                onRecord = { type, data, length ->
+                    if (type == STREAM_FRAME) {
+                        latest.put(data, length)
+                        arrived.trySend(Unit)
+                    } else if (type == STREAM_PING) {
+                        // La pantalla no ha cambiado, pero sigue en directo.
+                        if (live) _ui.update { it.copy(error = null) }
+                    }
+                },
+            )
+            policy.after(0, "", lived(openedAt))
+        } catch (e: ScreenStreamEnd) {
+            policy.after(0, e.code, lived(openedAt))
+        } catch (e: LemoException) {
+            policy.after(e.status, e.code, lived(openedAt))
+        } finally {
+            live = false
+            arrived.close()
+            painter.cancel()
+        }
+    }
+
+    private fun lived(openedAt: Long): Long = if (openedAt == 0L) 0L else SystemClock.elapsedRealtime() - openedAt
 
     private suspend fun capture(): Boolean = lock.withLock {
         try {
@@ -110,15 +195,20 @@ class RemoteControl(
             _ui.update { it.copy(acting = true) }
             try {
                 lock.withLock { repo.screenAction(name, input) }
-                // Un momento para que la página reaccione antes de la siguiente captura.
-                delay(delayAfterMs)
-                refreshNow.trySend(Unit)
+                refreshAfter(delayAfterMs)
             } catch (e: LemoException) {
                 toast(e.message ?: "No se pudo hacer eso en el portátil.")
             } finally {
                 _ui.update { it.copy(acting = false) }
             }
         }
+    }
+
+    /** Con capturas sueltas, un momento para que la página reaccione y se pide otra. */
+    private suspend fun refreshAfter(pauseMs: Long) {
+        if (live) return
+        delay(pauseMs)
+        refreshNow.trySend(Unit)
     }
 
     private fun at(x: Int, y: Int): JsonObject = buildJsonObject {
@@ -155,8 +245,7 @@ class RemoteControl(
                     if (text.isNotEmpty()) repo.screenAction("type", buildJsonObject { put("text", text) })
                     if (enter) repo.screenAction("key", buildJsonObject { put("text", "Return") })
                 }
-                delay(if (enter) 600 else 200)
-                refreshNow.trySend(Unit)
+                refreshAfter(if (enter) 600 else 200)
             } catch (e: LemoException) {
                 toast(e.message ?: "No se pudo escribir en el portátil.")
             } finally {
@@ -171,5 +260,37 @@ class RemoteControl(
     private companion object {
         const val FRAME_PAUSE_MS = 400L
         const val RETRY_PAUSE_MS = 3_000L
+        const val RECONNECT_PAUSE_MS = 500L
+        const val STREAM_FPS = 5
+    }
+}
+
+/**
+ * Decodifica los JPEG reutilizando tres bitmaps por turnos: el que se está pintando y el anterior no
+ * se tocan. Solo lo usa la corrutina que pinta.
+ */
+private class FrameDecoder {
+    private val pool = arrayOfNulls<Bitmap>(3)
+    private var next = 0
+
+    @Synchronized
+    fun decode(data: ByteArray, length: Int): Bitmap? {
+        val options = BitmapFactory.Options().apply {
+            inMutable = true
+            inSampleSize = 1
+            inBitmap = pool[next]
+        }
+        val bitmap = try {
+            BitmapFactory.decodeByteArray(data, 0, length, options)
+        } catch (e: IllegalArgumentException) {
+            // Cambió el tamaño de la pantalla: el bitmap viejo no sirve.
+            null
+        } ?: run {
+            options.inBitmap = null
+            BitmapFactory.decodeByteArray(data, 0, length, options)
+        } ?: return null
+        pool[next] = bitmap
+        next = (next + 1) % pool.size
+        return bitmap
     }
 }

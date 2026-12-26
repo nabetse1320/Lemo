@@ -6,10 +6,11 @@
 //!
 //! Con `--ui` hace otra cosa: lista o activa controles de la ventana en primer plano (ver ui.rs).
 //!
-//! Comandos: ping, frame, mark, settle (ver settle.rs), paste (ver paste.rs), move, button, wheel, key, vkscan, type, cursor.
+//! Comandos: ping, frame, mark, settle (ver settle.rs), begin, probe (ver batch.rs), paste (ver paste.rs), move, button, wheel, key, vkscan, type, cursor.
 //! Extensión respecto al .ps1: `frame` acepta una región opcional `x, y, rw, rh` (píxeles físicos)
 //! para recortar antes de escalar, lo que sirve para `zoom` sin capturar la pantalla entera en Electron.
 
+mod batch;
 mod capture;
 mod paste;
 mod settle;
@@ -105,6 +106,8 @@ fn run(req: &Value, dpi: &str, reply: &mut Map<String, Value>) -> CmdResult {
         "paste" => paste::paste(req, reply)?,
         "mark" => settle::mark(req, reply)?,
         "settle" => settle::settle(req, reply)?,
+        "begin" => batch::begin(req, reply)?,
+        "probe" => batch::probe(req, reply)?,
         "move" => {
             let (x, y) = (int(req, "x")?, int(req, "y")?);
             unsafe { SetCursorPos(x, y) }.map_err(|e| format!("SetCursorPos falló: {e}"))?;

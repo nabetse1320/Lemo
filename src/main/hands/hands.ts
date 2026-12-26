@@ -16,7 +16,7 @@ import {
   type FsResponse,
   type ToolsInfo,
 } from "../../shared/host-protocol";
-import type { HandsApprovalHost, HandsApprovalPc, Settings, SharedFile } from "../../shared/types";
+import type { ApprovalOptions, HandsApprovalHost, HandsApprovalPc, RequestApproval, Settings, SharedFile } from "../../shared/types";
 import {
   isInside,
   resolveToolPath,
@@ -36,6 +36,7 @@ import {
 import {
   COMMAND_TOOL_NAME,
   FILES_TOOL_NAME,
+  type ClaimPaths,
   type HandsCallResult,
   type HandsDeps,
   type IHands,
@@ -491,10 +492,16 @@ export class Hands implements IHands {
     return this.deps.pcAvailable !== false;
   }
 
-  async promptSection(): Promise<string> {
+  forWorker(requestApproval: RequestApproval, claim: ClaimPaths): IHands {
+    return new Hands({ ...this.deps, requestApproval, claim });
+  }
+
+  async promptSection(worker?: "read" | "change"): Promise<string> {
     try {
-      return await this.buildPromptSection();
+      return await this.buildPromptSection(worker);
     } catch {
+      if (worker === "read") return "## Archivos\nPuedes mirar archivos y carpetas con files, en el equipo que indique el encargo.";
+      if (worker) return "## Archivos y comandos\nPuedes ver y cambiar archivos (files) y ejecutar comandos (run_command) en el equipo que indique el encargo.";
       const pcLine = `- pc: el PC del usuario, carpeta de trabajo ${path.join(os.homedir(), PC_WORKSPACE_DIRNAME)}, comandos en ${PC_SHELL === "powershell" ? "PowerShell" : "bash"}.`;
       return [
         "## Archivos y comandos",
@@ -506,13 +513,30 @@ export class Hands implements IHands {
     }
   }
 
-  private async buildPromptSection(): Promise<string> {
+  private async buildPromptSection(worker?: "read" | "change"): Promise<string> {
     const client = this.deps.host.getClient();
     const hostName = this.hostName();
     const pcWorkspace = path.join(os.homedir(), PC_WORKSPACE_DIRNAME);
     const hostLine = client ? await this.describeHost(client, hostName) : "no hay ningún host emparejado.";
     const pcShell = PC_SHELL === "powershell" ? "PowerShell" : "bash";
     const pcOs = process.platform === "win32" ? "Windows" : process.platform;
+    if (worker) {
+      const change = worker === "change";
+      return [
+        change ? "## Archivos y comandos" : "## Archivos",
+        change
+          ? "Puedes ver y cambiar archivos (files) y ejecutar comandos (run_command):"
+          : "Puedes mirar archivos y carpetas con files (list, read y stat), sin cambiar nada:",
+        `- host: ${hostLine}`,
+        ...(this.pcOk ? [`- pc: el PC del usuario (${pcOs}), carpeta de trabajo ${pcWorkspace}${change ? `, comandos en ${pcShell}` : ""}.`] : []),
+        `Trabaja en el equipo y las rutas que indique el encargo. Si no dice equipo, es ${client || !this.pcOk ? "el host" : "el PC"}. Las rutas relativas van dentro de la carpeta de trabajo; «~» es la carpeta personal.`,
+        `No leas${change ? " ni toques" : ""} archivos de secretos o credenciales (claves, contraseñas, .env, tokens). Si hace falta permiso y el usuario lo niega, no insistas.`,
+        ...(change ? [
+          "Los comandos no son interactivos. En el host, sudo funciona sin contraseña: úsalo solo si el encargo lo necesita. Cambia los archivos con files, no con comandos: así se evita pisar a otro subagente.",
+          "Borrar manda los archivos a la papelera.",
+        ] : []),
+      ].join("\n");
+    }
     if (!this.pcOk) {
       return [
         "## Archivos y comandos",
@@ -524,7 +548,7 @@ export class Hands implements IHands {
         "- No leas ni toques archivos de secretos o credenciales (claves, contraseñas, .env, tokens) salvo que el usuario lo pida.",
         "- Los comandos no son interactivos: no pueden pedir contraseñas ni confirmaciones. En el host, sudo funciona sin contraseña: úsalo solo cuando haga falta y explica por qué.",
         "- Borrar manda los archivos a la papelera; nunca se borran del todo.",
-        "- Para que el usuario reciba un archivo en el chat, usa la acción share.",
+        "- Si el usuario pide descargar o conseguir un archivo (o «pásamelo»), déjaselo en el chat con la acción share.",
         "- Las acciones que cambian algo piden confirmación al usuario; si la rechaza, no insistas.",
         "- Cuando termines, di en qué equipo y en qué ruta completa están los archivos.",
       ].join("\n");
@@ -543,7 +567,7 @@ export class Hands implements IHands {
       "- No leas ni toques archivos de secretos o credenciales (claves, contraseñas, .env, tokens) salvo que el usuario lo pida.",
       "- Los comandos no son interactivos: no pueden pedir contraseñas ni confirmaciones. En el host, sudo funciona sin contraseña: úsalo solo cuando haga falta y explica por qué.",
       "- Borrar manda los archivos a la papelera; nunca se borran del todo.",
-      "- Para que el usuario reciba un archivo en el chat, usa la acción share.",
+      "- Si el usuario pide descargar o conseguir un archivo (o «pásamelo»), déjaselo en el chat con la acción share.",
       "- Las acciones que cambian algo piden confirmación al usuario; si la rechaza, no insistas.",
       "- Cuando termines, di en qué equipo y en qué ruta completa están los archivos.",
     ].join("\n");
@@ -695,8 +719,8 @@ export class Hands implements IHands {
   }
 
   /** Pide permiso con una tarjeta en el chat. Devuelve false si el usuario lo rechaza. */
-  private async approved(summary: string): Promise<boolean> {
-    return this.deps.requestApproval(summary);
+  private async approved(summary: string, opts?: ApprovalOptions): Promise<boolean> {
+    return this.deps.requestApproval(summary, opts);
   }
 
   // ---------- Archivos ----------
@@ -709,10 +733,19 @@ export class Hands implements IHands {
     if (a.action === "share") return this.runShare(a, where, abs, signal);
 
     const toAbs = a.to !== undefined ? resolveToolPath(a.to, this.ctxOf(where), where.flavor) : undefined;
+    // Crear una carpeta que ya existe no hace nada: no hay que reservarla.
+    const looks = READ_ACTIONS.has(a.action);
+    const claimed = looks || a.action === "mkdir" ? undefined : this.deps.claim?.(where.machine, toAbs === undefined ? [abs] : [abs, toAbs], where.flavor);
+    if (typeof claimed === "string") return err(claimed);
     if (fileAsks(a.action, where, abs, toAbs, this.deps.getSettings())) {
       const outside = where.machine === "host" && outsideOf(abs, where);
       const summary = fileSummary(a.action, where, abs, toAbs, outside, a);
-      if (!(await this.approved(summary))) return err(DENIED_TEXT);
+      const adds = a.action === "write" || a.action === "edit" || a.action === "mkdir";
+      const opts = where.machine === "host" ? undefined : looks ? { reads: abs } : adds ? { changes: abs } : undefined;
+      if (!(await this.approved(summary, opts))) {
+        claimed?.();
+        return err(DENIED_TEXT);
+      }
     }
     this.checkAbort(signal);
 
@@ -763,6 +796,8 @@ export class Hands implements IHands {
     const srcAbs = resolveToolPath(a.path, this.ctxOf(src), src.flavor);
     const dstAbs = resolveToolPath(to, this.ctxOf(dst), dst.flavor);
     const overwrite = a.overwrite ?? false;
+    const claimed = this.deps.claim?.(dst.machine, [dstAbs], dst.flavor);
+    if (typeof claimed === "string") return err(claimed);
     const s = this.deps.getSettings();
     const dstOutside = dst.machine === "host" && outsideOf(dstAbs, dst);
     const asks =
@@ -774,7 +809,10 @@ export class Hands implements IHands {
         `De: ${shorten(srcAbs, src.home, src.flavor)}`,
         `A: ${shorten(dstAbs, dst.home, dst.flavor)}`,
       ].join("\n");
-      if (!(await this.approved(summary))) return err(DENIED_TEXT);
+      if (!(await this.approved(summary))) {
+        claimed?.();
+        return err(DENIED_TEXT);
+      }
     }
     this.checkAbort(signal);
 

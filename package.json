@@ -1,6 +1,6 @@
 {
   "name": "lemo",
-  "version": "0.1.86",
+  "version": "0.1.116",
   "description": "Lemo: asistente de IA flotante con computer use",
   "main": "dist/main.js",
   "private": true,
@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "start": "node build.mjs && electron .",
     "dev": "node build.mjs && electron . --dev",
+    "release:android": "node scripts/release-android.mjs",
     "release": "node scripts/release.mjs"
   },
   "license": "UNLICENSED",
@@ -31,5 +32,8 @@
   "allowScripts": {
     "electron@45.7.0": true,
     "esbuild@0.28.2": true
+  },
+  "optionalDependencies": {
+    "sherpa-onnx-win-x64": "1.13.8"
   }
 }

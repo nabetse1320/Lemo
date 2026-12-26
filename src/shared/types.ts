@@ -1,7 +1,10 @@
 // Contrato compartido entre main, preload y renderer. No importar electron aquí.
 
 import type { BrainModel, BrainStatus, PairCodeResponse, ScheduledTask, SecureFormSpec, TaskPatch, TaskRunsResponse, TasksResponse } from "./host-protocol";
+import type { DiaryEntry } from "./diary";
 import type { FaceExpression } from "./expressions";
+import type { LocalVoice, LocalVoicesState, SpokenAudio } from "./local-voice";
+import type { ErrandView } from "./notices";
 
 export type CharacterState =
   | "idle" // reposo, respirando/parpadeando
@@ -245,6 +248,17 @@ export interface ModelListDraft {
   apiKey?: string;
 }
 
+/** El modelo está en este equipo o en la red de casa: lo que se le manda no sale de ahí. */
+export function runsAtHome(id: ProviderId, baseUrl: string): boolean {
+  if (id !== "ollama" && id !== "basalt" && id !== "custom") return false;
+  try {
+    const host = new URL(normalizeApiBaseUrl(baseUrl || getProvider(id).baseUrl)).hostname;
+    return host === "localhost" || host === "[::1]" || host.endsWith(".local") || /^(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(host);
+  } catch {
+    return false;
+  }
+}
+
 /** Ajustes por proveedor (no secretos). */
 export interface ProviderConfig {
   model: string;
@@ -255,6 +269,8 @@ export interface ProviderConfig {
   /** Capacidades y selección del modelo de esta conexión. */
   reasoningEfforts?: ModelEffort[];
   reasoningEffort?: ModelEffortChoice;
+  /** Modelo predeterminado de los subagentes con esta conexión. Vacío o ausente = el mismo. En el chat se puede pedir otro. */
+  subagentModel?: string;
 }
 
 export function isQwen4Model(model: string): boolean {
@@ -285,6 +301,20 @@ export function modelEffortLevels(id: ProviderId, config: ProviderConfig): reado
   return undefined;
 }
 
+/** Niveles que se pueden elegir con ese modelo: los que anuncia o, si no, los habituales de su proveedor. */
+export function effortLevels(id: ProviderId, config: ProviderConfig): readonly ModelEffort[] {
+  const advertised = modelEffortLevels(id, config);
+  if (advertised) return advertised;
+  switch (providerEffortStyle(id, config)) {
+    case "anthropic": return ["low", "medium", "high", "xhigh", "max"];
+    case "deepseek": return ["low", "high", "max"];
+    case "basalt": return ["low", "high", "xhigh"];
+    case "openai":
+    case "openrouter": return ["low", "medium", "high"];
+    default: return [];
+  }
+}
+
 export function modelEffortChoice(levels: readonly ModelEffort[], preferred: ModelEffortChoice): ModelEffortChoice {
   if (preferred === "auto" || levels.includes(preferred)) return preferred;
   // Los ajustes previos al selector por modelo podían usar estos dos alias.
@@ -312,7 +342,10 @@ export interface Settings {
   contextLimit: number;
   /** Leer en voz alta las respuestas (speechSynthesis). */
   voice: boolean;
-  /** Nombre de la voz del sistema (SpeechSynthesisVoice.name). "" = automática (la primera en español). */
+  /**
+   * Voz: nombre de una de Windows (SpeechSynthesisVoice.name), una de Lemo ("local:<id>#<hablante>",
+   * shared/local-voice.ts) o "" = automática (la primera de Windows en español).
+   */
   voiceName: string;
   /** Velocidad de lectura, de VOICE_LIMITS.rate. 1 = normal. */
   voiceRate: number;
@@ -370,6 +403,10 @@ export interface Settings {
   hostProviderRouting: ProviderRouting;
   autoModel: boolean;
   hostAutoModel: boolean;
+  /** Lemo puede desplegar subagentes, al pedírselo o por su cuenta. Vale también para el portátil. */
+  subagents: boolean;
+  /** Cuántos subagentes trabajan a la vez (SUBAGENTS_LIMITS). Los demás esperan su turno. */
+  subagentsMax: number;
   webSearch: boolean;
   /** Avisos del portátil en Windows: recordatorios, avisos de tareas y peticiones de permiso o ayuda de las conversaciones del portátil. */
   hostAlerts: boolean;
@@ -400,7 +437,7 @@ export function webSearchMode(provider: ProviderId): "native" | "tavily" {
 
 /** Un mensaje de una conversación guardada. Solo texto: nunca capturas de pantalla. */
 /** Límites de los ajustes de voz (los valores fuera de rango se ajustan al más cercano). */
-/** Tamaños que admite el panel de chat (Ajustes → General → Tamaño del chat). */
+/** Tamaños que admite el panel de chat (Ajustes → General → Ventana de Lemo). */
 export const CHAT_SIZE_LIMITS = {
   width: { min: 300, max: 720, step: 10 },
   height: { min: 320, max: 900, step: 10 },
@@ -521,6 +558,8 @@ export interface SessionSummary {
    * reportó uso). Si una tarea usó varios proveedores, aparece uno por cada uno.
    */
   tokenUsage?: SessionTokenUsage[];
+  /** Principio del último mensaje en una línea. Solo en la lista de la ventana y en los hilos sin fin. */
+  preview?: string;
 }
 
 /** Gasto de tokens de un proveedor en una conversación (acumulado por tarea). */
@@ -568,18 +607,49 @@ export interface Session extends SessionSummary {
   messages: SessionTurn[];
 }
 
+/** Una conversación recién abierta. */
+export interface OpenedSession extends Session {
+  /** Solo en un hilo sin fin: hay días anteriores, que se piden con mainPage(older). */
+  older?: string;
+  /** Solo en el PC: lo que está haciendo ahora y aún no se ha guardado. */
+  live?: LiveSession;
+  /** Solo en el PC: abierta aparte. La principal sigue como estaba y se puede volver a ella. */
+  aside?: true;
+  /** Solo en el PC: es la de este bot. */
+  bot?: import("./bots").Bot;
+  group?: import("./groups").Group;
+  /** Los bots de ese grupo. */
+  members?: import("./bots").Bot[];
+}
+
+/** Lo que hay que repetir en el chat para ver una conversación tal como va (ver main/sessions/live-view.ts). */
+export interface LiveSession {
+  events: AssistantEvent[];
+  /** Mensajes del usuario que Lemo aún no ha leído. */
+  queued: Array<{ id: string; text: string }>;
+}
+
+/** Días anteriores de un hilo sin fin (la principal o un bot), enteros y en orden. */
+export interface MainPage {
+  messages: SessionTurn[];
+  files: Array<{ file: SharedFile; at: number }>;
+  older?: string;
+}
+
 /** Respuesta de listSessions: las conversaciones (la más reciente primero) y cuál está abierta. */
 export interface SessionList {
   /** Id de la conversación en curso, o null si aún no se ha guardado ninguna en esta conversación. */
   currentId: string | null;
   items: SessionSummary[];
+  bots: import("./bots").BotEntry[];
+  groups: import("./groups").GroupEntry[];
 }
 
 /** Un recuerdo de la memoria a largo plazo (se guarda cifrado en memory.json). */
 export interface MemoryItem {
   /** Identificador corto y estable ("m1", "m2"…), visible para el modelo. */
   id: string;
-  /** Frase corta y autocontenida, p. ej. "Se llama Ana". */
+  /** Frase corta y autocontenida, p. ej. "Se llama Ana". Con «[Proyecto] » delante si solo vale para él (memory.ts). */
   text: string;
   /** Milisegundos desde epoch. */
   createdAt: number;
@@ -625,6 +695,8 @@ export const DEFAULT_SETTINGS: Settings = {
   hostProviderRouting: "cost",
   autoModel: true,
   hostAutoModel: true,
+  subagents: true,
+  subagentsMax: 3,
   webSearch: false,
   hostAlerts: true,
   acceptHostTasks: false,
@@ -646,6 +718,9 @@ export interface ProviderAuthState {
   /** ChatGPT: el permiso de uso del plan fue concedido. */
   planUsage?: boolean;
 }
+
+/** Límites de Settings.subagentsMax. */
+export const SUBAGENTS_LIMITS = { min: 1, max: 8 } as const;
 
 /** Lo que ve el renderer: nunca recibe claves ni tokens. */
 /** Límites del tope de contexto (Settings.contextLimit), en tokens. */
@@ -682,6 +757,10 @@ export interface ApprovalOptions {
   select?: (index: number) => void;
   /** handoff: el usuario debe hacer algo en el host y avisar («Ya terminé»); espera más tiempo. */
   kind?: "handoff";
+  /** Ruta de este PC que se quiere leer. Con ella, un reparto de subagentes puede preguntar una vez por carpeta. */
+  reads?: string;
+  /** Ruta de este PC que se quiere crear o editar. Con ella, un reparto puede ofrecer permitir toda la carpeta. */
+  changes?: string;
 }
 
 /** Pide permiso al usuario en el chat. Resuelve true si lo concede; false si lo rechaza o caduca. */
@@ -701,6 +780,20 @@ export interface SharedFile {
   path: string;
   /** Nombre del host cuando machine es "host". */
   hostName?: string;
+  // Opcionales, para la vista previa: las apps y los hosts anteriores los ignoran.
+  /** Tipo según el contenido; solo de imágenes ráster y vídeos. */
+  mime?: string;
+  width?: number;
+  height?: number;
+  /** Pie de la imagen que mostró Lemo. */
+  caption?: string;
+}
+
+/** Bytes para ver en el chat una imagen o un vídeo compartido. */
+export interface SharedPreview {
+  kind: "image" | "video";
+  mime: string;
+  data: Uint8Array;
 }
 
 /** Resultado de descargar un archivo compartido. */
@@ -782,6 +875,21 @@ export interface ContextUsage {
 // ---------------------------------------------------------------------------
 // Eventos
 
+/** Un subagente en la tarjeta del chat. */
+export interface SubagentView {
+  title: string;
+  /** partial: entregó lo que tenía sin terminar. */
+  state: "waiting" | "working" | "done" | "partial" | "failed" | "stopped";
+  /** Qué hace ahora o por qué no terminó. Puede estar vacío. */
+  label: string;
+  /** Rondas de herramientas hechas. */
+  steps: number;
+  /** Archivos que cambió, comandos que ejecutó y acciones en servicios. */
+  actions: number;
+  /** Modelo, si no es el del principal, y razonamiento, si se pidió uno. */
+  model?: string;
+}
+
 /** Eventos del asistente hacia la UI. */
 export type AssistantEvent =
   | { type: "state"; state: CharacterState }
@@ -798,6 +906,10 @@ export type AssistantEvent =
   | { type: "progress"; text: string }
   /** Acción de computer use que se va a ejecutar, en español ("Clic en (512, 300)"). */
   | { type: "action"; label: string }
+  /** Cómo van los subagentes de un reparto (`id`): siempre la lista completa, que sustituye a la anterior. */
+  | { type: "subagents"; id: string; agents: SubagentView[] }
+  /** Encargos de la principal y de los bots sin terminar de contar (main/errands): siempre la lista completa. */
+  | { type: "errands"; list: ErrandView[]; /** Lo que un bot hace para otro. */ bots?: ErrandView[]; /** Son del portátil, que trabaja por su cuenta. */ host?: true }
   /**
    * Un mensaje de Lemo terminado antes de seguir trabajando (lo que escribió antes de usar
    * herramientas: «Reviso…»). La UI lo cierra como burbuja propia y lo lee ya; lo siguiente va en otra.
@@ -808,7 +920,9 @@ export type AssistantEvent =
    * guardar la conversación); `rest`, solo lo que no llegó antes como message_part (lo que falta
    * por mostrar y leer). Sin `rest`, todo `text` es nuevo.
    */
-  | { type: "message_done"; text: string; rest?: string }
+  | { type: "message_done"; text: string; rest?: string; /** En un grupo: falta por hablar algún bot más. Al acabar la ronda llega otro, sin nada nuevo que enseñar. */ more?: true }
+  /** En un grupo: a quién le toca hablar. Lo que sigue es suyo, hasta el siguiente. */
+  | { type: "speaker"; bot: string; name: string; color: string }
   /** Lemo usó end_call: la ventana cuelga la llamada de voz al terminar de leer la respuesta. */
   | { type: "end_call" }
   /**
@@ -832,10 +946,11 @@ export type AssistantEvent =
       choices?: string[];
       /**
        * Quién lo pide. "host": una conversación del cerebro del portátil (una tarea programada o el
-       * móvil); la respuesta (respondApproval) se reenvía al portátil. Sin source, es este PC.
+       * móvil); la respuesta (respondApproval) se reenvía al portátil. "errand": un encargo de este PC,
+       * que trabaja en otra conversación. Sin source, la que está abierta.
        */
-      source?: "host";
-      /** Título de la conversación del portátil que lo pide (solo con source "host"). */
+      source?: "host" | "errand";
+      /** Título de la conversación que lo pide (solo con source). */
       sessionTitle?: string;
     }
   /** Un permiso pendiente dejó de estarlo (lo respondieron en otro dispositivo o caducó): ocultarlo. */
@@ -845,7 +960,7 @@ export type AssistantEvent =
    * campos, nunca valores. Responder con submitSecureForm(id, valores | null). source "host": lo pide
    * una conversación del portátil (id con prefijo "host:").
    */
-  | ({ type: "secure_form_request"; id: string; deadline: number; source?: "host"; sessionTitle?: string } & SecureFormSpec)
+  | ({ type: "secure_form_request"; id: string; deadline: number; source?: "host" | "errand"; sessionTitle?: string } & SecureFormSpec)
   /** El formulario se envió, se canceló o caducó (aquí o en otro dispositivo): cerrar la tarjeta. */
   | { type: "secure_form_cancelled"; id: string }
   /**
@@ -858,11 +973,16 @@ export type AssistantEvent =
   /** Lemo comparte un archivo en su respuesta actual: el chat muestra una tarjeta con «Descargar». */
   | { type: "file_shared"; file: SharedFile }
   /** La conversación se reinició (botón o automáticamente). */
-  | { type: "conversation_reset"; reason: string }
+  /** aside: es una conversación nueva abierta aparte, con ese título. */
+  | { type: "conversation_reset"; reason: string; aside?: string }
   /** Nota informativa dentro de la conversación, sin borrarla (p. ej. "Ahora hablas con …"). */
   | { type: "notice"; text: string; verification?: boolean }
+  /** Lemo guardó recuerdos por su cuenta (al resumir la principal): el chat los enseña con «Deshacer». */
+  | { type: "memories_saved"; items: MemoryItem[] }
   /** Mensaje que no escribió el usuario en este chat (un encargo del portátil): sale como suyo, con una etiqueta. */
   | { type: "external_message"; text: string; tag: string }
+  /** Un mensaje entre bots, tal como queda guardado (shared/notices.ts). assistant: lo escribió este; user: se lo escribieron. */
+  | { type: "bot_message"; role: SessionTurn["role"]; text: string }
   /** Cambiaron las expresiones propias de la cara (face_expressions): la lista completa. */
   | { type: "expressions"; list: FaceExpression[] }
   /** Mostrar ya esta expresión en la cara (face_expressions preview). */
@@ -899,7 +1019,11 @@ export type WindowEvent =
    * Abrir una conversación guardada en el chat (p. ej. al pulsar una notificación de Windows de un
    * aviso del portátil). El renderer la pide con openSession(id) y la muestra.
    */
-  | { type: "open_session"; sessionId: string };
+  | { type: "open_session"; sessionId: string; /** Sin cerrar la lista de conversaciones. */ quiet?: true }
+  /** Llegó algo del otro equipo al hilo sin fin que está abierto: se vuelve a pintar con currentMain(). */
+  | { type: "main_changed" }
+  /** Se creó, cambió o borró un bot. */
+  | { type: "bots_changed" };
 
 /** Estado que recibe la ventana «Pantalla de <host>» (ver main/screen-viewer.ts). */
 export interface ViewerUpdate {
@@ -917,6 +1041,20 @@ export interface ViewerUpdate {
 }
 
 /** Canales de la ventana de la pantalla (su preload es aparte y solo expone esto). */
+/** Ritmo en pantalla (ver src/main/agent/pace.ts). */
+export interface PaceSummary {
+  /** Encargos y pasos de pantalla medidos. */
+  tasks: number;
+  steps: number;
+  /** Medianas en ms por paso. */
+  think: number;
+  act: number;
+  /** Acciones por consulta, de media. */
+  actions: number;
+  /** Parte (0-1) de los pasos en los que hubo que parar a revisar. */
+  attention: number;
+}
+
 export const VIEWER_IPC = {
   update: "lemo-viewer:update", // main → ventana: ViewerUpdate
   ready: "lemo-viewer:ready", // ventana → main: pide el estado actual
@@ -1000,17 +1138,76 @@ export interface OverlayRegion {
 }
 
 /** API expuesta en window.lemo por el preload. */
-export type FaceMode = "wifi" | "ble";
+/** Cómo llegan los toques: de ESP-Face por Wi-Fi o Bluetooth, o de la placa táctil enchufada por USB. */
+export type FaceMode = "wifi" | "ble" | "usb";
 export interface FaceDeviceStatus {
   mode: FaceMode;
   ip: string;
   paired: boolean;
   status: string;
+  /** Por USB: para qué está preparada la placa sin cable. Falta si aún no lo está. */
+  wireless?: string;
 }
 export type FaceCommand =
+  /** Pasa a la placa enchufada la clave y, si hay, la red Wi-Fi. La contraseña no se guarda en el PC. */
+  | { action: "prepare"; ssid?: string; password?: string }
   | { action: "select"; mode: FaceMode }
   | { action: "connect"; mode: FaceMode; ip?: string; key?: string }
   | { action: "forget" };
+
+/** Cuándo se cumple una regla de la placa (src/main/board/rule.ts). */
+export type BoardTrigger =
+  | { type: "notification"; app?: string }
+  | { type: "lemo"; state: "done" | "approval" | "error" | "talking" | "listening" | "thinking" | "working" | "idle" }
+  | { type: "program"; name: string; change: "opened" | "closed" }
+  | { type: "pc"; event: "lock" | "unlock" | "suspend" | "resume" | "plugged" | "unplugged" | "battery_low"; below?: number }
+  | { type: "file"; path: string; change: "created" | "changed" | "deleted" | "any" }
+  | { type: "time"; at: string; days?: number[] }
+  | { type: "every"; minutes: number }
+  /** Aviso de un programa de la placa (emit) o gesto de su sensor: touch, double, hold. */
+  | { type: "board"; event: string; program?: string };
+/** Qué hace: las primeras, en la placa; de notify en adelante, en el PC. */
+export type BoardAction =
+  | { type: "pulse"; pin: number; ms: number; percent?: number; times?: number; gap_ms?: number }
+  | { type: "write"; pin: number; on: boolean }
+  | { type: "pwm"; pin: number; percent: number; hz?: number }
+  | { type: "servo"; pin: number; degrees: number }
+  | { type: "tone"; pin: number; hz: number; ms: number; times?: number; gap_ms?: number }
+  | { type: "run"; program: string; data?: unknown }
+  | { type: "stop"; program: string }
+  | { type: "event"; event: string; data?: unknown }
+  | { type: "notify"; text: string }
+  | { type: "open"; target: string }
+  | { type: "lock" }
+  | { type: "media"; key: "play_pause" | "next" | "previous" | "stop" | "mute" | "volume_down" | "volume_up" }
+  | { type: "lemo"; text: string };
+export interface BoardRule {
+  name: string;
+  when: BoardTrigger;
+  do: BoardAction[];
+  /** Segundos que tienen que pasar entre una vez y la siguiente. */
+  cooldown: number;
+  enabled: boolean;
+}
+export interface BoardRuleView { name: string; text: string; enabled: boolean; last?: number; error?: string }
+export interface BoardProgramView {
+  name: string; description: string; pins: number[]; autostart: boolean; running: boolean;
+  /** «nunca», «corriendo», «terminado», «parado» o «fallo». */
+  state: string; error?: string;
+}
+/** Programas de la placa y reglas, para Ajustes. */
+export interface BoardPanel {
+  connected: boolean;
+  programs: BoardProgramView[];
+  rules: BoardRuleView[];
+  /** Por qué no se ven los programas, o que la placa no los arranca sola. */
+  note?: string;
+}
+export type BoardPanelCommand =
+  | { action: "program_run" | "program_stop" | "program_delete"; name: string }
+  | { action: "program_autostart"; name: string; on: boolean }
+  | { action: "rule_toggle"; name: string; on: boolean }
+  | { action: "rule_test" | "rule_delete"; name: string };
 
 export interface LemoAPI {
   sendMessage(text: string, options?: SendOptions): void;
@@ -1022,6 +1219,8 @@ export interface LemoAPI {
   stop(): void;
   newConversation(): void;
   respondApproval(id: string, approved: boolean, choice?: number): void;
+  /** Detiene un encargo, de este PC o del portátil. */
+  stopErrand(id: string, host: boolean): void;
   /**
    * Envía (o, con null, cancela) un formulario seguro. Los valores van solo al proceso principal (o al
    * portátil): no pasan por el modelo ni se guardan. false si no se pudo enviar (la tarjeta sigue).
@@ -1033,6 +1232,21 @@ export interface LemoAPI {
   setApiKey(provider: ProviderId, key: string): Promise<PublicSettings>;
   /** Abre la configuración de voz de Windows (para instalar más voces). */
   openVoiceSettings(): void;
+  /** Voces de Lemo: las instaladas y las que se pueden descargar. */
+  localVoices(): Promise<LocalVoicesState>;
+  /** Descarga e instala una voz del catálogo; el avance llega por onLocalVoices. */
+  downloadLocalVoice(id: string): Promise<LocalVoice>;
+  cancelLocalVoiceDownload(id: string): void;
+  /** Pide un archivo de voz Piper (.onnx con su .onnx.json) y la instala. null si se cancela. */
+  importLocalVoice(): Promise<LocalVoice | null>;
+  removeLocalVoice(id: string): Promise<void>;
+  /** Carga la voz para que la primera frase salga enseguida (sin efecto con las de Windows). */
+  prepareLocalVoice(voiceName: string): void;
+  /** Audio de una frase con una voz de Lemo, o null si se canceló antes de empezar. */
+  speakLocalVoice(voiceName: string, text: string, speed: number): Promise<SpokenAudio | null>;
+  /** Descarta las frases pedidas que aún no se han leído. */
+  cancelLocalVoice(): void;
+  onLocalVoices(cb: (state: LocalVoicesState) => void): () => void;
   /** Abre una página de la configuración de Windows (voz, privacidad de voz, micrófono). */
   openWindowsSettings(page: WindowsSettingsPage): void;
   /**
@@ -1066,6 +1280,8 @@ export interface LemoAPI {
    * guardadas. Rechaza con un mensaje en español.
    */
   listModels(provider: ProviderId, draft?: ModelListDraft): Promise<ModelInfo[]>;
+  /** Ritmo de los pasos en pantalla de los últimos 7 días, o null si no hay datos. */
+  paceSummary(): Promise<PaceSummary | null>;
   /** Abre una URL https en el navegador (solo dominios de proveedores conocidos). */
   openExternal(url: string): void;
   /** Recuerdos de la memoria a largo plazo, del más antiguo al más reciente. */
@@ -1075,12 +1291,20 @@ export interface LemoAPI {
   openSkills(): Promise<void>;
   createSkill(source: string): Promise<void>;
   listMemories(): Promise<MemoryItem[]>;
+  /** Busca por significado, en este equipo. */
+  searchMemories(query: string): Promise<MemoryItem[]>;
   /** Expresiones propias de la cara (las crea Lemo con face_expressions). */
   getExpressions(): Promise<FaceExpression[]>;
   /** Borra un recuerdo y devuelve la lista actualizada. */
   deleteMemory(id: string): Promise<MemoryItem[]>;
   /** Borra todos los recuerdos. */
   clearMemories(): Promise<void>;
+  /** Diario de la principal o el de un bot (su id), del día más reciente al más antiguo. */
+  listDiary(thread?: string): Promise<DiaryEntry[]>;
+  /** Corrige un día (vacío lo borra) y devuelve la lista. Lemo ya no lo cambiará. */
+  saveDiary(id: string, text: string): Promise<DiaryEntry[]>;
+  /** Borra un día de un diario o, sin `id`, todo ese diario, y devuelve la lista. La conversación no cambia. */
+  deleteDiary(thread: string, id?: string): Promise<DiaryEntry[]>;
   /** Conversaciones guardadas, de la más reciente a la más antigua. */
   listSessions(): Promise<SessionList>;
   /**
@@ -1088,7 +1312,23 @@ export interface LemoAPI {
    * conversación en curso (el modelo recibe su texto como historial) y la devuelve para pintarla.
    * No emite conversation_reset. Lanza Error si no existe.
    */
-  openSession(id: string): Promise<Session>;
+  openSession(id: string): Promise<OpenedSession>;
+  /** La conversación con la que empieza la ventana: la principal, o null si se empieza de cero. */
+  startSession(): Promise<OpenedSession | null>;
+  /** El hilo sin fin que está abierto (la principal o un bot), sin parar lo que se esté haciendo. null si no es uno. */
+  currentMain(): Promise<OpenedSession | null>;
+  /** Días anteriores del hilo abierto (`older` de la página que se tiene). */
+  mainPage(before: string): Promise<MainPage>;
+  /** Borra un día del hilo abierto en todos los equipos y lo devuelve como queda. */
+  deleteMainDay(day: string): Promise<OpenedSession>;
+  /** Crea un bot o, con `id`, lo cambia. Lanza Error en español si falta algo. */
+  saveBot(draft: import("./bots").BotDraft, id?: string): Promise<SessionList>;
+  /** Lo borra en todos los equipos, con su conversación, su diario y lo que solo sabía él. */
+  deleteBot(id: string): Promise<SessionList>;
+  /** Lo crea o, con id, lo cambia. */
+  saveGroup(draft: import("./groups").GroupDraft, id?: string): Promise<SessionList>;
+  /** Con su conversación y su diario. Sus bots siguen. */
+  deleteGroup(id: string): Promise<SessionList>;
   /** Borra una conversación guardada (si es la que está en curso, empieza una nueva) y devuelve la lista. */
   deleteSession(id: string): Promise<SessionList>;
   /** Borra todas las conversaciones guardadas y empieza una nueva. */
@@ -1145,6 +1385,10 @@ export interface LemoAPI {
    * Rechaza con un mensaje en español si falla (host sin conexión, archivo ya no existe…).
    */
   downloadSharedFile(id: string): Promise<DownloadResult>;
+  /** Imagen o vídeo compartido, para verlo en el chat; null si no hay vista previa. */
+  sharedPreview(id: string): Promise<SharedPreview | null>;
+  /** Archivos compartidos en una conversación guardada (para volver a ponerlos al abrirla). */
+  sessionFiles(sessionId: string): Promise<Array<{ file: SharedFile; at: number }>>;
   /** Abre un archivo de este PC con su programa predeterminado (solo rutas devueltas por downloadSharedFile). */
   openDownloadedFile(path: string): Promise<void>;
   /** Muestra un archivo de este PC en el Explorador (solo rutas devueltas por downloadSharedFile). */
@@ -1219,6 +1463,8 @@ export interface LemoAPI {
   /** Pide a main que esconda a Lemo (con animación). */
   faceState(state: CharacterState, tone: string | null): void;
   faceDevice(command?: FaceCommand): Promise<FaceDeviceStatus>;
+  /** Programas y reglas de la placa. Con un comando, lo hace antes de contestar. */
+  boardPanel(command?: BoardPanelCommand): Promise<BoardPanel>;
   requestHide(): void;
   quit(): void;
 }
@@ -1303,12 +1549,22 @@ export const IPC = {
   stop: "lemo:stop", // send()
   newConversation: "lemo:new-conversation", // send()
   respondApproval: "lemo:respond-approval", // send(id, approved)
+  stopErrand: "lemo:stop-errand", // send(id, host)
   submitSecureForm: "lemo:submit-secure-form", // invoke(id, values | null) -> boolean
   getSettings: "lemo:get-settings", // invoke() -> PublicSettings
   saveSettings: "lemo:save-settings", // invoke(patch) -> PublicSettings
   setApiKey: "lemo:set-api-key", // invoke(provider, key) -> PublicSettings
   setSearchKey: "lemo:set-search-key", // invoke(key) -> PublicSettings
   openVoiceSettings: "lemo:open-voice-settings", // send()
+  localVoices: "lemo:local-voices", // invoke() -> LocalVoicesState
+  downloadLocalVoice: "lemo:download-local-voice", // invoke(id) -> LocalVoice
+  cancelLocalVoiceDownload: "lemo:cancel-local-voice-download", // send(id)
+  importLocalVoice: "lemo:import-local-voice", // invoke() -> LocalVoice | null
+  removeLocalVoice: "lemo:remove-local-voice", // invoke(id)
+  prepareLocalVoice: "lemo:prepare-local-voice", // send(voiceName)
+  speakLocalVoice: "lemo:speak-local-voice", // invoke(voiceName, text, speed) -> SpokenAudio | null
+  cancelLocalVoice: "lemo:cancel-local-voice", // send()
+  localVoicesChanged: "lemo:local-voices-changed", // main -> renderer: LocalVoicesState
   openWindowsSettings: "lemo:open-windows-settings", // send(page)
   transcribeOpenAI: "lemo:transcribe-openai", // invoke(wav: ArrayBuffer) -> string
   whisperNativeStatus: "lemo:whisper-native-status", // invoke(model) -> { available, downloaded }
@@ -1321,6 +1577,7 @@ export const IPC = {
   startOAuth: "lemo:start-oauth", // invoke(provider) -> PublicSettings
   cancelOAuth: "lemo:cancel-oauth", // send()
   logout: "lemo:logout", // invoke(provider) -> PublicSettings
+  paceSummary: "lemo:pace-summary", // invoke() -> PaceSummary | null
   listModels: "lemo:list-models", // invoke(provider, draft?) -> ModelInfo[]
   openExternal: "lemo:open-external", // send(url)
   listSkills: "lemo:list-skills",
@@ -1329,11 +1586,23 @@ export const IPC = {
   openSkills: "lemo:open-skills",
   createSkill: "lemo:create-skill",
   listMemories: "lemo:list-memories", // invoke() -> MemoryItem[]
+  searchMemories: "lemo:search-memories", // invoke(texto) -> MemoryItem[] (del más parecido al menos)
   getExpressions: "lemo:get-expressions", // invoke() -> FaceExpression[]
   deleteMemory: "lemo:delete-memory", // invoke(id) -> MemoryItem[]
   clearMemories: "lemo:clear-memories", // invoke()
+  listDiary: "lemo:list-diary", // invoke(hilo?) -> DiaryEntry[]
+  saveDiary: "lemo:save-diary", // invoke(id, texto) -> DiaryEntry[]
+  deleteDiary: "lemo:delete-diary", // invoke(hilo, id?) -> DiaryEntry[]
   listSessions: "lemo:list-sessions", // invoke() -> SessionList
-  openSession: "lemo:open-session", // invoke(id) -> Session
+  openSession: "lemo:open-session", // invoke(id) -> OpenedSession
+  startSession: "lemo:start-session", // invoke() -> OpenedSession | null
+  currentMain: "lemo:current-main", // invoke() -> OpenedSession | null
+  mainPage: "lemo:main-page", // invoke(before) -> MainPage
+  deleteMainDay: "lemo:delete-main-day", // invoke(day) -> OpenedSession
+  saveBot: "lemo:save-bot", // invoke(BotDraft, id?) -> SessionList
+  deleteBot: "lemo:delete-bot", // invoke(id) -> SessionList
+  saveGroup: "lemo:save-group", // invoke(GroupDraft, id?) -> SessionList
+  deleteGroup: "lemo:delete-group", // invoke(id) -> SessionList
   deleteSession: "lemo:delete-session", // invoke(id) -> SessionList
   clearSessions: "lemo:clear-sessions", // invoke()
   assistantEvent: "lemo:assistant-event", // main -> renderer (AssistantEvent)
@@ -1357,6 +1626,8 @@ export const IPC = {
   tasksRuns: "lemo:tasks-runs", // invoke(id) -> TaskRunsResponse
   tasksShot: "lemo:tasks-shot", // invoke(id, runId, n) -> string (data URL JPEG)
   downloadSharedFile: "lemo:download-shared-file", // invoke(id) -> DownloadResult
+  sharedPreview: "lemo:shared-preview", // invoke(id) -> SharedPreview | null
+  sessionFiles: "lemo:session-files", // invoke(sessionId) -> { file, at }[]
   openDownloadedFile: "lemo:open-downloaded-file", // invoke(path)
   showDownloadedFile: "lemo:show-downloaded-file", // invoke(path)
   openHostDesktop: "lemo:open-host-desktop", // invoke() -> { ok: true, alreadyOpen }
@@ -1377,6 +1648,7 @@ export const IPC = {
   hideDone: "lemo:hide-done", // send()
   faceState: "lemo:face-state",
   faceDevice: "lemo:face-device",
+  boardPanel: "lemo:board-panel",
   requestHide: "lemo:request-hide", // send()
   quit: "lemo:quit", // send()
   cameraRequest: "lemo:camera-request", // main -> renderer (CameraRequest)

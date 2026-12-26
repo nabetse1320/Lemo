@@ -301,17 +301,17 @@ private fun DrawScope.drawLens(
 @Composable
 fun liquidLook(strong: Boolean, tint: Color?): GlassLook {
     val g = LocalGlass.current
-    val dark = g === DarkGlass
+    val dark = g.dark
     val density = LocalDensity.current.density
     val base = when {
         tint != null -> tint.copy(alpha = (tint.alpha * 0.7f).coerceIn(0.1f, 0.6f))
-        strong -> if (dark) Color(0xFF1B1B21).copy(alpha = 0.62f) else Color.White.copy(alpha = 0.66f)
-        else -> if (dark) Color(0xFF2A2A31).copy(alpha = 0.16f) else Color.White.copy(alpha = 0.34f)
+        strong -> if (dark) g.strongBottom.copy(alpha = 0.82f) else g.strongBottom.copy(alpha = 0.84f)
+        else -> if (dark) g.strongTop.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.34f)
     }
     return GlassLook(
         depth = 12f * density,
         bevel = 14f * density,
-        blur = (if (strong) 3f else 1.5f) * density,
+        blur = (if (strong) 7f else 1.5f) * density,
         tint = base,
         lift = if (dark) 0.025f else 0.035f,
         rim = if (dark) 0.8f else 1.0f,

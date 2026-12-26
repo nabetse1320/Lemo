@@ -3,6 +3,9 @@
 // y lo lea sin esperar al final; message_done lleva el total y lo que quedaba por enviar (rest).
 import type { AssistantEvent } from "../../shared/types";
 
+/** Último trozo cuando el modelo agota los tokens de salida. */
+export const CUT_OFF = "(respuesta cortada)";
+
 /** Une los trozos de texto desde `from`, separados por una línea en blanco. */
 export function joinTurns(turns: readonly string[], from = 0): string {
   return turns

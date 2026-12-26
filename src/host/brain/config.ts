@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import type { BrainCredentials, BrainSettingsPatch } from "../../shared/host-protocol";
 import {
-  CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_MIN, DEFAULT_SETTINGS, MODEL_EFFORTS, type ModelEffort, type ModelEffortChoice,
+  CONTEXT_LIMIT_MAX, CONTEXT_LIMIT_MIN, DEFAULT_SETTINGS, MODEL_EFFORTS, SUBAGENTS_LIMITS, type ModelEffort, type ModelEffortChoice,
   PROVIDERS,
   getProvider,
   type Effort,
@@ -38,7 +38,7 @@ type ChatGPTCreds = Extract<BrainCredentials, { chatgpt: unknown }>["chatgpt"];
 
 const EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
 const APPROVAL_HOST: readonly HandsApprovalHost[] = ["standard", "outside", "none"];
-const BOOLEAN_KEYS = ["autoModel", "memory", "saveHistory", "webSearch", "handsTools", "requireApproval", "phoneAdb"] as const;
+const BOOLEAN_KEYS = ["autoModel", "subagents", "memory", "saveHistory", "webSearch", "handsTools", "requireApproval", "phoneAdb"] as const;
 const MAX_MODEL_CHARS = 200;
 const MAX_URL_CHARS = 500;
 const MAX_KEY_CHARS = 1000;
@@ -126,8 +126,9 @@ export function parseSettingsPatch(raw: unknown): BrainSettingsPatch {
     for (const [id, value] of Object.entries(raw.providers)) {
       const pid = providerIdOf(id);
       if (!isRecord(value)) throw bad("Los ajustes de un proveedor deben ser un objeto.");
-      const p: { model?: string; baseUrl?: string; vision?: boolean } = {};
+      const p: (typeof providers)[string] = {};
       if (has(value.model)) p.model = stringOf(value.model, "El modelo", MAX_MODEL_CHARS);
+      if (has(value.subagentModel)) p.subagentModel = stringOf(value.subagentModel, "El modelo de los subagentes", MAX_MODEL_CHARS).trim();
       if (has(value.baseUrl)) p.baseUrl = httpUrl(stringOf(value.baseUrl, "La URL de la API", MAX_URL_CHARS).trim());
       if (has(value.vision)) p.vision = boolOf(value.vision, "«vision»");
       providers[pid] = p;
@@ -137,6 +138,11 @@ export function parseSettingsPatch(raw: unknown): BrainSettingsPatch {
   if (has(raw.effort)) out.effort = oneOf(raw.effort, EFFORTS, "El esfuerzo");
   for (const key of BOOLEAN_KEYS) {
     if (has(raw[key])) out[key] = boolOf(raw[key], `«${key}»`);
+  }
+  if (has(raw.subagentsMax)) {
+    const n = raw.subagentsMax;
+    if (typeof n !== "number" || !Number.isFinite(n)) throw bad("El número de subagentes no es válido.");
+    out.subagentsMax = Math.round(Math.min(SUBAGENTS_LIMITS.max, Math.max(SUBAGENTS_LIMITS.min, n)));
   }
   if (has(raw.contextLimit)) {
     const n = raw.contextLimit;
@@ -197,6 +203,7 @@ export function effectiveSettings(patch: BrainSettingsPatch): Settings {
       model: p.model ?? cur.model,
       baseUrl: p.baseUrl ?? cur.baseUrl,
       vision: p.vision ?? cur.vision,
+      ...(p.subagentModel ? { subagentModel: p.subagentModel } : {}),
     };
   }
   if (patch.effort !== undefined) s.effort = patch.effort as Effort;
@@ -204,6 +211,8 @@ export function effectiveSettings(patch: BrainSettingsPatch): Settings {
   if (patch.stepAccess === "off" || patch.stepAccess === "same" || patch.stepAccess === "all") s.stepAccess = patch.stepAccess;
   if (patch.providerRouting === "primary" || patch.providerRouting === "local" || patch.providerRouting === "cost") s.providerRouting = patch.providerRouting;
   if (patch.autoModel !== undefined) s.autoModel = patch.autoModel;
+  if (patch.subagents !== undefined) s.subagents = patch.subagents;
+  if (patch.subagentsMax !== undefined) s.subagentsMax = patch.subagentsMax;
   if (patch.memory !== undefined) s.memory = patch.memory;
   if (patch.webSearch !== undefined) s.webSearch = patch.webSearch;
   if (patch.handsTools !== undefined) s.handsTools = patch.handsTools;

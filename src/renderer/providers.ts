@@ -1,4 +1,4 @@
-import type { ProviderAuthState, ProviderConfig, ProviderInfo } from "../shared/types";
+import type { Effort, ProviderAuthState, ProviderConfig, ProviderInfo } from "../shared/types";
 
 /** Ayudas de UI compartidas por el chat y los ajustes. */
 
@@ -9,6 +9,14 @@ export function isProviderReady(info: ProviderInfo, auth: ProviderAuthState, cfg
   if (info.auth.includes("apikey")) return auth.hasKey;
   return false;
 }
+
+export const EFFORTS: ReadonlyArray<{ value: Effort; label: string }> = [
+  { value: "low", label: "Bajo" },
+  { value: "medium", label: "Medio" },
+  { value: "high", label: "Alto" },
+  { value: "xhigh", label: "Muy alto" },
+  { value: "max", label: "Máximo" },
+];
 
 /** Nombre corto para la cabecera: "Claude (Anthropic)" -> "Claude". */
 export function shortProviderLabel(info: ProviderInfo): string {

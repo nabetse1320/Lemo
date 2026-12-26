@@ -1,7 +1,17 @@
 package app.lemo.android.ui
 
-import app.lemo.android.ui.theme.LocalGlass
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Dp
 import app.lemo.android.ui.theme.glassEdge
+import app.lemo.android.ui.theme.LocalGlass
 import app.lemo.android.ui.theme.accentBrush
 import app.lemo.android.ui.theme.GlassSurface
 import androidx.compose.animation.core.RepeatMode
@@ -68,22 +78,39 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.lemo.android.files.SavedFile
+import app.lemo.android.protocol.BotEntry
 import app.lemo.android.protocol.PendingApproval
+import app.lemo.android.protocol.Who
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 
 /**
- * Elemento del historial. El usuario va en burbuja a la derecha; Lemo escribe a todo el ancho
- * junto a su cara, como en un documento, para aprovechar la pantalla del móvil.
+ * Elemento del historial. El usuario va en burbuja a la derecha; Lemo o el bot escribe a todo el ancho,
+ * como en un documento, para aprovechar la pantalla del móvil: su cara está en la cabecera, y en un
+ * grupo, encima de lo que dice cada uno.
  */
 @Composable
 fun ChatItemView(
     item: ChatItem,
     onDownload: (itemKey: Long, fileId: String) -> Unit,
     onOpen: (SavedFile) -> Unit,
+    media: ChatMedia? = null,
+    /** Chat flotante: el plan ocupa menos y empieza plegado. */
+    compact: Boolean = false,
+    /** Borrar un día de la principal; null = desde aquí no se puede. */
+    onDeleteDay: ((String) -> Unit)? = null,
+    onUndoMemories: (itemKey: Long) -> Unit = {},
+    /** Abrir la conversación de un encargo o de un bot. */
+    onOpenChat: ((sessionId: String) -> Unit)? = null,
+    /** En un grupo, quién lo dice, y la cara de cada uno. */
+    who: Who? = null,
+    bots: List<BotEntry>? = null,
 ) {
     when (item) {
+        is ChatItem.Day -> DayLine(item.day, onDeleteDay)
+        is ChatItem.PlanCard -> PlanCardView(item.key, item.plan, compact)
+        is ChatItem.Memories -> MemoriesCard(item, onUndoMemories)
         is ChatItem.Note -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
             Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f)) {
                 Text(
@@ -96,14 +123,8 @@ fun ChatItemView(
             }
         }
         is ChatItem.User -> Row(Modifier.fillMaxWidth().padding(start = 48.dp), horizontalArrangement = Arrangement.End) {
-            // Burbuja propia: cristal con un velo de violeta y el canto morado.
-            val bubble = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
-            // Sin efecto de cristal: el cristal es solo de la barra superior, la caja de escribir y el botón de bajar.
-            Surface(
-                shape = bubble,
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                contentColor = MaterialTheme.colorScheme.onSurface,
-            ) {
+            val bubble = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 24.dp, bottomEnd = 7.dp)
+            Surface(shape = bubble, color = Color.Transparent, contentColor = LocalGlass.current.onAccent, modifier = Modifier.background(accentBrush(), bubble)) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                     item.attachments.forEach { file ->
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 4.dp)) {
@@ -124,18 +145,17 @@ fun ChatItemView(
                     }
                     if (item.queued || item.dropped) {
                         Text(
-                            if (item.queued) "En cola · Lemo lo leerá en su siguiente paso" else "Lemo se detuvo antes de leerlo",
+                            if (item.queued) "En cola · se leerá en el siguiente paso" else "Se detuvo antes de leerlo",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 4.dp),
                         )
                     }
                 }
             }
         }
-        is ChatItem.Error -> LemoRow {
+        is ChatItem.Error -> {
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = MaterialTheme.shapes.small,
                 color = MaterialTheme.colorScheme.errorContainer,
                 contentColor = MaterialTheme.colorScheme.onErrorContainer,
             ) {
@@ -146,33 +166,27 @@ fun ChatItemView(
                 }
             }
         }
-        is ChatItem.Lemo -> LemoRow(busy = item.streaming) {
+        is ChatItem.Lemo -> {
             Column(Modifier.fillMaxWidth()) {
+                if (who != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)) {
+                        val look = bots?.find { it.bot.id == who.id }?.bot?.look ?: LEMO_LOOK
+                        LemoAvatar(30.dp, look = look, busy = item.streaming)
+                        Spacer(Modifier.width(8.dp))
+                        Text(who.name, style = MaterialTheme.typography.titleSmall)
+                    }
+                }
                 if (item.streaming && item.text.isEmpty()) {
-                    TypingDots(Modifier.padding(top = 10.dp))
+                    // En la app ya se asoma quien trabaja (WhoWorks).
+                    if (compact || who != null) TypingDots(Modifier.padding(top = 6.dp))
+                } else if (item.notice != null) {
+                    NoticeCard(item.notice, onOpenChat)
                 } else {
-                    ReplyContent(item.text,item.streaming)
+                    ReplyContent(item.text, item.streaming)
                 }
-                item.files.forEach { file ->
-                    Spacer(Modifier.height(10.dp))
-                    FileCard(
-                        file = file,
-                        onDownload = { onDownload(item.key, file.id) },
-                        onOpen = onOpen,
-                    )
-                }
+                SharedFiles(item.files, media, onDownload = { onDownload(item.key, it) }, onOpen = onOpen)
             }
         }
-    }
-}
-
-/** Fila de Lemo: su cara pequeña a la izquierda y el contenido al lado. */
-@Composable
-private fun LemoRow(busy: Boolean = false, content: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-        LemoAvatar(size = 28.dp, busy = busy)
-        Spacer(Modifier.width(10.dp))
-        Box(Modifier.weight(1f)) { content() }
     }
 }
 
@@ -288,6 +302,8 @@ fun ApprovalCard(
     approval: PendingApproval,
     onAnswer: (id: String, allow: Boolean, choice: Int?) -> Unit,
     onOpenScreen: (() -> Unit)? = null,
+    /** Quién lo pide, si no es esta conversación. */
+    errand: String? = null,
 ) {
     val lines = approval.summary.lines()
     val first = lines.firstOrNull().orEmpty()
@@ -328,6 +344,7 @@ fun ApprovalCard(
                     color = accent,
                 )
             }
+            if (errand != null) ErrandOrigin(errand)
             Spacer(Modifier.height(10.dp))
             Text(first, style = MaterialTheme.typography.titleMedium)
             if (detail.isNotEmpty() && handoff) {
@@ -396,24 +413,50 @@ fun ApprovalCard(
     }
 }
 
-/** Línea de estado sobre la caja de escritura (lo que Lemo está haciendo ahora). */
+/** Quién pide el permiso o los datos cuando no es la conversación que se ve. */
 @Composable
-fun StatusLine(text: String) {
-    // Píldora de cristal: los mensajes pasan por debajo y el texto se sigue leyendo.
-    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-        GlassSurface(shape = RoundedCornerShape(50), strong = true, liquid = false) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+internal fun ErrandOrigin(who: String) {
+    Text(
+        who,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(top = 6.dp),
+    )
+}
+
+/** Lo que está haciendo ahora, dicho por él: se asoma por detrás de la caja de escribir mientras trabaja. */
+@Composable
+fun WhoWorks(status: String?, look: Look = LocalLook.current, talking: Boolean = false, size: Dp = 64.dp) {
+    // Al irse, se va diciendo lo último.
+    var last by remember { mutableStateOf("") }
+    if (status != null) last = status
+    AnimatedVisibility(
+        visible = status != null,
+        enter = slideInVertically(spring(dampingRatio = 0.62f, stiffness = 380f)) { it } + expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
+        exit = slideOutVertically { it } + shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            // La caja de escribir, que se dibuja después, le tapa la barbilla.
+            LemoAvatar(size, look = look, busy = true, talking = talking, modifier = Modifier.layout { measurable, constraints ->
+                val head = measurable.measure(constraints)
+                val hidden = (head.height * 0.14f).toInt()
+                layout(head.width, head.height - hidden) { head.place(0, 0) }
+            })
+            Spacer(Modifier.width(6.dp))
+            Surface(
+                shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomEnd = 18.dp, bottomStart = 5.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                shadowElevation = 3.dp,
             ) {
-                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(10.dp))
                 Text(
-                    text = text,
+                    last,
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
                 )
             }
         }

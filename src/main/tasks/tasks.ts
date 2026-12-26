@@ -1,7 +1,10 @@
 // Tareas programadas para los motores: la herramienta scheduled_tasks (ver tool.ts) se ejecuta aquí.
 // El cerebro del host y el escritorio (vía HostClient) implementan TasksBackend; el formato de los
 // resultados es el mismo en los dos. Las horas se muestran en la zona horaria del host.
+import type { Bot } from "../../shared/bots";
 import type { ScheduledTask, TaskCreate, TaskPatch, TaskSchedule, TasksResponse } from "../../shared/host-protocol";
+import { projectKey } from "../../shared/memory";
+import { watchText } from "../../shared/watch-text";
 
 export interface ITasks {
   /** true si hay dónde programar tareas (el cerebro del host, o un Lemo Host emparejado). */
@@ -20,6 +23,14 @@ export interface TasksBackend {
   update(id: string, patch: TaskPatch): Promise<ScheduledTask>;
   remove(id: string): Promise<void>;
   run(id: string): Promise<{ sessionId: string }>;
+}
+
+type Who = Pick<Bot, "id" | "name">;
+
+/** Quién las pide. Sin `self`, Lemo: las ve todas y puede encargárselas a un bot. Un bot solo ve y toca las suyas. */
+export interface TaskOwners {
+  self?: () => Who;
+  bots: () => readonly Who[];
 }
 
 const WEEKDAYS = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
@@ -133,14 +144,20 @@ export function scheduleWords(schedule: TaskSchedule, nowYear: number): string {
     }
     case "interval":
       return `cada ${humanInterval(schedule.minutes)}`;
+    case "watch":
+      return `${watchText(schedule)} (${schedule.target}), mirando cada ${humanInterval(schedule.minutes)}${schedule.once ? ", una sola vez" : ""}`;
   }
 }
 
-function taskLine(task: ScheduledTask, res: TasksResponse): string {
+function taskLine(task: ScheduledTask, res: TasksResponse, owner = ""): string {
   const nowYear = Number(res.now.slice(0, 4));
   const next = task.running
     ? "ejecutándose ahora"
-    : task.enabled && task.nextRunAt !== null
+    : task.enabled && task.schedule.kind === "watch"
+      ? task.watch?.error
+        ? `no puede mirar: ${task.watch.error}`
+        : "vigilando"
+      : task.enabled && task.nextRunAt !== null
       ? `próxima ${whenText(task.nextRunAt, res.timeZone)}`
       : "sin próxima ejecución";
   let last = "sin ejecuciones";
@@ -148,9 +165,10 @@ function taskLine(task: ScheduledTask, res: TasksResponse): string {
     last = `última ${LAST_LABEL[task.lastStatus]}`;
     if (task.lastStatus !== "ok" && task.lastError) last += ` (${task.lastError})`;
   }
-  const notify = task.notify === "always" ? "avisa siempre" : "avisa solo si la tarea lo pide";
+  const notify =
+    task.prompt === "" ? "solo avisa, sin usar IA" : task.notify === "always" ? "avisa siempre" : "avisa solo si la tarea lo pide";
   return (
-    `${task.id} «${task.title}» · ${scheduleWords(task.schedule, nowYear)} · ${task.enabled ? "activa" : "pausada"} · ` +
+    `${task.id} «${task.title}»${owner} · ${scheduleWords(task.schedule, nowYear)} · ${task.enabled ? "activa" : "pausada"} · ` +
     `${next} · ${last} · ${notify}`
   );
 }
@@ -166,7 +184,36 @@ function requireId(input: Dict): string {
 }
 
 export class HostTasks implements ITasks {
-  constructor(private readonly backend: TasksBackend) {}
+  constructor(private readonly backend: TasksBackend, private readonly who: TaskOwners = { bots: () => [] }) {}
+
+  private line(task: ScheduledTask, res: TasksResponse): string {
+    const owner = task.bot === undefined || this.who.self ? "" : ` · la hace ${this.who.bots().find((b) => b.id === task.bot)?.name ?? "un bot que ya no está"}`;
+    return taskLine(task, res, owner);
+  }
+
+  /** El id del bot que la hará; vacío es Lemo. undefined: no se ha dicho. */
+  private owner(name: unknown): string | undefined {
+    const self = this.who.self?.();
+    if (typeof name !== "string") return self?.id;
+    const key = projectKey(name);
+    if (self) {
+      if (key === "" || key === projectKey(self.name)) return self.id;
+      throw new Error("Aquí solo puedes programar tareas tuyas. Si es trabajo de otro, escríbeselo con la herramienta bots.");
+    }
+    if (key === "" || key === "lemo") return "";
+    const bots = this.who.bots();
+    const bot = bots.find((b) => projectKey(b.name) === key);
+    if (bot) return bot.id;
+    throw new Error(bots.length > 0 ? `No hay ningún bot que se llame así. Hay: ${bots.map((b) => b.name).join(", ")}.` : "El usuario aún no tiene bots.");
+  }
+
+  /** Un bot no toca las de los demás. */
+  private async mine(id: string): Promise<void> {
+    const self = this.who.self?.();
+    if (!self) return;
+    const task = (await this.backend.list()).items.find((t) => t.id === id);
+    if (!task || task.bot !== self.id) throw new Error("No tienes ninguna tarea con ese id. Las de los demás las lleva Lemo, desde la conversación principal.");
+  }
 
   isAvailable(): boolean {
     return this.backend.isAvailable();
@@ -211,30 +258,43 @@ export class HostTasks implements ITasks {
     switch (input.action) {
       case "list": {
         const res = await this.backend.list();
-        const lines = res.items.map((t) => `- ${taskLine(t, res)}`);
-        return ok([header(res), lines.length > 0 ? lines.join("\n") : "No hay tareas programadas."].join("\n"));
+        const self = this.who.self?.();
+        const items = self ? res.items.filter((t) => t.bot === self.id) : res.items;
+        const lines = items.map((t) => `- ${this.line(t, res)}`);
+        const others = res.items.length - items.length;
+        return ok([
+          header(res),
+          lines.length > 0 ? lines.join("\n") : self ? "No tienes tareas programadas." : "No hay tareas programadas.",
+          ...(others > 0 ? [`Hay ${others === 1 ? "otra que no es tuya: la" : `otras ${others} que no son tuyas: las`} lleva Lemo, desde la conversación principal.`] : []),
+        ].join("\n"));
       }
       case "create": {
-        const task = await this.backend.create(pick(input, CREATE_KEYS) as unknown as TaskCreate);
+        const bot = this.owner(input.bot);
+        const task = await this.backend.create({ ...pick(input, CREATE_KEYS), ...(bot ? { bot } : {}) } as unknown as TaskCreate);
         const res = await this.backend.list();
-        return ok(`${header(res)}\nTarea programada: ${taskLine(task, res)}.`);
+        const mine = bot && this.who.self ? " La harás tú, y lo que avises quedará en tu conversación con el usuario." : "";
+        return ok(`${header(res)}\nTarea programada: ${this.line(task, res)}.${mine}`);
       }
       case "update": {
         const id = requireId(input);
-        const patch = pick(input, CREATE_KEYS) as TaskPatch;
+        await this.mine(id);
+        const bot = this.owner(input.bot);
+        const patch = { ...pick(input, CREATE_KEYS), ...(typeof input.bot === "string" ? { bot } : {}) } as TaskPatch;
         if (Object.keys(patch).length === 0) throw new Error("Indica qué cambiar en la tarea.");
         const task = await this.backend.update(id, patch);
         const res = await this.backend.list();
-        return ok(`${header(res)}\nTarea actualizada: ${taskLine(task, res)}.`);
+        return ok(`${header(res)}\nTarea actualizada: ${this.line(task, res)}.`);
       }
       case "delete": {
         const id = requireId(input);
+        await this.mine(id);
         await this.backend.remove(id);
         const res = await this.backend.list();
         return ok(`${header(res)}\nTarea ${id} borrada.`);
       }
       case "run_now": {
         const id = requireId(input);
+        await this.mine(id);
         await this.backend.run(id);
         const res = await this.backend.list();
         const title = res.items.find((t) => t.id === id)?.title;

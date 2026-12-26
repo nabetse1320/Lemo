@@ -13,7 +13,7 @@ export const PC_TOOL_DESCRIPTION =
   "Excel de ventas en mi PC», «¿qué tengo abierto en el PC?». Escribe en `task` el encargo completo y autocontenido, en " +
   "español, con todo lo que el Lemo del PC necesita saber (no ve esta conversación). Espera hasta que termine (puede " +
   "tardar minutos). Si la respuesta dice que no está conectado o no acepta encargos, explícale al usuario cómo activarlo: " +
-  "en el PC, Ajustes → General → Avisos → «Aceptar encargos del portátil».";
+  "en el PC, Ajustes → Dispositivos → «Aceptar encargos del portátil».";
 
 export const PC_TOOL_PARAMETERS = {
   type: "object",

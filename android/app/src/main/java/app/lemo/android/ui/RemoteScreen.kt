@@ -39,7 +39,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AccountBox
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
@@ -57,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.core.view.WindowCompat
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -97,7 +97,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
-// Pantalla del portátil en el móvil: se ve en directo (una captura tras otra) y se controla con toques.
+// Pantalla del portátil en el móvil: se ve en directo (ver RemoteControl) y se controla con toques.
 // Toque = clic, doble toque = doble clic, mantener = clic derecho, pellizcar = ampliar, arrastrar
 // (con zoom) = moverse. Pensada para iniciar sesión o resolver un captcha cuando Lemo pide ayuda.
 
@@ -120,6 +120,7 @@ fun RemoteScreen(vm: AppViewModel) {
     BackHandler(onBack = vm::closeRemoteScreen)
     KeepCapturingWhileVisible(vm)
     AllowRotation()
+    LightStatusBar()
 
     var keyboard by rememberSaveable { mutableStateOf(false) }
     var showHelp by rememberSaveable { mutableStateOf(true) }
@@ -221,7 +222,7 @@ fun RemoteScreen(vm: AppViewModel) {
     }
 }
 
-/** «En directo» si la última captura es reciente; si no, el error o «Conectando…». */
+/** «En directo» si hay imagen y sin error; si no, el error o «Conectando…». */
 @Composable
 private fun LiveStatus(ui: RemoteUi) {
     val text = when {
@@ -240,7 +241,7 @@ private fun LiveStatus(ui: RemoteUi) {
     }
 }
 
-/** Pide capturas solo mientras la pantalla está delante (no en segundo plano). */
+/** Ve la pantalla solo mientras está delante: en segundo plano o al salir se corta. */
 @Composable
 private fun KeepCapturingWhileVisible(vm: AppViewModel) {
     val owner = LocalLifecycleOwner.current
@@ -269,6 +270,18 @@ private fun AllowRotation() {
         val previous = activity.requestedOrientation
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         onDispose { activity.requestedOrientation = previous }
+    }
+}
+
+/** Esta pantalla es siempre negra: la hora y la batería, en blanco también con el tema claro. */
+@Composable
+private fun LightStatusBar() {
+    val window = (LocalContext.current as? Activity)?.window ?: return
+    DisposableEffect(window) {
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        val previous = bars.isAppearanceLightStatusBars
+        bars.isAppearanceLightStatusBars = false
+        onDispose { bars.isAppearanceLightStatusBars = previous }
     }
 }
 
@@ -508,8 +521,3 @@ private fun BarKey(label: String, enabled: Boolean, onClick: () -> Unit) {
         Text(label, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
     }
 }
-
-/** Acceso desde la lista de conversaciones. */
-@Composable
-fun RemoteEntry(onClick: () -> Unit) =
-    EntryRow(Icons.Filled.AccountBox, "Pantalla del portátil", "Verla y controlarla desde aquí (iniciar sesión, captchas…)", onClick)

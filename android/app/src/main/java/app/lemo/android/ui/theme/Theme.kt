@@ -2,6 +2,8 @@ package app.lemo.android.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
@@ -9,15 +11,23 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.lemo.android.protocol.LEMO_COLOR
+import app.lemo.android.ui.LEMO_LOOK
+import app.lemo.android.ui.LocalLook
+import app.lemo.android.ui.Look
+import app.lemo.android.ui.botColor
 
-// Paleta morada de «cristal líquido» (la misma del escritorio, src/renderer/styles.css): violeta
-// #A77BFF, orquídea #D86BFF y tinta #1E1335. Las superficies de cristal están en Glass.kt; aquí van
-// los colores opacos que usan los diálogos, menús y campos.
+// La app se viste del color de con quién se habla: violeta con Lemo y el suyo con cada bot (LookTheme).
+// Las superficies de cristal están en Glass.kt; aquí van los colores opacos. De los esquemas de abajo
+// solo cambia con el color lo que lleva acento o tiñe el fondo (`tinted`): textos y errores, no.
 object LemoColors {
     val Accent = Color(0xFFA77BFF)
     val AccentDeep = Color(0xFF7A45F0)
@@ -92,9 +102,10 @@ private val DarkScheme = darkColorScheme(
 private val base = Typography()
 
 private val LemoTypography = base.copy(
-    headlineSmall = base.headlineSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 24.sp, lineHeight = 30.sp),
-    titleLarge = base.titleLarge.copy(fontWeight = FontWeight.SemiBold, fontSize = 20.sp, lineHeight = 26.sp),
-    titleMedium = base.titleMedium.copy(fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 22.sp),
+    headlineLarge = base.headlineLarge.copy(fontWeight = FontWeight.Black, fontSize = 32.sp, lineHeight = 36.sp, letterSpacing = (-0.8).sp),
+    headlineSmall = base.headlineSmall.copy(fontWeight = FontWeight.ExtraBold, fontSize = 25.sp, lineHeight = 30.sp, letterSpacing = (-0.4).sp),
+    titleLarge = base.titleLarge.copy(fontWeight = FontWeight.ExtraBold, fontSize = 21.sp, lineHeight = 26.sp, letterSpacing = (-0.3).sp),
+    titleMedium = base.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = 16.sp, lineHeight = 22.sp),
     titleSmall = base.titleSmall.copy(fontWeight = FontWeight.SemiBold),
     bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 23.sp, letterSpacing = 0.1.sp),
     bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, letterSpacing = 0.1.sp),
@@ -102,23 +113,88 @@ private val LemoTypography = base.copy(
 )
 
 private val LemoShapes = Shapes(
-    extraSmall = RoundedCornerShape(8.dp),
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-    extraLarge = RoundedCornerShape(28.dp),
+    extraSmall = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(20.dp),
+    large = RoundedCornerShape(26.dp),
+    extraLarge = RoundedCornerShape(32.dp),
 )
 
-/** Tema Material 3 con la paleta morada de Lemo y su cristal; sigue el modo claro/oscuro del sistema. */
+private val Night = Color(0xFF0D0A16)
+
+internal fun contrast(a: Color, b: Color): Float {
+    val (x, y) = listOf(a.luminance() + 0.05f, b.luminance() + 0.05f)
+    return maxOf(x, y) / minOf(x, y)
+}
+
+/** Lo acerca a `to` lo justo para que se lea sobre `on`. */
+internal fun Color.readableOn(on: Color, to: Color, ratio: Float): Color =
+    (0..20).map { lerp(this, to, it / 20f) }.first { contrast(it, on) >= ratio || it == to }
+
+/** El color del bot o de Lemo, para lo que no lleva la cara. */
+private fun accentOf(look: Look): Color = if (look.color == LEMO_COLOR) LemoColors.AccentDeep else botColor(look.color)
+
+private fun ColorScheme.tinted(c: Color, dark: Boolean): ColorScheme {
+    fun tone(base: Color, share: Float) = lerp(base, c, share)
+    return if (dark) {
+        val primary = c.readableOn(Color(0xFF1C1826), Color.White, 7f)
+        copy(
+            primary = primary,
+            onPrimary = lerp(c, Color.Black, 0.72f),
+            primaryContainer = tone(Color(0xFF1E1B28), 0.3f),
+            onPrimaryContainer = lerp(c, Color.White, 0.8f),
+            secondaryContainer = tone(Color(0xFF24212E), 0.12f),
+            background = tone(Night, 0.05f),
+            surface = tone(Color(0xFF14111D), 0.05f),
+            surfaceVariant = tone(Color(0xFF26232F), 0.1f),
+            surfaceContainerLowest = tone(Color(0xFF0B0912), 0.04f),
+            surfaceContainerLow = tone(Color(0xFF16131F), 0.06f),
+            surfaceContainer = tone(Color(0xFF1B1825), 0.07f),
+            surfaceContainerHigh = tone(Color(0xFF221F2D), 0.09f),
+            surfaceContainerHighest = tone(Color(0xFF2A2736), 0.1f),
+            outlineVariant = tone(Color(0xFF34313F), 0.12f),
+        )
+    } else {
+        val primary = c.readableOn(Color(0xFFF4F1FA), Color.Black, 5f)
+        copy(
+            primary = primary,
+            primaryContainer = lerp(c, Color.White, 0.8f),
+            onPrimaryContainer = lerp(c, Night, 0.62f),
+            secondaryContainer = tone(Color(0xFFF1EFF6), 0.08f),
+            background = tone(Color(0xFFFBFAFD), 0.05f),
+            surface = tone(Color(0xFFFCFBFE), 0.03f),
+            surfaceVariant = tone(Color(0xFFEDEBF3), 0.07f),
+            surfaceContainerLow = tone(Color(0xFFFAF9FC), 0.04f),
+            surfaceContainer = tone(Color(0xFFF6F5FA), 0.05f),
+            surfaceContainerHigh = tone(Color(0xFFF1EFF6), 0.06f),
+            surfaceContainerHighest = tone(Color(0xFFEAE8F1), 0.07f),
+            outlineVariant = tone(Color(0xFFDEDBE6), 0.1f),
+        )
+    }
+}
+
+/** Todo lo de dentro se ve con la cara y el color de [look]: el del bot con el que se habla, o el de Lemo. */
+@Composable
+fun LookTheme(look: Look, content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val accent = accentOf(look)
+    val scheme = remember(accent, dark) { (if (dark) DarkScheme else LightScheme).tinted(accent, dark) }
+    val glass = remember(accent, dark) { glassOf(accent, dark, scheme.primary) }
+    CompositionLocalProvider(LocalLook provides look, LocalGlass provides glass) {
+        MaterialTheme(colorScheme = scheme, typography = MaterialTheme.typography, shapes = MaterialTheme.shapes, content = content)
+    }
+}
+
+/** Tema Material 3 de la app, con los colores de Lemo; sigue el modo claro/oscuro del sistema. */
 @Composable
 fun LemoTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
-    CompositionLocalProvider(LocalGlass provides if (dark) DarkGlass else LightGlass) {
+    CompositionLocalProvider(LocalContentColor provides if (dark) DarkScheme.onSurface else LightScheme.onSurface) {
         MaterialTheme(
             colorScheme = if (dark) DarkScheme else LightScheme,
             typography = LemoTypography,
             shapes = LemoShapes,
-            content = content,
+            content = { LookTheme(LEMO_LOOK, content) },
         )
     }
 }

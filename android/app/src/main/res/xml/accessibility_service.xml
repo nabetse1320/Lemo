@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Servicio de accesibilidad de Lemo (phone/LemoAccessibilityService.kt): solo actúa cuando el
-     cerebro lo pide y el usuario encendió «Controlar el teléfono» en Lemo flotante. -->
+     cerebro lo pide y el usuario encendió «Controlar el teléfono» en Lemo flotante.
+     Sin accessibilityFlags: arranca dormido y se despierta al usarlo. typeAnnouncement no se usa,
+     pero sin él las páginas web no hacen caso a los toques (ver IDLE_EVENTS en el servicio).
+     Sin canPerformGestures a propósito: con él, Android filtra todos los toques del usuario. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityEventTypes="typeAnnouncement"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
-    android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:description="@string/accessibility_description"
     android:notificationTimeout="200"

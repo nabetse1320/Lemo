@@ -1,13 +1,17 @@
 package app.lemo.android.ui
 
+import app.lemo.android.data.SessionPages
 import androidx.compose.ui.graphics.ImageBitmap
 import app.lemo.android.data.ProbeResult
 import app.lemo.android.files.SavedFile
 import app.lemo.android.protocol.BrainStatus
+import app.lemo.android.protocol.Notice
+import app.lemo.android.protocol.SavedMemory
 import app.lemo.android.protocol.ScheduledTask
 import app.lemo.android.protocol.SessionSummary
 import app.lemo.android.protocol.SharedFile
 import app.lemo.android.protocol.TaskRun
+import app.lemo.android.protocol.Who
 
 /** Pantallas de la app (navegación sencilla por estado). */
 enum class Screen { Pairing, Sessions, Chat, Tasks, TaskDetail, Remote }
@@ -46,6 +50,9 @@ data class TaskDetailUi(
     val expandedRunId: String? = null,
 )
 
+/** Ajuste del móvil que conviene tocar al activar los avisos: batería (conexión permanente) o inicio automático (FCM). */
+enum class AlertsHelp { Battery, Autostart }
+
 /** Formulario de emparejamiento. */
 data class PairingUi(
     val address: String = "",
@@ -60,12 +67,17 @@ data class PairingUi(
 
 /** Lista de conversaciones. */
 data class SessionsUi(
-    val items: List<SessionSummary> = emptyList(),
+    val pages: SessionPages = SessionPages(),
+    /** Refresco que se enseña: al tirar de la lista o sin nada que mostrar todavía. */
     val refreshing: Boolean = false,
     val loaded: Boolean = false,
     val error: String? = null,
+    /** Lo que se ve es la copia guardada o la última vez que se pudo: puede no estar al día. */
+    val stale: Boolean = false,
     /** Estado del cerebro del host (para el aviso "no está conectado a ChatGPT"). */
     val brain: BrainStatus? = null,
+    /** Conversaciones en las que Lemo está trabajando ahora. */
+    val working: Set<String> = emptySet(),
 )
 
 /** Estado de la descarga de un archivo compartido. */
@@ -100,13 +112,28 @@ sealed interface ChatItem {
         val text: String,
         val streaming: Boolean,
         val files: List<FileItem>,
+        /** El resultado de un encargo o de una tarea, o un mensaje entre bots. */
+        val notice: Notice? = null,
+        /** En un grupo, el bot que lo dice. */
+        val who: Who? = null,
     ) : ChatItem
 
     data class Error(override val key: Long, val text: String) : ChatItem
 
     /** Línea informativa centrada (aviso de reinicio, cambio de pantalla…). */
     data class Note(override val key: Long, val text: String) : ChatItem
+
+    /** Principio de un día en la conversación principal («20261224»). */
+    data class Day(override val key: Long, val day: String) : ChatItem
+
+    /** Recuerdos que Lemo guardó por su cuenta, con «Deshacer». */
+    data class Memories(override val key: Long, val items: List<SavedMemory>, val undo: UndoState = UndoState.READY) : ChatItem
+
+    /** Plan de la petición en curso; se actualiza en su sitio (ver Plan.kt). */
+    data class PlanCard(override val key: Long, val plan: Plan) : ChatItem
 }
+
+enum class UndoState { READY, WORKING, DONE }
 
 /** Vista previa en vivo de la pantalla del host (remote_screen). */
 data class ScreenPreview(
@@ -125,6 +152,8 @@ data class CallUi(
     val speaking: Boolean = false,
     /** Lo que va reconociendo mientras el usuario habla. */
     val heard: String = "",
+    /** Se le puede cortar hablando mientras lee. */
+    val voiceInterrupt: Boolean = false,
 )
 
 /** Conversación abierta. `sessionId` null = conversación nueva. */
@@ -137,6 +166,8 @@ data class ChatUi(
     /** Lemo está respondiendo: muestra "Detener" en lugar de "Enviar". */
     val busy: Boolean = false,
     val status: String? = null,
+    /** En un grupo, a quién le toca. */
+    val speaker: Who? = null,
     val input: String = "",
     /** Envío en curso (hasta recibir el id de la conversación). */
     val sending: Boolean = false,
@@ -147,6 +178,17 @@ data class ChatUi(
     val screenDismissed: Boolean = false,
     /** Pantalla que controla Lemo ("host" o "pc"); para avisar de cambios. */
     val screenTarget: String? = null,
+    /** Se ve la copia guardada y no se pudo poner al día. */
+    val stale: Boolean = false,
+    /** Se están preparando los archivos compartidos: aún no se puede enviar. */
+    val preparing: Boolean = false,
+    /** Solo en las que no se acaban: hay días anteriores a este, y si se están cargando. */
+    val older: String? = null,
+    val loadingOlder: Boolean = false,
+    /** Última respuesta que ya estaba al abrirla: Lemo flotante no la anuncia como nueva. */
+    val openedWith: Long? = null,
+    /** Conversaciones desde las que se llegó aquí por un enlace o un encargo: «Atrás» vuelve a la última. */
+    val trail: List<String> = emptyList(),
 )
 
 /** Archivo adjunto del chat: elegido para enviar o ya enviado (se sube a ~/Lemo/Recibidos en el portátil). */

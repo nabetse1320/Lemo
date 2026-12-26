@@ -58,10 +58,25 @@ class EventCursor {
     }
 }
 
-/** Espera antes de reintentar la conexión SSE: 1, 2, 5 y luego 10 segundos. */
+/**
+ * Espera antes de reintentar la conexión SSE. Con la app delante: 1, 2, 5 y luego 10 segundos. En
+ * segundo plano sigue creciendo hasta 1 minuto para no gastar batería. Sin red no sirve insistir: se
+ * espera al aviso del sistema, con un reintento lento por si no llega.
+ */
 object ReconnectBackoff {
-    private val delaysMs = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
+    private val foregroundMs = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
+    private val backgroundMs = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L, 20_000L, 40_000L, 60_000L)
 
-    /** Retraso para el intento número `attempt` (0 = primero). */
-    fun delayMs(attempt: Int): Long = delaysMs[attempt.coerceIn(0, delaysMs.lastIndex)]
+    const val OFFLINE_FOREGROUND_MS = 30_000L
+    const val OFFLINE_BACKGROUND_MS = 5 * 60_000L
+
+    /**
+     * Retraso para el intento número `attempt` (0 = primero). Si no se puede saber si hay red,
+     * `hasNetwork` debe ser true: así se reintenta siempre.
+     */
+    fun delayMs(attempt: Int, hasNetwork: Boolean = true, foreground: Boolean = true): Long {
+        if (!hasNetwork) return if (foreground) OFFLINE_FOREGROUND_MS else OFFLINE_BACKGROUND_MS
+        val delays = if (foreground) foregroundMs else backgroundMs
+        return delays[attempt.coerceIn(0, delays.lastIndex)]
+    }
 }

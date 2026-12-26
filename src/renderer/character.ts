@@ -2,11 +2,14 @@ import { LAYOUT } from "../shared/types";
 import type { CharacterState, WindowLayout } from "../shared/types";
 import { characterScreenPos, getLayout, loadSavedPosition, savePosition } from "./layout";
 import type { Point } from "./layout";
-import { BUILTIN_EXPRESSIONS, DEFAULT_COLOR, DEFAULT_MOUTH, normalizeEmoji, type FaceExpression } from "../shared/expressions";
+import { BUILTIN_EXPRESSIONS, DEFAULT_COLOR, normalizeEmoji, type FaceExpression } from "../shared/expressions";
+import type { Bot } from "../shared/bots";
+import { FACES, faceDef, faceFor, facePalette, type FaceDef } from "../shared/faces";
+import { paletteVars, shapesSvg } from "./face-svg";
 
 /**
  * Lemo: robotito dentro de un monitor, animado en SVG (la cara azul vive en la pantalla y la
- * antena usa la clase lemo-sprout). Los estados son clases CSS en la raíz (state-*);
+ * antena usa la clase lemo-sprout). Con un bot se pone su cara y su color (setLook, shared/faces.ts). Los estados son clases CSS en la raíz (state-*);
  * las animaciones de aparición, desaparición, parpadeo y arrastre usan Web Animations.
  * La posición dentro de la ventana la fija main (evento "layout", ver applyLayout); al arrastrar
  * se pide a main que mueva la ventana (moveCharacterTo) y la posición se guarda en pantalla.
@@ -14,16 +17,19 @@ import { BUILTIN_EXPRESSIONS, DEFAULT_COLOR, DEFAULT_MOUTH, normalizeEmoji, type
 
 const STATES: readonly CharacterState[] = ["idle", "listening", "thinking", "talking", "working", "error"];
 
+/** La luz de la pantalla: ojos, boca y antena. */
+const GLOW = "var(--face-glow, #B98CFF)";
+
 const SVG_MARKUP = `
 <svg class="lemo-svg" viewBox="0 0 160 160" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
   <defs>
     <linearGradient id="lemo-case-grad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#F8F5FE"/>
-      <stop offset="1" stop-color="#CBC2DE"/>
+      <stop offset="0" style="stop-color:var(--face-shell-top, #F8F5FE)"/>
+      <stop offset="1" style="stop-color:var(--face-shell-bottom, #CBC2DE)"/>
     </linearGradient>
     <linearGradient id="lemo-screen-grad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1F1442"/>
-      <stop offset="1" stop-color="#0B0620"/>
+      <stop offset="0" style="stop-color:var(--face-screen-top, #1F1442)"/>
+      <stop offset="1" style="stop-color:var(--face-screen-bottom, #0B0620)"/>
     </linearGradient>
     <linearGradient id="lemo-stand-grad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#97A3B4"/>
@@ -44,43 +50,31 @@ const SVG_MARKUP = `
   <ellipse class="lemo-shadow" cx="80" cy="151" rx="38" ry="5.5" fill="#0D1A2B" opacity="0.22"/>
   <g class="lemo-lean">
     <g class="lemo-float">
-      <g class="lemo-sprout">
-        <path d="M80 30 L80 15" fill="none" stroke="#8C98AA" stroke-width="3.2" stroke-linecap="round"/>
-        <circle class="lemo-antenna-glow" cx="80" cy="11" r="7" fill="#B98CFF" opacity="0.35"/>
-        <circle cx="80" cy="11" r="4.4" fill="#E2C8FF"/>
-        <circle cx="78.5" cy="9.5" r="1.4" fill="#FFFFFF" opacity="0.9"/>
-      </g>
+      <g class="lemo-sprout"></g>
       <rect x="71" y="119" width="18" height="17" rx="3" fill="url(#lemo-stand-grad)"/>
-      <rect x="52" y="134" width="56" height="9" rx="4.5" fill="url(#lemo-case-grad)" stroke="#A7B2C1" stroke-width="1"/>
-      <rect x="10" y="60" width="10" height="26" rx="4" fill="#B3BECD"/>
-      <rect x="140" y="60" width="10" height="26" rx="4" fill="#B3BECD"/>
-      <rect class="lemo-body" x="16" y="28" width="128" height="94" rx="20" fill="url(#lemo-case-grad)" stroke="#A7B2C1" stroke-width="1.2"/>
+      <rect x="52" y="134" width="56" height="9" rx="4.5" fill="url(#lemo-case-grad)" style="stroke:var(--face-edge, #A7B2C1)" stroke-width="1"/>
+      <g style="fill:var(--face-ear, #B3BECD)"><rect x="10" y="60" width="10" height="26" rx="4"/><rect x="140" y="60" width="10" height="26" rx="4"/></g>
+      <rect class="lemo-body" x="16" y="28" width="128" height="94" rx="20" fill="url(#lemo-case-grad)" stroke-width="1.2"/>
       <rect x="26" y="31.5" width="64" height="4" rx="2" fill="#FFFFFF" opacity="0.75"/>
       <rect x="28" y="40" width="104" height="70" rx="11" fill="url(#lemo-screen-grad)"/>
       <rect x="28" y="40" width="104" height="70" rx="11" fill="url(#lemo-scanlines)"/>
-      <circle class="lemo-led" cx="128" cy="116" r="2" fill="#B98CFF"/>
+      <circle class="lemo-led" cx="128" cy="116" r="2" style="fill:${GLOW}"/>
       <g class="lemo-face" filter="url(#lemo-glow)">
-        <rect class="lemo-blush" x="35" y="89" width="13" height="4" rx="2" fill="#B98CFF" opacity="0.35"/>
-        <rect class="lemo-blush" x="112" y="89" width="13" height="4" rx="2" fill="#B98CFF" opacity="0.35"/>
-        <g class="eye eye-l">
-          <g class="pupil">
-            <rect x="47" y="59" width="16" height="22" rx="8" fill="#B98CFF"/>
-            <rect x="51.5" y="62.5" width="5" height="6.5" rx="2.5" fill="#E8F8FF" opacity="0.9"/>
-          </g>
+        <g class="lemo-blush" style="fill:${GLOW}" opacity="0.35"><rect x="35" y="89" width="13" height="4" rx="2"/><rect x="112" y="89" width="13" height="4" rx="2"/></g>
+        <g class="face-extra"></g>
+        <g class="eye eye-l"><g class="pupil"></g></g>
+        <g class="eye eye-r"><g class="pupil"></g></g>
+        <g fill="none" style="stroke:${GLOW}" stroke-linecap="round" stroke-linejoin="round">
+          <path class="lemo-brow" d="M44 54 L63 49" stroke-width="3"/>
+          <path class="lemo-brow" d="M116 54 L97 49" stroke-width="3"/>
+          <path class="mouth-smile" stroke-width="3.4"/>
         </g>
-        <g class="eye eye-r">
-          <g class="pupil">
-            <rect x="97" y="59" width="16" height="22" rx="8" fill="#B98CFF"/>
-            <rect x="101.5" y="62.5" width="5" height="6.5" rx="2.5" fill="#E8F8FF" opacity="0.9"/>
-          </g>
-        </g>
-        <path class="lemo-brow" d="M44 54 L63 49" fill="none" stroke="#B98CFF" stroke-width="3" stroke-linecap="round"/>
-        <path class="lemo-brow" d="M116 54 L97 49" fill="none" stroke="#B98CFF" stroke-width="3" stroke-linecap="round"/>
-        <path class="mouth-smile" d="M71 92 Q80 100 89 92" fill="none" stroke="#B98CFF" stroke-width="3.4" stroke-linecap="round"/>
-        <rect class="mouth-open" x="73" y="89" width="14" height="10" rx="5" fill="#B98CFF"/>
+        <g class="mouth-more"></g>
+        <rect class="mouth-open" x="73" y="89" width="14" height="10" rx="5" style="fill:${GLOW}"/>
       </g>
       <path d="M32 104 L32 48 Q32 44 36 44 L64 44 Z" fill="#FFFFFF" opacity="0.05"/>
-      <g class="lemo-think" fill="#B98CFF">
+      <g class="face-front"></g>
+      <g class="lemo-think" style="fill:${GLOW}">
         <circle class="dot" cx="30" cy="20" r="3"/>
         <circle class="dot" cx="41" cy="13" r="3.6"/>
         <circle class="dot" cx="54" cy="7" r="4.2"/>
@@ -125,7 +119,6 @@ type Tone = string;
 const EXPRESSION_MIN_MS = 1400;
 /** Expresiones como mucho en cola: si llegan más deprisa, se descartan las más antiguas. */
 const EXPRESSION_QUEUE_MAX = 6;
-const MOUTH_COLOR = "#B98CFF";
 
 /** Sustituye el código (bloques, también sin cerrar, y en línea) por espacios: conserva las posiciones. */
 function maskCode(text: string): string {
@@ -193,6 +186,14 @@ const HOP_FRAMES: Keyframe[] = [
   { transform: "translateY(-8px) scale(0.98, 1.04)", offset: 0.4 },
   { transform: "translateY(0) scale(1.03, 0.97)", offset: 0.75 },
   { transform: "translateY(0) scale(1, 1)" },
+];
+
+/** La pantalla se enciende otra vez, ya con la otra cara. */
+const TURN_ON_FRAMES: Keyframe[] = [
+  { transform: "scale(0.1, 0.02)", opacity: 0, offset: 0 },
+  { transform: "scale(1, 0.03)", opacity: 1, offset: 0.35 },
+  { transform: "scale(1, 1.08)", offset: 0.75 },
+  { transform: "scale(1, 1)", offset: 1 },
 ];
 
 const SPARKLE_COUNT = 6;
@@ -286,6 +287,9 @@ export class Character {
   private saveOnLayout = false;
   /** Animación de la boca de la palabra que suena. */
   private mouthAnim: Animation | null = null;
+  private face: FaceDef = FACES[0];
+  /** Cara y color puestos. */
+  private look = "";
 
   constructor(parent: HTMLElement, hooks: CharacterHooks) {
     this.hooks = hooks;
@@ -296,10 +300,40 @@ export class Character {
     this.el.setAttribute("aria-label", "Lemo: abrir o cerrar el chat");
     this.el.innerHTML = SVG_MARKUP;
     parent.appendChild(this.el);
+    this.setLook(undefined);
 
     this.bindPointer();
     this.bindPupils();
     this.scheduleBlink();
+  }
+
+  /** Se pone la cara y los colores de un bot; sin él, los de Lemo. */
+  setLook(bot: Pick<Bot, "id" | "name" | "color" | "face"> | undefined): void {
+    const id = bot ? faceFor(bot) : FACES[0].id;
+    const look = `${id} ${bot?.color ?? ""}`;
+    this.el.setAttribute("aria-label", `${bot?.name ?? "Lemo"}: abrir o cerrar el chat`);
+    if (look === this.look) return;
+    const first = this.look === "";
+    this.look = look;
+    this.clearExpression();
+    const f = (this.face = faceDef(id));
+    const fill = (selector: string, html: string) => { this.el.querySelector(selector)!.innerHTML = html; };
+    fill(".lemo-sprout", shapesSvg(f.top));
+    fill(".face-front", shapesSvg(f.front));
+    fill(".face-extra", shapesSvg(f.extra));
+    fill(".eye-l .pupil", shapesSvg(f.left));
+    fill(".eye-r .pupil", shapesSvg(f.right));
+    fill(".mouth-more", shapesSvg(f.mouthExtra));
+    this.el.querySelector(".mouth-smile")!.setAttribute("d", f.mouth);
+    this.el.querySelector<SVGGElement>(".lemo-blush")!.style.display = f.blush ? "" : "none";
+    this.el.classList.toggle("still-top", !f.sways);
+    const svg = this.el.querySelector<SVGSVGElement>(".lemo-svg")!;
+    svg.removeAttribute("style");
+    if (bot) for (const [name, value] of Object.entries(paletteVars(facePalette(bot.color)))) svg.style.setProperty(name, value);
+    if (first || this.busy || prefersReducedMotion()) return;
+    this.spawnSparkles();
+    this.hop();
+    this.el.querySelector(".lemo-face")!.animate(TURN_ON_FRAMES, { duration: 420, easing: "ease-out" });
   }
 
   /** true mientras el usuario arrastra al personaje. */
@@ -446,17 +480,20 @@ export class Character {
     if (def.eyes && def.hideEyes !== 'none') {
       face.querySelectorAll<SVGGElement>('.eye').forEach((eye) => {
         const side = eye.classList.contains('eye-l') ? 'left' : 'right';
-        if (def.hideEyes === 'both' || def.hideEyes === side) eye.style.visibility = 'hidden';
+        // Con un solo visor, el ojo es todo él.
+        if (def.hideEyes === 'both' || def.hideEyes === side || this.face.right.length === 0) eye.style.visibility = 'hidden';
       });
     }
-    const smile = face.querySelector('.mouth-smile')!;
-    smile.setAttribute('d', def.mouth || DEFAULT_MOUTH);
-    if (def.color !== DEFAULT_COLOR) smile.setAttribute('stroke', def.color);
+    const color = def.color === DEFAULT_COLOR ? 'var(--face-glow, #C69AFF)' : def.color;
+    const smile = face.querySelector<SVGPathElement>('.mouth-smile')!;
+    smile.setAttribute('d', def.mouth || this.face.mouth);
+    if (def.mouth) this.el.classList.add('own-mouth');
+    if (def.color !== DEFAULT_COLOR) smile.style.stroke = def.color;
     const detail = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     detail.setAttribute('class', 'reply-detail');
     detail.setAttribute('d', `${def.eyes} ${def.accent}`.trim() || 'M0 0');
     detail.setAttribute('fill', 'none');
-    detail.setAttribute('stroke', def.color);
+    detail.style.stroke = color;
     detail.setAttribute('stroke-width', '4');
     detail.setAttribute('stroke-linecap', 'round');
     detail.setAttribute('stroke-linejoin', 'round');
@@ -478,9 +515,10 @@ export class Character {
     if (!detail) return;
     detail.remove();
     this.el.querySelectorAll<SVGGElement>('.eye').forEach(eye => eye.style.removeProperty('visibility'));
-    const smile = this.el.querySelector('.mouth-smile')!;
-    smile.setAttribute('d', DEFAULT_MOUTH);
-    smile.setAttribute('stroke', MOUTH_COLOR);
+    const smile = this.el.querySelector<SVGPathElement>('.mouth-smile')!;
+    smile.setAttribute('d', this.face.mouth);
+    smile.style.stroke = '';
+    this.el.classList.remove('own-mouth');
   }
 
   setState(next: CharacterState): void {

@@ -1,16 +1,21 @@
+import { parseLocalVoice } from "../shared/local-voice";
 import { stripMarkdown } from "./markdown";
+import { LocalPlayback } from "./voice-local";
 
 /**
- * Lectura en voz alta (speechSynthesis): lista de voces instaladas, elección de voz y reproducción
- * por trozos. Chromium/Windows puede cortar en silencio los textos muy largos, así que se reparten
- * en trozos cortos que se encolan uno detrás de otro.
+ * Lectura en voz alta: cola de lecturas, voces instaladas en Windows (speechSynthesis) y voces de Lemo
+ * (voice-local.ts). Chromium/Windows puede cortar en silencio los textos muy largos, así que se
+ * reparten en trozos cortos que se encolan uno detrás de otro.
  */
 
 /** Longitud máxima de cada trozo, en caracteres. */
 const MAX_CHUNK = 220;
 
 export interface SpeakOptions {
-  /** Nombre de la voz (SpeechSynthesisVoice.name). "" = automática (la primera en español). */
+  /**
+   * Nombre de la voz de Windows (SpeechSynthesisVoice.name), voz de Lemo (shared/local-voice.ts) o
+   * "" = automática (la primera de Windows en español).
+   */
   voiceName: string;
   /** Velocidad: 1 = normal. */
   rate: number;
@@ -23,6 +28,11 @@ export interface SpeakEvents {
   onStart?(): void;
   /** La lectura termina: al acabar, por error o al cancelarla. */
   onEnd?(): void;
+  /**
+   * La voz de Lemo elegida falló (`message`, en español). Con este aviso la lectura termina ahí; sin
+   * él, el resto se lee con la voz automática de Windows para no dejar la respuesta a medias.
+   */
+  onError?(message: string): void;
 }
 
 /**
@@ -50,6 +60,8 @@ export function setSpeechListener(next: SpeechListener | null): void {
 /** Una lectura en curso. Solo la lectura vigente puede disparar sus eventos. */
 interface Playback {
   events: SpeakEvents | undefined;
+  /** Solo si se lee con una voz de Lemo. */
+  local?: LocalPlayback;
 }
 
 let playback: Playback | null = null;
@@ -65,6 +77,10 @@ let queue: QueuedSpeech[] = [];
 
 function hasSpeech(): boolean {
   return "speechSynthesis" in window;
+}
+
+function canSpeak(opts: SpeakOptions): boolean {
+  return hasSpeech() || parseLocalVoice(opts.voiceName) !== null;
 }
 
 /** ¿La voz es de español? */
@@ -148,7 +164,7 @@ function wrapLong(sentence: string): string[] {
  * onStart se llama al empezar el primer trozo; onEnd, cuando termina el último, si hay error o si se cancela.
  */
 export function speak(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
-  if (!hasSpeech()) return;
+  if (!canSpeak(opts)) return;
   cancelSpeech();
   play(text, opts, events);
 }
@@ -159,12 +175,17 @@ export function speak(text: string, opts: SpeakOptions, events?: SpeakEvents): v
  * la cola. Sin voz disponible, onEnd se llama enseguida.
  */
 export function speakQueued(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
-  if (!hasSpeech()) {
+  if (!canSpeak(opts)) {
     events?.onEnd?.();
     return;
   }
   if (playback === null && queue.length === 0) play(text, opts, events);
   else queue.push({ text, opts, events });
+}
+
+/** Deja lista la voz de Lemo elegida, para que la próxima lectura empiece antes. */
+export function warmUpSpeech(voiceName: string): void {
+  if (parseLocalVoice(voiceName)) window.lemo.prepareLocalVoice(voiceName);
 }
 
 /** ¿No suena nada ni hay nada esperando? */
@@ -179,27 +200,61 @@ function playNext(): void {
 }
 
 function play(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
-  // Una lectura nueva nunca empieza en pausa (pauseSpeech es global en speechSynthesis).
-  if (speechSynthesis.paused) speechSynthesis.resume();
   const chunks = toChunks(text);
   if (chunks.length === 0) {
     events?.onEnd?.();
     playNext();
     return;
   }
-
   const current: Playback = { events };
   playback = current;
+  if (parseLocalVoice(opts.voiceName)) playLocal(chunks.join(" "), opts, current);
+  else playSystem(chunks, opts, current, true);
+}
+
+/** La lectura terminó por sí sola: avisa y empieza la siguiente. */
+function finish(current: Playback): void {
+  if (playback !== current) return;
+  playback = null;
+  current.events?.onEnd?.();
+  listener?.onEnd?.();
+  playNext();
+}
+
+function started(current: Playback): void {
+  current.events?.onStart?.();
+  listener?.onStart?.();
+}
+
+/** Lee con una voz de Lemo. */
+function playLocal(text: string, opts: SpeakOptions, current: Playback): void {
+  let sounding = false;
+  current.local = new LocalPlayback(text, opts, {
+    onStart: () => {
+      sounding = true;
+      started(current);
+    },
+    onWord: (word) => listener?.onWord?.(word, opts.rate),
+    onText: (part) => listener?.onText?.(part),
+    onEnd: () => finish(current),
+    onFail: (rest, message) => {
+      if (playback !== current) return;
+      console.warn(`Voz de Lemo: ${message}`);
+      current.local = undefined;
+      const chunks = toChunks(rest);
+      if (current.events?.onError || !hasSpeech() || chunks.length === 0) {
+        current.events?.onError?.(message);
+        finish(current);
+      } else playSystem(chunks, { ...opts, voiceName: "" }, current, !sounding);
+    },
+  });
+}
+
+/** Lee con una voz de Windows. `first`: aún no se ha avisado de que empieza a sonar. */
+function playSystem(chunks: string[], opts: SpeakOptions, current: Playback, first: boolean): void {
+  // Una lectura nueva nunca empieza en pausa (pauseSpeech es global en speechSynthesis).
+  if (speechSynthesis.paused) speechSynthesis.resume();
   const voice = resolveVoice(opts.voiceName);
-
-  const finish = (): void => {
-    if (playback !== current) return;
-    playback = null;
-    current.events?.onEnd?.();
-    listener?.onEnd?.();
-    playNext();
-  };
-
   chunks.forEach((chunk, index) => {
     const u = new SpeechSynthesisUtterance(chunk);
     if (voice) {
@@ -210,11 +265,9 @@ function play(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
     }
     u.rate = opts.rate;
     u.pitch = opts.pitch;
-    if (index === 0) {
+    if (index === 0 && first) {
       u.onstart = () => {
-        if (playback !== current) return;
-        current.events?.onStart?.();
-        listener?.onStart?.();
+        if (playback === current) started(current);
       };
     }
     // Las voces de Windows avisan cuando empieza cada palabra: así la boca sigue lo que se dice.
@@ -234,13 +287,13 @@ function play(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
     u.onend = () => {
       if (playback !== current) return;
       reach(chunk.length);
-      if (index === chunks.length - 1) finish();
+      if (index === chunks.length - 1) finish(current);
     };
     u.onerror = () => {
       // Un error corta también los trozos que quedan en la cola.
       if (playback !== current) return;
       speechSynthesis.cancel();
-      finish();
+      finish(current);
     };
     speechSynthesis.speak(u);
   });
@@ -248,15 +301,23 @@ function play(text: string, opts: SpeakOptions, events?: SpeakEvents): void {
 
 /** Detiene la lectura en curso (si hay) y dispara su onEnd. */
 export function cancelSpeech(): void {
-  if (!hasSpeech()) return;
   queue = [];
   const stopped = playback;
-  if (!stopped && !speechSynthesis.speaking && !speechSynthesis.pending) return;
+  if (!stopped && !(hasSpeech() && (speechSynthesis.speaking || speechSynthesis.pending))) return;
   playback = null;
-  speechSynthesis.resume();
-  speechSynthesis.cancel();
+  silence(stopped);
   stopped?.events?.onEnd?.();
   if (stopped) listener?.onEnd?.();
+}
+
+/** Calla lo que esté sonando, sea con la voz que sea. */
+function silence(stopped: Playback | null): void {
+  if (stopped?.local) {
+    stopped.local.stop();
+  } else if (hasSpeech()) {
+    speechSynthesis.resume();
+    speechSynthesis.cancel();
+  }
 }
 
 /**
@@ -264,11 +325,10 @@ export function cancelSpeech(): void {
  * se salta.
  */
 export function skipSpeech(): void {
-  if (!hasSpeech()) return;
   const stopped = playback;
   if (!stopped) return;
   playback = null;
-  speechSynthesis.cancel();
+  silence(stopped);
   stopped.events?.onEnd?.();
   listener?.onEnd?.();
   playNext();
@@ -276,15 +336,17 @@ export function skipSpeech(): void {
 
 /**
  * Pausa la lectura en curso (sigue en su sitio: resumeSpeech la continúa). Sirve en las llamadas para
- * callar a Lemo mientras se comprueba si quien habla es el usuario. Las voces de Windows dicen aún
- * 3 o 4 palabras (lo que ya tenían preparado) antes de callar.
+ * callar a Lemo mientras se comprueba si quien habla es el usuario. Las voces de Lemo callan al momento;
+ * las de Windows dicen aún 3 o 4 palabras (lo que ya tenían preparado).
  */
 export function pauseSpeech(): void {
-  if (hasSpeech() && playback !== null) speechSynthesis.pause();
+  if (playback?.local) playback.local.pause();
+  else if (hasSpeech() && playback !== null) speechSynthesis.pause();
 }
 
 export function resumeSpeech(): void {
-  if (hasSpeech() && speechSynthesis.paused) speechSynthesis.resume();
+  if (playback?.local) playback.local.resume();
+  else if (hasSpeech() && speechSynthesis.paused) speechSynthesis.resume();
 }
 
 /** Lecturas que esperan después de la actual. */
